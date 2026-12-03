@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import asyncio
+import shutil
+import time
+from typing import Any
+
+from curl_cffi import requests as curl_requests
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from backend.crypto import dt_to_iso, utcnow
+from backend.database import get_db
+from backend.models import Account, BrowserProfile, LoginTask
+from backend.routers.auth import require_admin
+from backend.schemas import (
+    BrowserProfileBatchGenerateRequest,
+    BrowserProfileOpenRequest,
+    BrowserProfileOut,
+    BrowserProfileProbeRequest,
+    BrowserProfileRandomizeRequest,
+    BrowserProfileUpdate,
+    SettingsPayload,
+)
+from backend.services.profile_service import (
+    detect_chrome_executable,
+    detect_chromium_executable,
+    get_or_create_profile,
+    get_profile_dir,
+    get_profile_disk_stats,
+    infer_locale_for_region,
+    profile_browser_manager,
+    randomize_profile,
+)
+from backend.services.settings_service import (
+    get_runtime_settings,
+    normalize_proxy_for_curl,
+    open_runtime_proxy,
+    resolve_effective_proxy,
+    write_log,
+)
+
+router = APIRouter(prefix="/api/profiles", tags=["profiles"], dependencies=[Depends(require_admin)])
+
+
+def _serialize_profile(
+    db: Session,
+    account: Account,
+    profile: BrowserProfile,
+    runtime: SettingsPayload,
+) -> BrowserProfileOut:
+    cache_exists, cache_mb = get_profile_disk_stats(account.id)
+    eff_proxy = (
+        (profile.proxy_override or "").strip()
+        or resolve_effective_proxy(db, account, runtime=runtime)
+        or None
+    )
+    return BrowserProfileOut(
+        id=profile.id,
+        account_id=account.id,
+        email=account.email,
+        account_role=account.role,
+        auth_status=account.auth_status,
+        has_at=bool(account.access_token_enc),
+        has_rt=bool(account.refresh_token_enc),
+        has_st=bool(account.session_token_enc),
+        profile_name=profile.profile_name,
+        engine=profile.engine,
+        cdp_url=profile.cdp_url,
+        user_agent=profile.user_agent,
+        viewport_width=profile.viewport_width,
+        viewport_height=profile.viewport_height,
+        device_scale_factor=profile.device_scale_factor,
+        timezone_id=profile.timezone_id,
+        locale=profile.locale,
+        color_scheme=profile.color_scheme,
+        proxy_override=profile.proxy_override,
+        effective_proxy=eff_proxy,
+        last_exit_ip=profile.last_exit_ip,
+        last_exit_location=profile.last_exit_location,
+        last_exit_timezone=profile.last_exit_timezone,
+        last_used_at=dt_to_iso(profile.last_used_at),
+        notes=profile.notes,
+        profile_dir=str(get_profile_dir(account.id)),
+        cache_exists=cache_exists,
+        cache_size_mb=cache_mb,
+        is_open=profile_browser_manager.is_account_open(account.id),
+    )
+
+
+@router.get("")
+def list_profiles(
+    role: str = Query(default="all"),
+    search: str = Query(default=""),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    q = db.query(Account)
+    if role in {"owner", "member"}:
+        q = q.filter(Account.role == role)
+    if search.strip():
+        like = f"%{search.strip().lower()}%"
+        q = q.filter(
+            (Account.email.ilike(like))
+            | (Account.label.ilike(like))
+            | (Account.notes.ilike(like))
+        )
+    accounts = q.order_by(Account.role.desc(), Account.id.desc()).all()
+    runtime = get_runtime_settings(db)
+
+    # Ensure every account has a persisted BrowserProfile row
+    existing_map = {
+        p.account_id: p
+        for p in db.query(BrowserProfile)
+        .filter(BrowserProfile.account_id.in_([a.id for a in accounts]))
+        .all()
+    } if accounts else {}
+
+    created_any = False
+    items: list[dict[str, Any]] = []
+    for acc in accounts:
+        prof = existing_map.get(acc.id)
+        if prof is None:
+            prof = get_or_create_profile(db, acc, commit=False)
+            created_any = True
+        items.append(_serialize_profile(db, acc, prof, runtime).model_dump())
+
+    if created_any:
+        db.commit()
+
+    chrome_path = detect_chrome_executable()
+    chromium_path = detect_chromium_executable()
+    return {
+        "profiles": items,
+        "chrome_installed": bool(chrome_path),
+        "chrome_path": chrome_path,
+        "chromium_path": chromium_path,
+        "active_window": profile_browser_manager.get_active(),
+    }
+
+
+@router.patch("/{account_id}", response_model=BrowserProfileOut)
+def update_profile(
+    account_id: int,
+    payload: BrowserProfileUpdate,
+    db: Session = Depends(get_db),
+) -> BrowserProfileOut:
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    profile = get_or_create_profile(db, acc, commit=False)
+
+    if payload.profile_name is not None and payload.profile_name.strip():
+        profile.profile_name = payload.profile_name.strip()
+    if payload.engine is not None:
+        profile.engine = payload.engine
+    if payload.cdp_url is not None:
+        profile.cdp_url = payload.cdp_url.strip() or None
+    if payload.user_agent is not None:
+        profile.user_agent = payload.user_agent.strip() or None
+    if payload.viewport_width is not None:
+        profile.viewport_width = payload.viewport_width
+    if payload.viewport_height is not None:
+        profile.viewport_height = payload.viewport_height
+    if payload.device_scale_factor is not None:
+        profile.device_scale_factor = payload.device_scale_factor
+    if payload.timezone_id is not None and payload.timezone_id.strip():
+        profile.timezone_id = payload.timezone_id.strip()
+    if payload.locale is not None and payload.locale.strip():
+        profile.locale = payload.locale.strip()
+    if payload.color_scheme is not None:
+        profile.color_scheme = payload.color_scheme
+    if payload.proxy_override is not None:
+        profile.proxy_override = payload.proxy_override.strip() or None
+    if payload.notes is not None:
+        profile.notes = payload.notes.strip() or None
+
+    if profile.engine == "cdp" and not profile.cdp_url:
+        raise HTTPException(status_code=400, detail="引擎设为外部 CDP 时必须填写 CDP 地址（如 http://127.0.0.1:9222）")
+
+    profile.updated_at = utcnow()
+    db.commit()
+    db.refresh(profile)
+    runtime = get_runtime_settings(db)
+    write_log(db, "system", f"更新浏览器环境配置 [{profile.profile_name}]", target=acc.email)
+    return _serialize_profile(db, acc, profile, runtime)
+
+
+@router.post("/{account_id}/randomize", response_model=BrowserProfileOut)
+def randomize_single_profile(
+    account_id: int,
+    payload: BrowserProfileRandomizeRequest,
+    db: Session = Depends(get_db),
+) -> BrowserProfileOut:
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    profile = get_or_create_profile(db, acc, commit=False)
+    randomize_profile(profile, region=payload.region, engine=payload.engine)
+    db.commit()
+    db.refresh(profile)
+    runtime = get_runtime_settings(db)
+    return _serialize_profile(db, acc, profile, runtime)
+
+
+@router.post("/batch-generate")
+def batch_generate_profiles(
+    payload: BrowserProfileBatchGenerateRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    q = db.query(Account)
+    if payload.account_ids:
+        q = q.filter(Account.id.in_(payload.account_ids))
+    accounts = q.order_by(Account.id.asc()).all()
+    if not accounts:
+        return {"updated": 0}
+
+    use_engine = payload.engine
+    if use_engine == "chrome" and not detect_chrome_executable():
+        use_engine = "chromium"
+
+    for acc in accounts:
+        prof = get_or_create_profile(db, acc, commit=False)
+        randomize_profile(prof, region=payload.region, engine=use_engine)
+    db.commit()
+    write_log(
+        db,
+        "system",
+        f"批量生成/随机分配 {len(accounts)} 个独立浏览器环境（引擎: {use_engine}，区域: {payload.region or 'US'}）",
+    )
+    return {"updated": len(accounts), "engine": use_engine}
+
+
+@router.post("/{account_id}/probe-proxy")
+async def probe_profile_proxy(
+    account_id: int,
+    payload: BrowserProfileProbeRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    profile = get_or_create_profile(db, acc, commit=True)
+    runtime = get_runtime_settings(db)
+    override_proxy = (profile.proxy_override or "").strip() or acc.proxy_url
+
+    t0 = time.perf_counter()
+    chain_desc = ""
+    try:
+        async with open_runtime_proxy(
+            runtime,
+            account_proxy_url=override_proxy,
+            account_hint=acc.email.split("@")[0],
+        ) as (proxy_url, desc):
+            chain_desc = desc
+            proxies = normalize_proxy_for_curl(proxy_url)
+
+            def _do_probe():
+                try:
+                    r = curl_requests.get(
+                        "https://ipinfo.io/json",
+                        proxies=proxies,
+                        impersonate=runtime.default_impersonate or "chrome136",
+                        timeout=20,
+                    )
+                    if r.status_code == 200:
+                        return r
+                except Exception:
+                    pass
+                return curl_requests.get(
+                    "https://api.ipify.org?format=json",
+                    proxies=proxies,
+                    impersonate=runtime.default_impersonate or "chrome136",
+                    timeout=20,
+                )
+
+            resp = await asyncio.to_thread(_do_probe)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            exit_ip = None
+            location = None
+            tz = None
+            country = None
+            org = None
+            try:
+                j = resp.json()
+                if isinstance(j, dict):
+                    exit_ip = j.get("ip") or j.get("origin")
+                    country = j.get("country")
+                    loc_parts = [p for p in [country, j.get("region"), j.get("city")] if p]
+                    location = " / ".join(loc_parts) if loc_parts else None
+                    tz = j.get("timezone")
+                    org = j.get("org")
+            except Exception:
+                exit_ip = resp.text.strip()[:64]
+
+            aligned_tz = False
+            if resp.status_code == 200:
+                profile.last_exit_ip = exit_ip
+                profile.last_exit_location = location
+                profile.last_exit_timezone = tz
+                if payload.align_timezone and tz:
+                    profile.timezone_id = tz
+                    aligned_tz = True
+                    inferred_loc = infer_locale_for_region(country)
+                    if inferred_loc:
+                        profile.locale = inferred_loc
+                profile.updated_at = utcnow()
+                db.commit()
+
+            return {
+                "ok": resp.status_code == 200,
+                "latency_ms": latency_ms,
+                "chain": chain_desc,
+                "exit_ip": exit_ip,
+                "location": location,
+                "timezone": tz,
+                "org": org,
+                "aligned_timezone": aligned_tz,
+                "profile": _serialize_profile(db, acc, profile, runtime).model_dump(),
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "chain": chain_desc or "解析失败",
+            "detail": str(exc),
+        }
+
+
+@router.post("/{account_id}/open")
+async def open_interactive_profile(
+    account_id: int,
+    payload: BrowserProfileOpenRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active_login = (
+        db.query(LoginTask)
+        .filter(LoginTask.account_id == account_id, LoginTask.status.in_(["running", "needs_human"]))
+        .first()
+    )
+    if active_login is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="该账号正在执行自动登录任务，请先在「登录队列」完成或取消后再手动打开环境窗口",
+        )
+    try:
+        meta = await profile_browser_manager.open_profile(db, account_id, url=payload.url)
+        return {"ok": True, "active_window": meta}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"启动浏览器环境失败: {exc}")
+
+
+@router.post("/close")
+async def close_interactive_profile() -> dict[str, bool]:
+    closed = await profile_browser_manager.close_active()
+    return {"ok": True, "closed": closed}
+
+
+@router.delete("/{account_id}/cache")
+async def clear_profile_cache(account_id: int, db: Session = Depends(get_db)) -> dict[str, bool]:
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    await profile_browser_manager.close_active(only_account_id=account_id)
+    profile_dir = get_profile_dir(account_id)
+    if profile_dir.exists():
+        shutil.rmtree(profile_dir, ignore_errors=True)
+    write_log(db, "system", f"已清理浏览器环境缓存 ({acc.email})", target=acc.email)
+    return {"ok": True}

@@ -1,0 +1,28 @@
+# 极简轻量版镜像（约 180MB，不含 Playwright/Chromium/Xvfb/noVNC）
+# 适用场景：512MB~1GB 内存便宜 Linux VPS，使用「OAuth 链接回调粘贴」或导入 RT，
+# 服务器专注 7x24 定时静默刷新 AT、Team 同步、手动踢拉与 RT/CPA 导出。
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DATA_DIR=/app/data \
+    PORT=18765 \
+    RUNNING_IN_DOCKER=true \
+    DOCKER_REWRITE_LOCALHOST=true
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN grep -v '^playwright' requirements.txt > /tmp/requirements-lite.txt \
+    && pip install --no-cache-dir -r /tmp/requirements-lite.txt \
+    && rm -f /tmp/requirements-lite.txt
+
+COPY backend ./backend
+COPY frontend ./frontend
+
+RUN mkdir -p /app/data
+
+EXPOSE 18765
+
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "18765"]

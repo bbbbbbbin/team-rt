@@ -1,0 +1,1070 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Team-RT · ChatGPT Team 席位与 RT/AT 管理器</title>
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
+</head>
+<body>
+  <!-- Optional Admin Password Gate -->
+  <div id="adminGate" class="gate-overlay hidden">
+    <div class="gate-card">
+      <div class="brand-mark">
+        <span class="brand-dot"></span>
+        <span>TEAM-RT</span>
+      </div>
+      <h2>管理员验证</h2>
+      <p class="muted">当前实例已启用 `ADMIN_PASSWORD` 保护，请输入后台密码继续。</p>
+      <form id="adminLoginForm">
+        <label class="field">
+          <span>后台密码</span>
+          <input type="password" id="adminPasswordInput" placeholder="输入管理密码" required autocomplete="current-password" />
+        </label>
+        <div id="adminLoginError" class="error-inline hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">解锁控制台</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="appShell" class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-mark">
+          <span class="brand-dot"></span>
+          <span>TEAM-RT</span>
+        </div>
+        <span class="version-pill mono" id="appVersionPill" title="服务端当前构建版本">v1.0</span>
+      </div>
+      <div class="muted text-xs mono" id="appBuildTime" style="padding:0 16px 10px;margin-top:-6px;opacity:0.8"></div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="teams">
+          <span class="nav-icon">◫</span>
+          <span class="nav-label">Team 席位管理</span>
+          <span class="nav-badge" id="navTeamCount">0</span>
+        </button>
+        <button class="nav-item" data-view="accounts">
+          <span class="nav-icon">◈</span>
+          <span class="nav-label">账号池（母号/子号）</span>
+          <span class="nav-badge" id="navAccountCount">0</span>
+        </button>
+        <button class="nav-item" data-view="profiles">
+          <span class="nav-icon">▣</span>
+          <span class="nav-label">浏览器环境管理</span>
+          <span class="nav-badge" id="navProfileCount">0</span>
+        </button>
+        <button class="nav-item" data-view="login">
+          <span class="nav-icon">◎</span>
+          <span class="nav-label">登录队列 &amp; 实时画面</span>
+          <span class="nav-badge badge-amber hidden" id="navQueueBadge">0</span>
+        </button>
+        <button class="nav-item" data-view="export">
+          <span class="nav-icon">⇪</span>
+          <span class="nav-label">RT / CPA 导出中心</span>
+          <span class="nav-badge badge-cyan" id="navRtCount">0</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">⚙</span>
+          <span class="nav-label">代理设置 &amp; 日志</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="quick-kpi">
+          <div class="quick-kpi-row">
+            <span class="muted">总剩余空位</span>
+            <strong class="mono text-emerald" id="sideFreeSeats">0</strong>
+          </div>
+          <div class="quick-kpi-row">
+            <span class="muted">已拿 RT（子号）</span>
+            <strong class="mono text-cyan" id="sideMemberRt">0</strong>
+          </div>
+          <div class="quick-kpi-row">
+            <span class="muted">有效 AT</span>
+            <strong class="mono" id="sideActiveAt">0</strong>
+          </div>
+        </div>
+        <button id="logoutBtn" class="btn btn-ghost btn-sm btn-full hidden">退出登录</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-content">
+      <!-- Persistent Human Handoff Banner -->
+      <div id="humanAlertBar" class="human-banner hidden">
+        <div class="human-banner-left">
+          <span class="pulse-dot"></span>
+          <strong id="humanAlertTitle">需要人工协助验证</strong>
+          <span id="humanAlertMsg" class="muted"></span>
+        </div>
+        <div class="human-banner-actions" style="display:flex;gap:8px;align-items:center">
+          <a class="btn btn-secondary btn-sm hidden" id="openWebmailFromBanner" href="#" target="_blank" rel="noopener noreferrer">✉ 打开接码邮箱</a>
+          <button class="btn btn-amber btn-sm" id="openLiveVncFromBanner">打开实时浏览器画面</button>
+        </div>
+      </div>
+
+      <!-- KPI Top Ribbon -->
+      <section class="kpi-strip">
+        <div class="kpi-card">
+          <span class="kpi-label">Team 车队数</span>
+          <div class="kpi-value mono" id="kpiTeams">0</div>
+          <span class="kpi-sub">母号 <span id="kpiOwners">0</span> · 子号 <span id="kpiMembers">0</span></span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">席位容量（已用 / 占坑 / 总数）</span>
+          <div class="kpi-value mono">
+            <span id="kpiSeatsUsed">0</span><span class="muted"> / </span><span class="text-amber" id="kpiSeatsPending">0</span><span class="muted"> / </span><span id="kpiSeatsTotal">0</span>
+          </div>
+          <span class="kpi-sub">当前可用空位 <strong class="text-emerald mono" id="kpiSeatsAvail">0</strong></span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">已持有 Refresh Token</span>
+          <div class="kpi-value mono text-cyan" id="kpiWithRt">0</div>
+          <span class="kpi-sub">其中自有子号 RT <strong class="mono" id="kpiMemberRt">0</strong></span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">有效 Access Token</span>
+          <div class="kpi-value mono text-emerald" id="kpiActiveAt">0</div>
+          <span class="kpi-sub">登录队列进行中 <strong class="mono" id="kpiActiveTasks">0</strong></span>
+        </div>
+      </section>
+
+      <!-- VIEW 1: TEAMS -->
+      <section id="view-teams" class="view-section active">
+        <div class="view-header">
+          <div>
+            <h1>Team 席位管理</h1>
+            <p class="muted">点击任意 Team 卡片进入成员与占坑邀请管理，支持直接勾选自有子号拉人及安全踢人。</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" id="btnSyncAllTeams">↻ 一键同步全部母号</button>
+            <button class="btn btn-primary" id="btnQuickImportOwner">+ 批量导入母号</button>
+          </div>
+        </div>
+        <div id="teamsGrid" class="teams-grid"></div>
+      </section>
+
+      <!-- VIEW 2: ACCOUNTS -->
+      <section id="view-accounts" class="view-section">
+        <div class="view-header">
+          <div>
+            <h1>账号池（母号 &amp; 自有子号）</h1>
+            <p class="muted">统一托管邮箱、密码、2FA 密钥、独立代理及 AT/RT/ST，支持一键浏览器登录、静默续期与快捷复制。</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" id="btnRefreshAllTokens">↻ 静默刷新全部 AT</button>
+            <button class="btn btn-secondary" id="btnAddAccount">+ 新增单账号</button>
+            <button class="btn btn-primary" id="btnBatchImport">+ 批量导入账号</button>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="segmented" id="accountRoleFilter">
+            <button class="seg-btn active" data-role="all">全部</button>
+            <button class="seg-btn" data-role="owner">母号 (Owner)</button>
+            <button class="seg-btn" data-role="member">自有子号 (Member)</button>
+          </div>
+          <select id="accountRtFilter" class="input-compact">
+            <option value="all">RT 状态：全部</option>
+            <option value="yes">仅看已有 RT</option>
+            <option value="no">仅看未获取 RT</option>
+          </select>
+          <select id="loginModeSelect" class="input-compact" title="点击「▶ 登录」或「批量登录」时使用的登录模式">
+            <option value="auto" selected>登录模式：智能（母号Web免手机 / 子号OAuth拿RT）</option>
+            <option value="session_only">登录模式：仅 Web 登录（拿 AT+ST，免手机验证）</option>
+            <option value="oauth_and_session">登录模式：OAuth + Web（拿 RT+AT+ST）</option>
+          </select>
+          <input type="search" id="accountSearch" class="input-compact search-box" placeholder="搜索邮箱 / 标签 / Account ID..." />
+          <div class="toolbar-spacer"></div>
+          <div id="accountBatchBar" class="batch-actions hidden">
+            <span class="muted">已选 <strong id="selectedAccCount" class="mono">0</strong></span>
+            <button class="btn btn-primary btn-sm" id="btnBatchLogin">▶ 批量登录拿 RT/AT</button>
+            <button class="btn btn-secondary btn-sm" id="btnBatchExportSelected">⇪ 导出选中</button>
+            <button class="btn btn-danger btn-sm" id="btnBatchDelete">删除</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:36px"><input type="checkbox" id="selectAllAccounts" /></th>
+                <th>邮箱 / 角色 / 归属车队</th>
+                <th>凭据 &amp; 2FA</th>
+                <th>Token 状态（RT / AT / ST）</th>
+                <th>代理</th>
+                <th>状态</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="accountsTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- VIEW 2.5: BROWSER PROFILES / ENVIRONMENTS -->
+      <section id="view-profiles" class="view-section">
+        <div class="view-header">
+          <div>
+            <h1>独立浏览器环境管理</h1>
+            <p class="muted">为每个账号独立绑定浏览器引擎（官方 Chrome / Chromium / 外部 CDP）、分辨率、时区、语言、粘性代理与持久化目录；支持一键测 IP 对齐时区或在 noVNC 中打开原生 Chrome 窗口。</p>
+          </div>
+          <div class="header-actions">
+            <select id="batchProfileRegion" class="input-compact" title="批量生成时的默认目标区域">
+              <option value="US" selected>区域预设：US (美国)</option>
+              <option value="JP">区域预设：JP (日本)</option>
+              <option value="SG">区域预设：SG (新加坡)</option>
+              <option value="GB">区域预设：GB (英国)</option>
+              <option value="CA">区域预设：CA (加拿大)</option>
+            </select>
+            <button class="btn btn-secondary" id="btnBatchGenerateProfiles">🎲 一键批量分配环境</button>
+            <button class="btn btn-ghost" id="btnRefreshProfiles">↻ 刷新</button>
+          </div>
+        </div>
+
+        <div class="profiles-status-strip">
+          <div class="profiles-engine-info">
+            <span class="muted text-xs">服务器默认引擎：</span>
+            <span class="pill pill-muted" id="profilesChromeBadge">检测中...</span>
+            <span class="muted text-xs mono" id="profilesChromePath"></span>
+          </div>
+          <div id="activeProfileWindowBar" class="active-win-bar hidden">
+            <span class="pulse-dot" style="background:var(--emerald)"></span>
+            <span class="text-xs">noVNC 窗口运行中：<strong id="activeWinLabel" class="mono"></strong></span>
+            <button class="btn btn-secondary btn-xs" id="btnViewActiveWinVnc">↗ 查看 noVNC 画面</button>
+            <button class="btn btn-primary btn-xs" id="btnCaptureActiveWinSession" title="关闭当前窗口并立即读取该环境已登录的 Web Session AT+ST">✓ 关闭并提取 Session</button>
+            <button class="btn btn-danger btn-xs" id="btnCloseActiveWin">✕ 关闭窗口</button>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="segmented" id="profileRoleFilter">
+            <button class="seg-btn active" data-role="all">全部</button>
+            <button class="seg-btn" data-role="owner">母号 (Owner)</button>
+            <button class="seg-btn" data-role="member">自有子号 (Member)</button>
+          </div>
+          <input type="search" id="profileSearch" class="input-compact search-box" placeholder="搜索邮箱 / 环境名..." />
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>账号 / 环境名称</th>
+                <th>引擎 &amp; 环境参数</th>
+                <th>绑定代理 &amp; 出口 IP</th>
+                <th>持久化缓存</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="profilesTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- VIEW 3: LOGIN QUEUE & NOVNC -->
+      <section id="view-login" class="view-section">
+        <div class="view-header">
+          <div>
+            <h1>自动登录队列 &amp; 实时浏览器画面</h1>
+            <p class="muted">Playwright 顺序执行邮箱 + 密码 + 2FA 自动登录；遇到人机验证、邮箱验证码或空间选择时直接在此画面手动完成。</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" id="btnOpenVncTab">↗ 新窗口打开 noVNC</button>
+            <button class="btn btn-ghost" id="btnClearFinishedTasks">清理历史记录</button>
+          </div>
+        </div>
+
+        <div class="login-layout">
+          <div class="panel vnc-panel">
+            <div class="panel-head">
+              <div>
+                <strong>实时浏览器画面 (noVNC)</strong>
+                <span class="muted text-xs" id="vncUrlLabel"></span>
+              </div>
+              <div class="panel-head-actions">
+                <button class="btn btn-primary btn-xs hidden" id="btnVncCaptureProfile" title="关闭手动打开的独立 Chrome 窗口并立即提取已登录的 Web Session AT+ST">✓ 关闭并提取 Session</button>
+                <button class="btn btn-danger btn-xs hidden" id="btnVncCloseProfile">✕ 关闭独立窗口</button>
+                <button class="btn btn-secondary btn-xs" id="btnToggleVncEmbed">加载 / 刷新画面</button>
+              </div>
+            </div>
+            <div id="vncContainer" class="vnc-container">
+              <div class="vnc-placeholder" id="vncPlaceholder">
+                <p>Docker 部署时内置 <code>Xvfb + noVNC</code> 实时桌面。</p>
+                <p class="muted text-xs">当任务进入「等待人工协助」或你想实时观看自动登录过程时，点击下方按钮即可接入画面。</p>
+                <button class="btn btn-primary btn-sm" id="btnConnectVncNow">连接实时浏览器画面</button>
+              </div>
+              <iframe id="vncIframe" class="vnc-iframe hidden" title="noVNC Live Browser"></iframe>
+            </div>
+          </div>
+
+          <div class="panel queue-panel">
+            <div class="panel-head">
+              <strong>登录任务队列</strong>
+              <span class="muted text-xs">每 2.5 秒自动刷新</span>
+            </div>
+            <div id="loginTasksList" class="tasks-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: EXPORT STUDIO -->
+      <section id="view-export" class="view-section">
+        <div class="view-header">
+          <div>
+            <h1>RT / AT / CPA 导出中心</h1>
+            <p class="muted">按母号、自有子号或指定 Team 筛选，一键复制或批量导出 Refresh Token 及 CLIProxyAPI (CPA) 凭证。</p>
+          </div>
+        </div>
+
+        <div class="export-layout">
+          <div class="panel export-controls">
+            <h3>导出条件</h3>
+            <label class="field">
+              <span>账号角色筛选</span>
+              <select id="exportRole">
+                <option value="member" selected>仅自有子号 (Member)</option>
+                <option value="owner">仅母号 (Owner)</option>
+                <option value="all">全部账号（母号 + 子号）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>按所属 Team 筛选（可选）</span>
+              <select id="exportTeamId">
+                <option value="">不限 Team</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>导出格式</span>
+              <select id="exportFormat">
+                <option value="email_rt">邮箱----RT 文本 (email----rt)</option>
+                <option value="rt_only">纯 RT 列表 (每行一个 RT)</option>
+                <option value="cpa_zip">CPA 批量打包 ZIP (每账号一个 codex-*.json)</option>
+                <option value="cpa_json">CPA JSON (CLIProxyAPI 格式)</option>
+                <option value="json">完整标准 JSON (含 AT/RT/ST/ID)</option>
+              </select>
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="exportOnlyWithRt" checked />
+              <span>仅导出已获取 RT 的账号</span>
+            </label>
+            <div class="export-btns">
+              <button class="btn btn-secondary" id="btnPreviewExport">生成预览</button>
+              <button class="btn btn-primary" id="btnDownloadExport">⬇ 下载导出文件</button>
+            </div>
+          </div>
+
+          <div class="panel export-preview-panel">
+            <div class="panel-head">
+              <div>
+                <strong>导出预览</strong>
+                <span class="muted text-xs" id="exportMeta">尚未生成</span>
+              </div>
+              <button class="btn btn-secondary btn-xs" id="btnCopyExportPreview">复制全部内容</button>
+            </div>
+            <textarea id="exportPreviewText" class="code-area" readonly placeholder="点击左侧「生成预览」查看导出结果..."></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: SETTINGS & LOGS -->
+      <section id="view-settings" class="view-section">
+        <div class="view-header">
+          <div>
+            <h1>系统代理设置 &amp; 操作日志</h1>
+            <p class="muted">配置全局默认代理、后台 AT 自动预刷新策略，以及查看全部操作审计日志。</p>
+          </div>
+        </div>
+
+        <div class="settings-layout">
+          <form id="settingsForm" class="panel settings-form">
+            <h3>本地前置代理 &amp; 动态链式代理</h3>
+            <label class="field">
+              <span>本地基础代理 / 链式前置代理（第 1 跳，支持 socks5:// 或 http://）</span>
+              <input type="text" id="setGlobalProxy" class="mono" placeholder="socks5://127.0.0.1:10808" />
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="setDockerRewrite" />
+              <span>Docker 环境下自动将 <code>127.0.0.1</code> 代理映射到宿主机（<code>host.docker.internal</code>）</span>
+            </label>
+
+            <div class="sub-box">
+              <label class="checkbox-field" style="font-weight:600">
+                <input type="checkbox" id="setDynEnabled" />
+                <span>启用动态代理（每次登录/请求自动切换出口 IP）</span>
+              </label>
+
+              <div id="dynProxyFields" class="dyn-fields hidden">
+                <label class="checkbox-field">
+                  <input type="checkbox" id="setDynChain" />
+                  <span><strong>链式模式：</strong>动态代理通过本地前置代理中转（上方本地代理留空时自动直连动态代理，海外 AWS 无需填 10808）</span>
+                </label>
+
+                <label class="field">
+                  <span>动态代理模式</span>
+                  <select id="setDynMode">
+                    <option value="template">动态网关模板（推荐 · 支持 {session} / {rand8} 占位符）</option>
+                    <option value="api">动态 API 提取链接（返回 ip:port 或 JSON）</option>
+                    <option value="pool">多行代理池轮询（每行一条代理）</option>
+                  </select>
+                </label>
+
+                <!-- Mode: Template (with foolproof 711Proxy helper) -->
+                <div id="dynModeTemplate" class="dyn-submode">
+                  <div class="p711-card">
+                    <div class="p711-head">
+                      <strong>711Proxy 傻瓜配置助手</strong>
+                      <span class="pill pill-emerald">自动换 IP</span>
+                    </div>
+                    <div class="p711-paste-row">
+                      <textarea id="p711RawPaste" class="code-area" rows="2" placeholder="直接粘贴 711Proxy 后台复制的任何内容：host:port:user:pass、http://...、curl -x ...、多行 Host/Port/User/Pass 或 API 提取链接"></textarea>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btnP711Parse" style="align-self:stretch">一键解析</button>
+                    </div>
+
+                    <div class="field-grid-2">
+                      <label class="field">
+                        <span>入口网关 (Host)</span>
+                        <input type="text" id="p711Host" class="mono" list="p711HostsList" value="global.711proxy.com" placeholder="global.711proxy.com" />
+                        <datalist id="p711HostsList">
+                          <option value="global.711proxy.com">全球默认网关</option>
+                          <option value="us.711proxy.com">北美网关</option>
+                          <option value="eu.711proxy.com">欧洲网关</option>
+                          <option value="as.711proxy.com">亚洲网关</option>
+                        </datalist>
+                      </label>
+                      <label class="field">
+                        <span>端口 &amp; 协议</span>
+                        <div class="inline-pair">
+                          <input type="text" id="p711Port" class="mono" list="p711PortsList" value="10000" placeholder="10000" />
+                          <datalist id="p711PortsList">
+                            <option value="10000">10000 (住宅流量 GB 套餐)</option>
+                            <option value="20000">20000 (住宅 IP 套餐)</option>
+                            <option value="12000">12000 (不限量套餐)</option>
+                            <option value="22000">22000 (SOCKS5 套餐)</option>
+                            <option value="9000">9000 (定制/移动端口)</option>
+                          </datalist>
+                          <select id="p711Scheme" style="width:105px;flex-shrink:0">
+                            <option value="http">HTTP</option>
+                            <option value="socks5">SOCKS5</option>
+                          </select>
+                        </div>
+                      </label>
+                    </div>
+
+                    <div class="field-grid-2">
+                      <label class="field">
+                        <span>711Proxy 子账号用户名（IP 白名单模式可留空）</span>
+                        <input type="text" id="p711User" class="mono" placeholder="例如 fd2e8d0b（后台生成的 Username）" />
+                      </label>
+                      <label class="field">
+                        <span>711Proxy 子账号密码</span>
+                        <input type="text" id="p711Pass" class="mono" placeholder="后台生成的 Password" />
+                      </label>
+                    </div>
+
+                    <div class="field-grid-2">
+                      <label class="field">
+                        <span>出口国家 / 地区</span>
+                        <input type="text" id="p711Region" class="mono" list="p711RegionsList" value="US" placeholder="US（留空不限地区）" />
+                        <datalist id="p711RegionsList">
+                          <option value="US">US - 美国（推荐）</option>
+                          <option value="JP">JP - 日本</option>
+                          <option value="SG">SG - 新加坡</option>
+                          <option value="GB">GB - 英国</option>
+                          <option value="CA">CA - 加拿大</option>
+                          <option value="DE">DE - 德国</option>
+                          <option value="">留空 - 全球随机</option>
+                        </datalist>
+                      </label>
+                      <label class="field">
+                        <span>粘性 / 轮换策略</span>
+                        <select id="p711Sticky">
+                          <option value="acct_180" selected>按账号长粘性（同号 180 分钟同 IP，不同号不同 IP · 推荐）</option>
+                          <option value="acct_60">按账号粘性（同号 60 分钟同 IP，不同号不同 IP）</option>
+                          <option value="task_15">按次登录粘性（单次登录固定 15 分钟，下次换新 IP）</option>
+                          <option value="task_30">按次登录粘性（单次登录固定 30 分钟，下次换新 IP）</option>
+                          <option value="task_180">按次登录粘性（单次登录固定 180 分钟，下次换新 IP）</option>
+                          <option value="rotate">每次请求随机换 IP（不带 session）</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
+                  <label class="field">
+                    <span>最终动态模板（上面填好会自动生成，也支持手动修改；支持 <code>{acct_session8}</code> <code>{session8}</code>）</span>
+                    <input type="text" id="setDynTemplate" class="mono" placeholder="http://user-zone-custom-region-US-session-{acct_session8}-sessTime-180:pass@global.711proxy.com:10000" />
+                  </label>
+                </div>
+
+                <!-- Mode: API -->
+                <div id="dynModeApi" class="dyn-submode hidden">
+                  <label class="field">
+                    <span>动态代理提取 API URL</span>
+                    <input type="text" id="setDynApiUrl" class="mono" placeholder="https://api.provider.com/get?num=1&format=txt" />
+                  </label>
+                  <div class="field-grid-2">
+                    <label class="field">
+                      <span>提取结果默认协议</span>
+                      <select id="setDynApiScheme">
+                        <option value="http">HTTP</option>
+                        <option value="socks5">SOCKS5</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>统一认证用户名（可选）</span>
+                      <input type="text" id="setDynApiUser" class="mono" placeholder="API 已带账密则留空" />
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>统一认证密码（可选）</span>
+                    <input type="text" id="setDynApiPass" class="mono" placeholder="可选" />
+                  </label>
+                  <label class="checkbox-field">
+                    <input type="checkbox" id="setDynApiViaBase" />
+                    <span>请求该提取 API 本身也走本地 10808 前置代理</span>
+                  </label>
+                </div>
+
+                <!-- Mode: Pool -->
+                <div id="dynModePool" class="dyn-submode hidden">
+                  <label class="field">
+                    <span>代理池列表（每行一条，支持 http:// 或 socks5://，轮询分配）</span>
+                    <textarea id="setDynPool" class="code-area" rows="4" placeholder="http://user:pass@192.0.2.10:8000&#10;socks5://user:pass@192.0.2.11:1080"></textarea>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <label class="checkbox-field">
+              <input type="checkbox" id="setChainAccountProxy" />
+              <span>单账号独立代理也通过本地前置代理（10808）链式转发</span>
+            </label>
+
+            <div class="proxy-test-row">
+              <button type="button" class="btn btn-secondary" id="btnTestProxyChain">⚡ 测试当前代理链连通性</button>
+              <button type="submit" class="btn btn-primary">保存全部配置</button>
+            </div>
+            <div id="proxyTestResult" class="proxy-test-result hidden"></div>
+
+            <hr class="divider" />
+            <h3>浏览器登录 &amp; Token 自动刷新</h3>
+            <label class="checkbox-field">
+              <input type="checkbox" id="setPersistProfile" />
+              <span>按账号持久化独立浏览器 Profile（<code>data/profiles/acc_*</code>，各账号 Cookie/环境独立隔离）</span>
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="setAutoRefresh" />
+              <span>开启后台定时预刷新 AT（通过 RT / ST 静默续期）</span>
+            </label>
+            <div class="field-grid-2">
+              <label class="field">
+                <span>巡检间隔（分钟）</span>
+                <input type="number" id="setRefreshInterval" min="1" max="1440" />
+              </label>
+              <label class="field">
+                <span>提前刷新窗口（AT 距过期 ≤ N 分钟）</span>
+                <input type="number" id="setRefreshAhead" min="1" max="720" />
+              </label>
+            </div>
+            <div class="field-grid-2">
+              <label class="field">
+                <span>OAuth Client ID</span>
+                <input type="text" id="setOauthClientId" class="mono" />
+              </label>
+              <label class="field">
+                <span>curl_cffi 指纹</span>
+                <input type="text" id="setImpersonate" class="mono" placeholder="chrome136" />
+              </label>
+            </div>
+            <label class="field">
+              <span>自定义 noVNC 地址（留空自动走同源加密代理 <code>/novnc/</code>，Linux 服务器只需开放 18765 端口）</span>
+              <input type="text" id="setNovncUrl" placeholder="留空推荐：自动走 /novnc/ 同源鉴权代理" />
+            </label>
+          </form>
+
+          <div class="panel logs-panel">
+            <div class="panel-head">
+              <strong>操作审计日志</strong>
+              <div class="panel-head-actions">
+                <select id="logCategoryFilter" class="input-compact">
+                  <option value="all">全部类别</option>
+                  <option value="auth">登录认证</option>
+                  <option value="refresh">Token 刷新</option>
+                  <option value="sync">席位同步</option>
+                  <option value="invite">拉人邀请</option>
+                  <option value="kick">移除踢人</option>
+                  <option value="revoke">撤回邀请</option>
+                  <option value="export">导出</option>
+                </select>
+                <button class="btn btn-ghost btn-xs" id="btnRefreshLogs">刷新</button>
+                <button class="btn btn-ghost btn-xs" id="btnClearLogs">清空</button>
+              </div>
+            </div>
+            <div id="logsList" class="logs-list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- TEAM DETAIL SLIDE-OVER DRAWER -->
+  <div id="teamDrawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="teamDrawer" class="drawer hidden">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title-row">
+          <h2 id="drawerTeamName">Team 详情</h2>
+          <span class="pill pill-emerald" id="drawerTeamStatus">active</span>
+        </div>
+        <div class="muted text-xs mono" id="drawerTeamMeta"></div>
+      </div>
+      <div class="drawer-header-actions">
+        <button class="btn btn-secondary btn-sm" id="drawerSyncBtn">↻ 同步最新</button>
+        <button class="btn btn-primary btn-sm" id="drawerInviteBtn">+ 拉人上车</button>
+        <button class="btn btn-ghost btn-sm" id="drawerCloseBtn">✕</button>
+      </div>
+    </div>
+
+    <div class="drawer-stats">
+      <div class="mini-stat">
+        <span class="muted">总席位</span>
+        <strong class="mono" id="drawerSeatsTotal">0</strong>
+      </div>
+      <div class="mini-stat">
+        <span class="muted">已加入成员</span>
+        <strong class="mono" id="drawerSeatsUsed">0</strong>
+      </div>
+      <div class="mini-stat">
+        <span class="muted">待接受占坑</span>
+        <strong class="mono text-amber" id="drawerSeatsPending">0</strong>
+      </div>
+      <div class="mini-stat">
+        <span class="muted">剩余空位</span>
+        <strong class="mono text-emerald" id="drawerSeatsAvail">0</strong>
+      </div>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Members Table -->
+      <div class="drawer-section">
+        <div class="section-head">
+          <h3>已加入成员 (<span id="drawerMemberCount">0</span>)</h3>
+          <div class="section-actions">
+            <button class="btn btn-primary btn-xs" id="drawerLoginMissingSubsBtn" title="一键把本车（含已入车与待接受邀请）尚未拿到 RT 的自有子号全部加入浏览器登录队列">▶ 一键登录未拿RT子号</button>
+            <button class="btn btn-secondary btn-xs" id="drawerExportTeamRtBtn">⇪ 导出本车 RT</button>
+            <button class="btn btn-danger btn-xs hidden" id="drawerBatchKickBtn">踢出选中成员</button>
+          </div>
+        </div>
+        <div class="table-wrap compact">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:32px"><input type="checkbox" id="drawerSelectAllMembers" /></th>
+                <th>成员邮箱 / 身份</th>
+                <th>角色</th>
+                <th>自有子号 RT</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="drawerMembersBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Pending Invites Table -->
+      <div class="drawer-section">
+        <div class="section-head">
+          <h3>待接受邀请 / 占坑 (<span id="drawerInviteCount">0</span>)</h3>
+          <button class="btn btn-amber btn-xs hidden" id="drawerBatchRevokeBtn">批量撤回邀请</button>
+        </div>
+        <div class="table-wrap compact">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:32px"><input type="checkbox" id="drawerSelectAllInvites" /></th>
+                <th>受邀邮箱</th>
+                <th>角色</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="drawerInvitesBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- MODAL: BATCH IMPORT -->
+  <div id="batchImportModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>批量导入账号</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="batchImportModal">✕</button>
+      </div>
+      <form id="batchImportForm">
+        <div class="field-grid-2">
+          <label class="field">
+            <span>导入为角色</span>
+            <select id="biRole">
+              <option value="member">自有子号 (Member · 用于被拉入车队并导出 RT)</option>
+              <option value="owner">母号 (Owner · Team 管理员)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>统一标签（可选）</span>
+            <input type="text" id="biLabel" placeholder="例如 batch-01" />
+          </label>
+        </div>
+        <label class="field">
+          <span>默认代理（可选，留空自动使用系统 10808 / 动态链式代理）</span>
+          <input type="text" id="biProxy" placeholder="socks5://127.0.0.1:10808 或单账号独立代理" />
+        </label>
+        <label class="field">
+          <span>账号列表（每行一条，支持 <code>邮箱----密码----2FA</code>、冒号/空格/逗号分隔，或直接粘贴 CPA/Session JSON）</span>
+          <textarea id="biRawText" class="code-area" rows="8" required placeholder="owner1@example.com----MyPass123----JBSWY3DPEHPK3PXP&#10;sub1@example.com----SubPass456----NB2W45DFOIZA====----socks5://127.0.0.1:1080"></textarea>
+        </label>
+        <label class="checkbox-field">
+          <input type="checkbox" id="biOverwrite" checked />
+          <span>邮箱已存在时覆盖更新密码 / 2FA / Token</span>
+        </label>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="batchImportModal">取消</button>
+          <button type="submit" class="btn btn-primary">开始导入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SINGLE ACCOUNT CREATE / EDIT -->
+  <div id="accountModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="accountModalTitle">新增账号</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="accountModal">✕</button>
+      </div>
+      <form id="accountForm">
+        <input type="hidden" id="accFormId" />
+        <div class="field-grid-2">
+          <label class="field">
+            <span>邮箱</span>
+            <input type="email" id="accFormEmail" required placeholder="user@example.com" />
+          </label>
+          <label class="field">
+            <span>角色</span>
+            <select id="accFormRole">
+              <option value="member">自有子号 (Member)</option>
+              <option value="owner">母号 (Owner)</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-grid-2">
+          <label class="field">
+            <span>登录密码（留空编辑时不修改）</span>
+            <input type="text" id="accFormPassword" placeholder="账号密码" />
+          </label>
+          <label class="field">
+            <span>2FA 密钥（Base32 或 otpauth://）</span>
+            <input type="text" id="accFormTotp" class="mono" placeholder="JBSWY3DPEHPK3PXP" />
+          </label>
+        </div>
+        <label class="field">
+          <span>独立代理（留空则继承全局代理）</span>
+          <input type="text" id="accFormProxy" placeholder="http://... 或 socks5://..." />
+        </label>
+        <div class="field-grid-2">
+          <label class="field">
+            <span>标签</span>
+            <input type="text" id="accFormLabel" placeholder="可选分组标签" />
+          </label>
+          <label class="field">
+            <span>备注</span>
+            <input type="text" id="accFormNotes" placeholder="备注信息" />
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-danger btn-sm hidden" id="btnClearAccProfile" style="margin-right:auto">清理独立浏览器缓存</button>
+          <button type="button" class="btn btn-ghost" data-close-modal="accountModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存账号</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: MANUAL OAUTH LINK + CALLBACK PASTE -->
+  <div id="oauthModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>OAuth 链接手动授权 · <span id="oauthModalEmail" class="mono"></span></h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="oauthModal">✕</button>
+      </div>
+      <div class="secrets-body">
+        <p class="muted text-xs" style="margin:0">
+          适用场景：在自己本地真实浏览器 / 指纹浏览器中完成登录授权（零自动化痕迹），也可用于无浏览器轻量 Linux 服务器。
+        </p>
+        <input type="hidden" id="oauthAccountId" />
+        <input type="hidden" id="oauthSessionId" />
+
+        <div class="secret-block">
+          <div class="secret-label-row">
+            <span>第 1 步：复制 OAuth 授权链接并在浏览器中打开登录</span>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn btn-secondary btn-xs" id="btnOauthCopyEmail">复制邮箱</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btnOauthCopy2fa">🔑 复制 2FA 码</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btnOauthCopyUrl">复制链接</button>
+              <button type="button" class="btn btn-primary btn-xs" id="btnOauthOpenUrl">↗ 打开授权页</button>
+            </div>
+          </div>
+          <textarea id="oauthAuthorizeUrl" class="code-area" rows="3" readonly></textarea>
+        </div>
+
+        <form id="oauthCompleteForm">
+          <label class="field">
+            <span>第 2 步：登录授权完成后，复制浏览器地址栏跳转后的完整回调 URL（<code>http://localhost:1455/auth/callback?code=...</code>）粘贴到下方</span>
+            <textarea id="oauthCallbackInput" class="code-area" rows="3" required placeholder="http://localhost:1455/auth/callback?code=ac_xxx&state=xxx"></textarea>
+          </label>
+          <div class="modal-foot">
+            <button type="button" class="btn btn-ghost" data-close-modal="oauthModal">取消</button>
+            <button type="submit" class="btn btn-primary" id="btnOauthSubmit">解析回调并保存 RT / AT</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: MANUAL TOKEN PASTE -->
+  <div id="tokenModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>手动导入 Token · <span id="tokenModalEmail" class="mono"></span></h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="tokenModal">✕</button>
+      </div>
+      <form id="tokenForm">
+        <input type="hidden" id="tokenFormAccountId" />
+        <div class="sub-box" style="margin-bottom:12px">
+          <div class="text-xs muted" style="line-height:1.55">
+            <strong>母号最快免验证导入方式：</strong>在你本地正常浏览器登录 <code>chatgpt.com</code> 后，打开
+            <a href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer" style="color:var(--cyan);text-decoration:underline">chatgpt.com/api/auth/session</a>
+            全选复制 JSON 粘贴到最下方输入框即可（保存后母号会自动同步 Team 席位）。
+          </div>
+        </div>
+        <label class="field">
+          <span>Refresh Token (RT)</span>
+          <input type="text" id="tokenFormRt" class="mono" placeholder="rt_..." />
+        </label>
+        <label class="field">
+          <span>Access Token (AT)</span>
+          <textarea id="tokenFormAt" class="code-area" rows="3" placeholder="eyJhbGciOi..."></textarea>
+        </label>
+        <label class="field">
+          <span>Session Token (ST, 可选)</span>
+          <input type="text" id="tokenFormSt" class="mono" placeholder="__Secure-next-auth.session-token 值" />
+        </label>
+        <label class="field">
+          <span>或直接粘贴 CPA / /api/auth/session 完整 JSON</span>
+          <textarea id="tokenFormJson" class="code-area" rows="4" placeholder='{"access_token": "...", "refresh_token": "..."}'></textarea>
+        </label>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="tokenModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存 Token</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: VIEW / COPY SECRETS -->
+  <div id="secretsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>Token 凭证 · <span id="secretsModalEmail" class="mono"></span></h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="secretsModal">✕</button>
+      </div>
+      <div class="secrets-body">
+        <div class="secret-block">
+          <div class="secret-label-row">
+            <span>Refresh Token (RT)</span>
+            <button class="btn btn-secondary btn-xs" id="copySecretRt">复制 RT</button>
+          </div>
+          <input type="text" id="secretRtVal" class="mono input-readonly" readonly />
+        </div>
+        <div class="secret-block">
+          <div class="secret-label-row">
+            <span>Access Token (AT) <span id="secretAtExp" class="muted text-xs"></span></span>
+            <button class="btn btn-secondary btn-xs" id="copySecretAt">复制 AT</button>
+          </div>
+          <textarea id="secretAtVal" class="code-area" rows="3" readonly></textarea>
+        </div>
+        <div class="secret-block">
+          <div class="secret-label-row">
+            <span>CPA JSON (CLIProxyAPI codex 格式)</span>
+            <button class="btn btn-primary btn-xs" id="copySecretCpa">复制 CPA JSON</button>
+          </div>
+          <textarea id="secretCpaVal" class="code-area" rows="8" readonly></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: INVITE MEMBERS TO TEAM -->
+  <div id="inviteModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>拉人加入 · <span id="inviteModalTeamName"></span></h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="inviteModal">✕</button>
+      </div>
+      <div class="invite-tabs">
+        <button class="seg-btn active" data-invite-tab="owned">从自有子号池勾选（推荐）</button>
+        <button class="seg-btn" data-invite-tab="manual">手动输入邮箱</button>
+      </div>
+
+      <div id="inviteTabOwned" class="invite-tab-panel">
+        <div class="invite-owned-toolbar">
+          <input type="search" id="inviteSubSearch" class="input-compact" placeholder="筛选自有子号邮箱/标签..." />
+          <span class="muted text-xs">当前空位：<strong id="inviteModalAvail" class="text-emerald mono">0</strong></span>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnAutoPickSeats">一键勾选空位数量</button>
+        </div>
+        <div id="inviteSubList" class="sub-picker-list"></div>
+      </div>
+
+      <div id="inviteTabManual" class="invite-tab-panel hidden">
+        <label class="field">
+          <span>目标邮箱（每行一个，或用逗号分隔）</span>
+          <textarea id="inviteManualEmails" class="code-area" rows="6" placeholder="my-sub1@example.com&#10;my-sub2@example.com"></textarea>
+        </label>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-close-modal="inviteModal">取消</button>
+        <button type="button" class="btn btn-primary" id="btnSubmitInvite">发送 Team 邀请</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: BROWSER PROFILE CONFIG -->
+  <div id="profileModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>浏览器环境配置 · <span id="profileModalEmail" class="mono"></span></h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="profileModal">✕</button>
+      </div>
+      <form id="profileForm">
+        <input type="hidden" id="pfAccountId" />
+        <div class="field-grid-2">
+          <label class="field">
+            <span>环境名称</span>
+            <input type="text" id="pfName" required placeholder="Env-owner1" />
+          </label>
+          <label class="field">
+            <span>浏览器引擎</span>
+            <select id="pfEngine">
+              <option value="chrome">官方 Google Chrome（推荐）</option>
+              <option value="chromium">Playwright 内置 Chromium</option>
+              <option value="cdp">外部 CDP 指纹浏览器（BitBrowser / AdsPower / 远程 Chrome）</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field hidden" id="pfCdpField">
+          <span>外部 CDP 调试地址（ws:// 或 http://host:port）</span>
+          <input type="text" id="pfCdpUrl" class="mono" placeholder="http://127.0.0.1:9222 或 ws://..." />
+        </label>
+
+        <div class="field-grid-2">
+          <label class="field">
+            <span>窗口分辨率预设</span>
+            <select id="pfViewportPreset">
+              <option value="1280x820">1280 × 820（标准笔记本）</option>
+              <option value="1366x768">1366 × 768（常见桌面）</option>
+              <option value="1440x900">1440 × 900（MacBook / 宽屏）</option>
+              <option value="1280x800">1280 × 800（16:10 宽屏）</option>
+              <option value="1360x768">1360 × 768（标准宽屏）</option>
+              <option value="1400x840">1400 × 840（中宽屏）</option>
+              <option value="custom">自定义尺寸...</option>
+            </select>
+          </label>
+          <div class="field">
+            <span>宽 × 高 &amp; 缩放比</span>
+            <div class="inline-pair">
+              <input type="number" id="pfWidth" min="800" max="3840" value="1280" class="mono" />
+              <input type="number" id="pfHeight" min="600" max="2160" value="820" class="mono" />
+              <select id="pfDpr" style="width:82px;flex-shrink:0">
+                <option value="1">1x</option>
+                <option value="2">2x</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-grid-2">
+          <label class="field">
+            <span>系统时区（建议与出口代理 IP 一致）</span>
+            <input type="text" id="pfTimezone" class="mono" list="pfTimezoneList" placeholder="America/New_York" />
+            <datalist id="pfTimezoneList">
+              <option value="America/New_York">美国东部 (New York)</option>
+              <option value="America/Chicago">美国中部 (Chicago)</option>
+              <option value="America/Denver">美国山地 (Denver)</option>
+              <option value="America/Los_Angeles">美国西部 (Los Angeles)</option>
+              <option value="America/Toronto">加拿大 (Toronto)</option>
+              <option value="Europe/London">英国 (London)</option>
+              <option value="Europe/Berlin">德国 (Berlin)</option>
+              <option value="Asia/Tokyo">日本 (Tokyo)</option>
+              <option value="Asia/Singapore">新加坡 (Singapore)</option>
+              <option value="Asia/Hong_Kong">香港 (Hong Kong)</option>
+            </datalist>
+          </label>
+          <div class="field-grid-2" style="gap:8px">
+            <label class="field">
+              <span>语言 Locale</span>
+              <input type="text" id="pfLocale" class="mono" list="pfLocaleList" placeholder="en-US" />
+              <datalist id="pfLocaleList">
+                <option value="en-US">en-US</option>
+                <option value="en-GB">en-GB</option>
+                <option value="en-CA">en-CA</option>
+                <option value="ja-JP">ja-JP</option>
+                <option value="en-SG">en-SG</option>
+                <option value="de-DE">de-DE</option>
+                <option value="zh-CN">zh-CN</option>
+              </datalist>
+            </label>
+            <label class="field">
+              <span>主题配色</span>
+              <select id="pfColorScheme">
+                <option value="light">浅色 Light</option>
+                <option value="dark">深色 Dark</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <label class="field">
+          <span>自定义 User-Agent（已停用：始终使用真实原生 UA，保证 UA / Client Hints / platform 一致）</span>
+          <input type="text" id="pfUserAgent" class="mono" placeholder="已停用：自动使用浏览器真实原生 UA" disabled />
+        </label>
+
+        <label class="field">
+          <span>该环境独立代理覆盖（留空则自动继承账号代理 / 全局 711Proxy 账号长粘性 IP）</span>
+          <input type="text" id="pfProxyOverride" class="mono" placeholder="留空推荐：自动走全局 711Proxy 独立粘性 IP" />
+        </label>
+
+        <label class="field">
+          <span>环境备注</span>
+          <input type="text" id="pfNotes" placeholder="可选备注信息" />
+        </label>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnPfRandomize" style="margin-right:auto">🎲 随机一套桌面参数</button>
+          <button type="button" class="btn btn-ghost" data-close-modal="profileModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存环境配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/static/app.js?v=7"></script>
+</body>
+</html>

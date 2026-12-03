@@ -1,0 +1,1549 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import secrets
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from sqlalchemy.orm import Session
+
+from backend.config import get_settings
+from backend.crypto import generate_totp, get_crypto, utcnow
+from backend.database import SessionLocal
+from backend.models import Account, LoginTask, Team, TeamInvite, TeamMember
+from backend.services.profile_service import (
+    clean_singleton_locks,
+    detect_chrome_executable,
+    get_or_create_profile,
+    get_profile_dir,
+    profile_browser_manager,
+)
+from backend.services.settings_service import (
+    get_runtime_settings,
+    open_runtime_proxy,
+    write_log,
+)
+from backend.services.sync_service import sync_owner_account
+from backend.services.token_service import (
+    apply_token_bundle,
+    build_oauth_authorize_url,
+    encode_session_cookies,
+    exchange_code_for_tokens_sync,
+    generate_pkce_pair,
+)
+
+
+def parse_playwright_proxy(proxy_url: str | None) -> dict[str, str] | None:
+    """Parse HTTP/SOCKS5 proxy URL into Playwright's {server, username, password} dict."""
+    if not proxy_url or not proxy_url.strip():
+        return None
+    parsed = urlparse(proxy_url.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
+    server = f"{scheme}://{parsed.hostname}"
+    if parsed.port:
+        server = f"{server}:{parsed.port}"
+    cfg: dict[str, str] = {
+        "server": server,
+        "bypass": "localhost,127.0.0.1,::1",
+    }
+    if parsed.username:
+        cfg["username"] = parsed.username
+    if parsed.password:
+        cfg["password"] = parsed.password
+    return cfg
+
+
+class _OAuthCallbackServer:
+    """Minimal asyncio HTTP loopback listener for OpenAI OAuth PKCE callback."""
+
+    def __init__(self, host: str, port: int, expected_state: str) -> None:
+        self.host = host
+        self.port = port
+        self.expected_state = expected_state
+        self.server: asyncio.AbstractServer | None = None
+        self.result_future: asyncio.Future[dict[str, str]] = asyncio.get_running_loop().create_future()
+
+    async def start(self) -> None:
+        self.server = await asyncio.start_server(self._handle_client, self.host, self.port)
+
+    async def stop(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            try:
+                await self.server.wait_closed()
+            except Exception:
+                pass
+            self.server = None
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.read(8192), timeout=5)
+            request_line = raw.decode("utf-8", errors="ignore").splitlines()[0] if raw else ""
+            parts = request_line.split(" ")
+            path = parts[1] if len(parts) >= 2 else "/"
+            parsed = urlparse(path)
+
+            if parsed.path.startswith("/auth/callback"):
+                qs = parse_qs(parsed.query)
+                code = (qs.get("code") or [""])[0]
+                state = (qs.get("state") or [""])[0]
+                error = (qs.get("error") or [""])[0]
+                error_desc = (qs.get("error_description") or [""])[0]
+
+                if error:
+                    body = f"<html><body style='font-family:sans-serif;padding:24px'><h3>授权失败: {error}</h3><p>{error_desc}</p></body></html>"
+                    if not self.result_future.done():
+                        self.result_future.set_result({"error": f"{error}: {error_desc}"})
+                elif code and (not self.expected_state or state == self.expected_state):
+                    body = "<html><body style='font-family:sans-serif;padding:24px;background:#0d1117;color:#e6edf3'><h3>授权成功</h3><p>Team-RT 已捕获 OAuth 回调，正在保存 AT &amp; RT，可关闭窗口。</p></body></html>"
+                    if not self.result_future.done():
+                        self.result_future.set_result({"code": code, "state": state})
+                else:
+                    body = "<html><body style='font-family:sans-serif;padding:24px'><h3>State 校验失败</h3></body></html>"
+                    if not self.result_future.done():
+                        self.result_future.set_result({"error": "OAuth state mismatch or missing code"})
+            else:
+                body = "<html><body>OK</body></html>"
+
+            body_bytes = body.encode("utf-8")
+            response = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                f"Content-Length: {len(body_bytes)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii") + body_bytes
+            writer.write(response)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+class LoginQueueManager:
+    """
+    Sequential Playwright login worker (concurrency = 1).
+    Ensures clean noVNC screen ownership and conflict-free OAuth callback port 1455.
+    """
+
+    def __init__(self) -> None:
+        self._worker_task: asyncio.Task[None] | None = None
+        self._wake_event: asyncio.Event | None = None
+        self._shutdown = False
+        self._active_task_id: int | None = None
+        self._cancel_active_event: asyncio.Event | None = None
+
+    def start(self) -> None:
+        if self._worker_task is not None and not self._worker_task.done():
+            return
+        self._shutdown = False
+        self._wake_event = asyncio.Event()
+        self._mark_stale_tasks()
+        self._worker_task = asyncio.create_task(self._run_loop(), name="team-rt-login-worker")
+
+    async def stop(self) -> None:
+        self._shutdown = True
+        if self._cancel_active_event is not None:
+            self._cancel_active_event.set()
+        if self._wake_event is not None:
+            self._wake_event.set()
+        if self._worker_task is not None:
+            self._worker_task.cancel()
+            try:
+                await self._worker_task
+            except asyncio.CancelledError:
+                pass
+            self._worker_task = None
+        self._wake_event = None
+
+    def notify(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    def cancel_task(self, task_id: int) -> bool:
+        db = SessionLocal()
+        try:
+            task = db.get(LoginTask, task_id)
+            if task is None:
+                return False
+            if task.status == "queued":
+                task.status = "cancelled"
+                task.step = "cancelled"
+                task.message = "用户取消排队"
+                task.finished_at = utcnow()
+                db.commit()
+                return True
+            if task.status in {"running", "needs_human"} and self._active_task_id == task_id:
+                if self._cancel_active_event is not None:
+                    self._cancel_active_event.set()
+                return True
+            return False
+        finally:
+            db.close()
+
+    def cancel_tasks_for_account(self, account_id: int) -> None:
+        """Cancel any queued or active login task belonging to an account before deletion."""
+        db = SessionLocal()
+        try:
+            tasks = (
+                db.query(LoginTask)
+                .filter(
+                    LoginTask.account_id == account_id,
+                    LoginTask.status.in_(["queued", "running", "needs_human"]),
+                )
+                .all()
+            )
+            now = utcnow()
+            for t in tasks:
+                if t.status == "queued":
+                    t.status = "cancelled"
+                    t.step = "cancelled"
+                    t.message = "账号已删除，任务自动取消"
+                    t.finished_at = now
+                elif self._active_task_id == t.id and self._cancel_active_event is not None:
+                    self._cancel_active_event.set()
+            if tasks:
+                db.commit()
+        finally:
+            db.close()
+
+    def _mark_stale_tasks(self) -> None:
+        db = SessionLocal()
+        try:
+            stale = (
+                db.query(LoginTask)
+                .filter(LoginTask.status.in_(["running", "needs_human"]))
+                .all()
+            )
+            now = utcnow()
+            for t in stale:
+                t.status = "failed"
+                t.step = "interrupted"
+                t.error = "服务重启导致登录任务中断，请重新发起"
+                t.finished_at = now
+                acc = db.get(Account, t.account_id)
+                if acc and acc.auth_status in {"logging_in", "needs_human"}:
+                    acc.auth_status = "error"
+            if stale:
+                db.commit()
+        finally:
+            db.close()
+
+    async def _run_loop(self) -> None:
+        while not self._shutdown:
+            next_id = self._claim_next_task_id()
+            if next_id is None:
+                if self._wake_event is None:
+                    self._wake_event = asyncio.Event()
+                self._wake_event.clear()
+                try:
+                    await asyncio.wait_for(self._wake_event.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            self._active_task_id = next_id
+            self._cancel_active_event = asyncio.Event()
+            try:
+                await self._execute_task(next_id, self._cancel_active_event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._fail_task(next_id, f"登录执行器异常: {exc}")
+            finally:
+                self._active_task_id = None
+                self._cancel_active_event = None
+
+    def _claim_next_task_id(self) -> int | None:
+        db = SessionLocal()
+        try:
+            task = (
+                db.query(LoginTask)
+                .filter(LoginTask.status == "queued")
+                .order_by(LoginTask.created_at.asc(), LoginTask.id.asc())
+                .first()
+            )
+            if task is None:
+                return None
+            task.status = "running"
+            task.step = "starting_browser"
+            task.message = "正在启动浏览器环境..."
+            task.started_at = utcnow()
+            acc = db.get(Account, task.account_id)
+            if acc:
+                acc.auth_status = "logging_in"
+                acc.last_error = None
+            db.commit()
+            return task.id
+        finally:
+            db.close()
+
+    def _update_task(
+        self,
+        task_id: int,
+        *,
+        status: str | None = None,
+        step: str | None = None,
+        message: str | None = None,
+        error: str | None = None,
+        account_status: str | None = None,
+    ) -> None:
+        db = SessionLocal()
+        try:
+            task = db.get(LoginTask, task_id)
+            if task is None:
+                return
+            if status:
+                task.status = status
+            if step:
+                task.step = step
+            if message is not None:
+                task.message = message
+            if error is not None:
+                task.error = error
+            if status in {"succeeded", "failed", "cancelled"}:
+                task.finished_at = utcnow()
+            acc = db.get(Account, task.account_id)
+            if acc and account_status:
+                acc.auth_status = account_status
+                if error:
+                    acc.last_error = error
+                elif status == "succeeded":
+                    acc.last_error = None
+            db.commit()
+        finally:
+            db.close()
+
+    def _fail_task(self, task_id: int, error: str) -> None:
+        db = SessionLocal()
+        try:
+            task = db.get(LoginTask, task_id)
+            email = None
+            if task is not None:
+                acc = db.get(Account, task.account_id)
+                email = acc.email if acc else None
+                task.status = "failed"
+                task.step = "failed"
+                task.error = error
+                task.message = error
+                task.finished_at = utcnow()
+                if acc:
+                    acc.auth_status = "error"
+                    acc.last_error = error
+                db.commit()
+            write_log(db, "auth", f"自动登录失败: {error}", level="error", target=email)
+        finally:
+            db.close()
+
+    async def _execute_task(self, task_id: int, cancel_event: asyncio.Event) -> None:
+        env = get_settings()
+        crypto = get_crypto()
+
+        db = SessionLocal()
+        try:
+            task = db.get(LoginTask, task_id)
+            if task is None:
+                return
+            account = db.get(Account, task.account_id)
+            if account is None:
+                self._fail_task(task_id, "目标账号不存在")
+                return
+            runtime = get_runtime_settings(db)
+            profile = get_or_create_profile(db, account, commit=True)
+            profile.last_used_at = utcnow()
+            db.commit()
+            email = account.email
+            password = crypto.decrypt(account.password_enc)
+            totp_secret = crypto.decrypt(account.totp_secret_enc)
+            account_proxy_override = (profile.proxy_override or "").strip() or account.proxy_url
+            client_id = account.client_id or runtime.oauth_client_id
+            impersonate = runtime.default_impersonate
+            mode = task.mode
+            account_id = account.id
+            account_role = account.role
+            target_team_names: list[str] = []
+            if task.target_workspace_id:
+                t_row = db.query(Team).filter(Team.account_id == task.target_workspace_id).first()
+                if t_row and t_row.name and t_row.name.strip():
+                    target_team_names.append(t_row.name.strip())
+            email_low = email.strip().lower()
+            inv_tids = [r[0] for r in db.query(TeamInvite.team_id).filter(TeamInvite.email == email_low).all()]
+            mem_tids = [r[0] for r in db.query(TeamMember.team_id).filter(TeamMember.email == email_low).all()]
+            own_tids = [r[0] for r in db.query(Team.id).filter(Team.owner_account_id == account.id).all()]
+            for tid in dict.fromkeys([*inv_tids, *mem_tids, *own_tids]):
+                t_row = db.get(Team, tid)
+                if t_row and t_row.name and t_row.name.strip() and t_row.name.strip() not in target_team_names:
+                    target_team_names.append(t_row.name.strip())
+            profile_name = profile.profile_name
+            profile_engine = profile.engine
+            profile_cdp_url = (profile.cdp_url or "").strip()
+            profile_vp_w = profile.viewport_width
+            profile_vp_h = profile.viewport_height
+            profile_dpr = profile.device_scale_factor
+            profile_tz = (profile.timezone_id or "America/New_York").strip()
+            profile_locale = (profile.locale or "en-US").strip()
+            profile_color_scheme = profile.color_scheme if profile.color_scheme in {"light", "dark"} else "light"
+        finally:
+            db.close()
+
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self._fail_task(task_id, "未安装 playwright，请执行 pip install playwright && playwright install chromium")
+            return
+
+        redirect_uri = f"http://localhost:{env.oauth_callback_port}/auth/callback"
+        state = secrets.token_urlsafe(24)
+        code_verifier, code_challenge = generate_pkce_pair()
+        use_oauth = mode in {"oauth_and_session", "oauth_only"}
+
+        callback_server: _OAuthCallbackServer | None = None
+        if use_oauth:
+            callback_server = _OAuthCallbackServer(env.oauth_callback_host, env.oauth_callback_port, state)
+            try:
+                await callback_server.start()
+            except OSError as exc:
+                self._fail_task(task_id, f"无法监听 OAuth 回调端口 {env.oauth_callback_port}: {exc}")
+                return
+
+        browser = None
+        persistent_context = None
+        cdp_owned_page = None
+        is_external_cdp = False
+
+        # Ensure any standalone noVNC interactive Chrome window on this profile closes cleanly first
+        await profile_browser_manager.close_active(only_account_id=account_id)
+
+        try:
+            async with open_runtime_proxy(
+                runtime,
+                account_proxy_url=account_proxy_override,
+                account_hint=email.split("@")[0],
+            ) as (proxy_url, chain_desc):
+                proxy_cfg = parse_playwright_proxy(proxy_url)
+                async with async_playwright() as pw:
+                    common_args = [
+                        f"--window-size={profile_vp_w},{profile_vp_h}",
+                        "--window-position=0,0",
+                        f"--lang={profile_locale}",
+                        "--disable-blink-features=AutomationControlled",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    ]
+                    if get_settings().running_in_docker:
+                        common_args[:0] = ["--no-sandbox", "--disable-dev-shm-usage"]
+                    use_chrome_channel = profile_engine == "chrome" and bool(detect_chrome_executable())
+                    actual_engine = (
+                        "cdp"
+                        if (profile_engine == "cdp" and profile_cdp_url)
+                        else ("chrome" if use_chrome_channel else "chromium")
+                    )
+
+                    if actual_engine == "cdp":
+                        is_external_cdp = True
+                        browser = await pw.chromium.connect_over_cdp(profile_cdp_url)
+                        context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                        page = await context.new_page()
+                        cdp_owned_page = page
+                    elif runtime.playwright_persist_profile:
+                        profile_dir = get_profile_dir(account_id)
+                        profile_dir.mkdir(parents=True, exist_ok=True)
+                        clean_singleton_locks(profile_dir)
+                        ctx_kwargs: dict[str, Any] = {
+                            "headless": env.playwright_headless,
+                            "args": common_args,
+                            "ignore_default_args": ["--enable-automation"],
+                            "viewport": {"width": profile_vp_w, "height": profile_vp_h},
+                            "device_scale_factor": profile_dpr,
+                            "locale": profile_locale,
+                            "timezone_id": profile_tz,
+                            "color_scheme": profile_color_scheme,
+                        }
+                        if use_chrome_channel:
+                            ctx_kwargs["channel"] = "chrome"
+                        if proxy_cfg:
+                            ctx_kwargs["proxy"] = proxy_cfg
+                        context = await pw.chromium.launch_persistent_context(str(profile_dir), **ctx_kwargs)
+                        persistent_context = context
+                        page = context.pages[0] if context.pages else await context.new_page()
+                    else:
+                        launch_kwargs: dict[str, Any] = {
+                            "headless": env.playwright_headless,
+                            "args": common_args,
+                            "ignore_default_args": ["--enable-automation"],
+                        }
+                        if use_chrome_channel:
+                            launch_kwargs["channel"] = "chrome"
+                        if proxy_cfg:
+                            launch_kwargs["proxy"] = proxy_cfg
+                        browser = await pw.chromium.launch(**launch_kwargs)
+                        new_ctx_kwargs: dict[str, Any] = {
+                            "viewport": {"width": profile_vp_w, "height": profile_vp_h},
+                            "device_scale_factor": profile_dpr,
+                            "locale": profile_locale,
+                            "timezone_id": profile_tz,
+                            "color_scheme": profile_color_scheme,
+                        }
+                        context = await browser.new_context(**new_ctx_kwargs)
+                        page = await context.new_page()
+
+                    # Intercept http://localhost:1455/auth/callback* directly inside Playwright!
+                    # Crucial because Playwright forces localhost through configured upstream proxies
+                    # (Chromium <-loopback>), which would otherwise fail with ERR_EMPTY_RESPONSE.
+                    intercepted_oauth: asyncio.Future[dict[str, str]] = asyncio.get_running_loop().create_future()
+
+                    def _capture_callback_url(raw_url: str) -> dict[str, str] | None:
+                        if "/auth/callback" not in raw_url:
+                            return None
+                        parsed_cb = urlparse(raw_url)
+                        qs = parse_qs(parsed_cb.query)
+                        if qs.get("error"):
+                            return {
+                                "error": f"{(qs.get('error') or [''])[0]}: {(qs.get('error_description') or [''])[0]}"
+                            }
+                        cb_code = (qs.get("code") or [""])[0]
+                        cb_state = (qs.get("state") or [""])[0]
+                        if cb_code:
+                            if state and cb_state and cb_state != state:
+                                return {"error": "OAuth state mismatch"}
+                            return {"code": cb_code, "state": cb_state}
+                        return None
+
+                    if use_oauth:
+                        async def _route_oauth_callback(route: Any) -> None:
+                            req_url = route.request.url
+                            res = _capture_callback_url(req_url)
+                            if res is not None and not intercepted_oauth.done():
+                                intercepted_oauth.set_result(res)
+                            html = (
+                                "<html><body style='font-family:sans-serif;padding:32px;background:#090c10;color:#10b981'>"
+                                "<h2>✓ OAuth 回调已捕获</h2>"
+                                "<p style='color:#9aa7b8'>Team-RT 正在换取并保存 AT &amp; RT，请稍候片刻，无需操作...</p>"
+                                "</body></html>"
+                            )
+                            await route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+
+                        await context.route("**/auth/callback*", _route_oauth_callback)
+
+                        def _on_request(req: Any) -> None:
+                            res = _capture_callback_url(req.url)
+                            if res is not None and not intercepted_oauth.done():
+                                intercepted_oauth.set_result(res)
+
+                        context.on("request", _on_request)
+
+                    target_url = (
+                        build_oauth_authorize_url(state, code_challenge, client_id=client_id, redirect_uri=redirect_uri)
+                        if use_oauth
+                        else "https://chatgpt.com/"
+                    )
+                    self._update_task(
+                        task_id,
+                        status="running",
+                        step="navigating",
+                        message=f"正在打开 OpenAI 登录页（{'OAuth PKCE 拿 RT+AT' if use_oauth else 'Web 网页登录拿 AT+ST'} · 环境: {profile_name} [{actual_engine}] · 通道: {chain_desc}）...",
+                    )
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+
+                    email_attempts = 0
+                    last_email_url = ""
+                    last_email_ts = 0.0
+                    pwd_attempts = 0
+                    last_pwd_url = ""
+                    last_pwd_ts = 0.0
+                    totp_attempts = 0
+                    last_totp_code = ""
+                    ws_attempts = 0
+                    last_ws_ts = 0.0
+                    last_login_btn_ts = 0.0
+                    last_session_check_ts = 0.0
+                    visited_auth_host = False
+                    in_human_gate = False
+                    last_ui_key: tuple[str, str, str, str | None] | None = None
+
+                    def _set_ui(
+                        status: str,
+                        step: str,
+                        message: str,
+                        *,
+                        account_status: str | None = None,
+                    ) -> None:
+                        nonlocal last_ui_key
+                        key = (status, step, message, account_status)
+                        if key != last_ui_key:
+                            last_ui_key = key
+                            self._update_task(
+                                task_id,
+                                status=status,
+                                step=step,
+                                message=message,
+                                account_status=account_status,
+                            )
+
+                    deadline = asyncio.get_running_loop().time() + max(60, env.playwright_timeout_seconds)
+
+                    oauth_result: dict[str, str] | None = None
+                    session_bundle: dict[str, Any] | None = None
+
+                    while asyncio.get_running_loop().time() < deadline:
+                        now = asyncio.get_running_loop().time()
+                        if cancel_event.is_set() or self._shutdown:
+                            self._update_task(
+                                task_id,
+                                status="cancelled",
+                                step="cancelled",
+                                message="登录任务已被用户取消",
+                                account_status="unverified",
+                            )
+                            return
+
+                        # 1. Check OAuth callback completion (Playwright route/request interceptor OR loopback server OR page.url)
+                        if use_oauth:
+                            if intercepted_oauth.done():
+                                oauth_result = intercepted_oauth.result()
+                                break
+                            if callback_server and callback_server.result_future.done():
+                                oauth_result = callback_server.result_future.result()
+                                break
+                            direct_res = _capture_callback_url(page.url or "")
+                            if direct_res is not None:
+                                oauth_result = direct_res
+                                break
+
+                        # 2. Inspect page for human verification / phone / email OTP challenges FIRST
+                        # IMPORTANT: Never attempt to solve or bypass CAPTCHA/Turnstile; pause for human completion.
+                        # Running this before _try_capture_web_session avoids sending /api/auth/session fetches
+                        # while the page is sitting on a Cloudflare challenge.
+                        current_url = page.url or ""
+                        if "auth.openai.com" in current_url or "/auth/" in current_url:
+                            visited_auth_host = True
+
+                        human_reason = await self._detect_human_gate(page)
+                        if human_reason:
+                            in_human_gate = True
+                            _set_ui(
+                                "needs_human",
+                                "waiting_human_verification",
+                                human_reason,
+                                account_status="needs_human",
+                            )
+                            await asyncio.sleep(1.2)
+                            continue
+
+                        # 3. Check Web Session completion (for session_only mode, only when NOT on a human gate)
+                        if not use_oauth and current_url.startswith("https://chatgpt.com") and "/auth/" not in current_url:
+                            has_st_cookie = False
+                            try:
+                                ck_list = await context.cookies(["https://chatgpt.com"])
+                                has_st_cookie = any(
+                                    (c.get("name") or "").startswith("__Secure-next-auth.session-token") and c.get("value")
+                                    for c in ck_list
+                                )
+                            except Exception:
+                                has_st_cookie = False
+
+                            if has_st_cookie or visited_auth_host or (now - last_session_check_ts >= 3.5):
+                                last_session_check_ts = now
+                                session_bundle = await self._try_capture_web_session(page, context)
+                                if session_bundle and session_bundle.get("access_token"):
+                                    break
+
+                        # 4. Auto-fill in strict priority: 2FA -> Password -> Email -> Workspace/Consent -> Landing Log in
+                        # Checking inputs BEFORE landing-page "Log in" prevents infinite loops when ChatGPT opens
+                        # the "Log in or sign up" modal on top of chatgpt.com while the header button stays in DOM.
+                        try:
+                            if totp_secret and totp_attempts < 3:
+                                is_mfa_page = await self._is_authenticator_totp_step(page)
+                                if is_mfa_page:
+                                    code_input = await self._find_first_visible(
+                                        page,
+                                        [
+                                            "[role='dialog'] input[autocomplete='one-time-code']",
+                                            "[role='dialog'] input[name='code']",
+                                            "input[name='code']",
+                                            "input[autocomplete='one-time-code']",
+                                            "input[inputmode='numeric']",
+                                        ],
+                                        require_editable=True,
+                                    )
+                                    if code_input is not None:
+                                        in_human_gate = False
+                                        totp_info = generate_totp(totp_secret)
+                                        if totp_info["remaining"] <= 3 or totp_info["code"] == last_totp_code:
+                                            _set_ui(
+                                                "running",
+                                                "waiting_totp_window",
+                                                "等待下一轮 2FA 验证码刷新窗口...",
+                                                account_status="logging_in",
+                                            )
+                                            await asyncio.sleep(totp_info["remaining"] + 1)
+                                            totp_info = generate_totp(totp_secret)
+                                        code = totp_info["code"]
+                                        last_totp_code = code
+                                        totp_attempts += 1
+                                        _set_ui(
+                                            "running",
+                                            "filling_2fa",
+                                            "正在自动填入 2FA 验证码...",
+                                            account_status="logging_in",
+                                        )
+                                        await code_input.fill(code, timeout=5000)
+                                        await asyncio.sleep(0.4)
+                                        await self._click_continue(page, input_loc=code_input)
+                                        await asyncio.sleep(1.5)
+                                        continue
+
+                            if password and pwd_attempts < 3:
+                                pwd_input = await self._find_password_input(page)
+                                if pwd_input is not None and (current_url != last_pwd_url or (now - last_pwd_ts) > 8.0):
+                                    in_human_gate = False
+                                    _set_ui(
+                                        "running",
+                                        "filling_password",
+                                        "正在填入账号密码...",
+                                        account_status="logging_in",
+                                    )
+                                    await pwd_input.fill(password, timeout=5000)
+                                    await asyncio.sleep(0.3)
+                                    await self._click_continue(page, input_loc=pwd_input)
+                                    pwd_attempts += 1
+                                    last_pwd_url = current_url
+                                    last_pwd_ts = now
+                                    await asyncio.sleep(1.5)
+                                    continue
+
+                            if email_attempts < 3:
+                                email_input = await self._find_email_input(page)
+                                if email_input is not None and (current_url != last_email_url or (now - last_email_ts) > 8.0):
+                                    in_human_gate = False
+                                    _set_ui(
+                                        "running",
+                                        "filling_email",
+                                        f"正在填入邮箱 {email}...",
+                                        account_status="logging_in",
+                                    )
+                                    await email_input.fill(email, timeout=5000)
+                                    await asyncio.sleep(0.3)
+                                    await self._click_continue(page, input_loc=email_input)
+                                    email_attempts += 1
+                                    last_email_url = current_url
+                                    last_email_ts = now
+                                    await asyncio.sleep(1.5)
+                                    continue
+
+                            ws_auto_msg, workspace_hint = await self._handle_workspace_or_consent(
+                                page,
+                                target_team_names=target_team_names,
+                                allow_auto_select=(ws_attempts < 4 and (now - last_ws_ts) > 2.5),
+                            )
+                            if ws_auto_msg:
+                                in_human_gate = False
+                                ws_attempts += 1
+                                last_ws_ts = now
+                                _set_ui(
+                                    "running",
+                                    "selecting_workspace",
+                                    ws_auto_msg,
+                                    account_status="logging_in",
+                                )
+                                await asyncio.sleep(1.8)
+                                continue
+                            if workspace_hint:
+                                in_human_gate = True
+                                _set_ui(
+                                    "needs_human",
+                                    "waiting_workspace_or_consent",
+                                    workspace_hint,
+                                    account_status="needs_human",
+                                )
+                                await asyncio.sleep(1.2)
+                                continue
+
+                            if "chatgpt.com" in current_url and email_attempts == 0 and (now - last_login_btn_ts) > 8.0:
+                                login_btn = await self._find_chatgpt_login_button(page)
+                                if login_btn is not None:
+                                    in_human_gate = False
+                                    _set_ui(
+                                        "running",
+                                        "clicking_login",
+                                        "正在点击 ChatGPT 登录入口...",
+                                        account_status="logging_in",
+                                    )
+                                    await login_btn.click(timeout=5000)
+                                    last_login_btn_ts = now
+                                    await asyncio.sleep(1.5)
+                                    continue
+
+                            if in_human_gate:
+                                in_human_gate = False
+                                _set_ui(
+                                    "running",
+                                    "waiting_redirect",
+                                    "人工步骤已完成，正在等待页面跳转与捕获凭据...",
+                                    account_status="logging_in",
+                                )
+                        except Exception:
+                            pass
+
+                        await asyncio.sleep(0.8)
+
+                    if use_oauth and oauth_result is None:
+                        self._fail_task(task_id, f"登录超时（{env.playwright_timeout_seconds} 秒内未收到 OAuth 回调）")
+                        return
+                    if not use_oauth and (not session_bundle or not session_bundle.get("access_token")):
+                        self._fail_task(task_id, f"登录超时（{env.playwright_timeout_seconds} 秒内未获取到 Web Session AT）")
+                        return
+
+                    at: str | None = None
+                    rt: str | None = None
+                    id_token: str | None = None
+                    st: str | None = None
+                    oai_device_id: str | None = None
+                    expires_in: int | None = None
+                    expires_iso: str | None = None
+                    token_source = "oauth" if use_oauth else "session"
+
+                    if use_oauth and oauth_result:
+                        if oauth_result.get("error"):
+                            self._fail_task(task_id, f"OAuth 授权返回错误: {oauth_result['error']}")
+                            return
+                        self._update_task(task_id, status="running", step="exchanging_token", message="已捕获回调，正在换取 AT & RT...")
+                        token_data = await asyncio.to_thread(
+                            exchange_code_for_tokens_sync,
+                            oauth_result["code"],
+                            code_verifier,
+                            client_id,
+                            redirect_uri,
+                            proxy_url,
+                            impersonate,
+                        )
+                        at = token_data.get("access_token")
+                        rt = token_data.get("refresh_token")
+                        id_token = token_data.get("id_token")
+                        expires_in = token_data.get("expires_in")
+
+                        # Persist OAuth AT/RT immediately so secondary ST capture can never jeopardize them
+                        db = SessionLocal()
+                        try:
+                            acc = db.get(Account, account_id)
+                            if acc is not None:
+                                apply_token_bundle(
+                                    db,
+                                    acc,
+                                    access_token=at,
+                                    refresh_token=rt,
+                                    id_token=id_token,
+                                    token_source="oauth",
+                                    expires_in=expires_in,
+                                    commit=True,
+                                )
+                        finally:
+                            db.close()
+
+                        if mode == "oauth_and_session":
+                            self._update_task(task_id, status="running", step="capturing_session", message="已保存 OAuth AT/RT，正在顺带提取 Web Session 备份...")
+                            try:
+                                await page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=15000)
+                                await asyncio.sleep(1.2)
+                                extra = await self._try_capture_web_session(page, context)
+                                if extra:
+                                    st = extra.get("session_token")
+                                    oai_device_id = extra.get("oai_device_id")
+                            except Exception:
+                                pass
+                    elif session_bundle:
+                        at = session_bundle.get("access_token")
+                        st = session_bundle.get("session_token")
+                        oai_device_id = session_bundle.get("oai_device_id")
+                        expires_iso = session_bundle.get("expires")
+
+                    db = SessionLocal()
+                    try:
+                        acc = db.get(Account, account_id)
+                        if acc is not None:
+                            apply_token_bundle(
+                                db,
+                                acc,
+                                access_token=at,
+                                refresh_token=rt,
+                                session_token=st,
+                                id_token=id_token,
+                                oai_device_id=oai_device_id,
+                                token_source=token_source,
+                                expires_in=expires_in,
+                                expires_iso=expires_iso,
+                                commit=True,
+                            )
+                            write_log(
+                                db,
+                                "auth",
+                                f"浏览器登录成功：已保存 {'RT + AT' if rt else 'AT'}{' + ST' if st else ''}（通道: {chain_desc}）",
+                                target=acc.email,
+                            )
+                    finally:
+                        db.close()
+
+                    sync_note = ""
+                    if account_role == "owner":
+                        self._update_task(task_id, status="running", step="syncing_teams", message="登录成功，正在同步母号 Team 席位信息...")
+                        db = SessionLocal()
+                        try:
+                            info = await sync_owner_account(db, account_id)
+                            sync_note = f" · 已同步 {len(info.get('synced_team_ids') or [])} 个 Team"
+                        except Exception as exc:
+                            sync_note = f" · Team 同步失败（可在账号池点「同步车」重试）: {exc}"
+                        finally:
+                            db.close()
+
+                    self._update_task(
+                        task_id,
+                        status="succeeded",
+                        step="completed",
+                        message=f"登录成功（已获取 {'RT + AT' if rt else 'AT'}{' + ST' if st else ''}）{sync_note}",
+                        account_status="active",
+                    )
+        finally:
+            if cdp_owned_page is not None:
+                try:
+                    await cdp_owned_page.close()
+                except Exception:
+                    pass
+            if persistent_context is not None:
+                try:
+                    await persistent_context.close()
+                except Exception:
+                    pass
+            if browser is not None and not is_external_cdp:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+            if callback_server is not None:
+                await callback_server.stop()
+
+    _EXCLUDED_SUBMIT_WORDS = (
+        "google",
+        "apple",
+        "microsoft",
+        "phone",
+        "sso",
+        "passkey",
+        "resend",
+        "back",
+        "edit",
+        "cancel",
+        "sign up",
+        "create",
+        "forgot",
+        "try another",
+        "log out",
+        "sign out",
+    )
+
+    @classmethod
+    def _is_safe_submit_label(cls, text: str) -> bool:
+        norm = " ".join((text or "").strip().lower().split())
+        if not norm:
+            return True
+        return not any(w in norm for w in cls._EXCLUDED_SUBMIT_WORDS)
+
+    @staticmethod
+    async def _find_first_visible(
+        page: Any,
+        selectors: list[str],
+        *,
+        require_editable: bool = False,
+    ) -> Any | None:
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                cnt = await loc.count()
+                for idx in range(min(cnt, 4)):
+                    el = loc.nth(idx)
+                    if not await el.is_visible():
+                        continue
+                    if require_editable:
+                        if not await el.is_enabled():
+                            continue
+                        if not await el.is_editable():
+                            continue
+                    return el
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    async def _first_editable_from_locator(loc: Any) -> Any | None:
+        try:
+            cnt = await loc.count()
+            for idx in range(min(cnt, 4)):
+                el = loc.nth(idx)
+                if await el.is_visible() and await el.is_enabled() and await el.is_editable():
+                    return el
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    async def _get_visible_dialog(page: Any) -> Any | None:
+        try:
+            dialogs = page.locator("[role='dialog'], dialog, [aria-modal='true']")
+            cnt = await dialogs.count()
+            for idx in range(min(cnt, 4)):
+                dlg = dialogs.nth(idx)
+                if await dlg.is_visible():
+                    return dlg
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    async def _find_password_input(cls, page: Any) -> Any | None:
+        el = await cls._find_first_visible(
+            page,
+            [
+                "[role='dialog'] input[type='password']",
+                "dialog input[type='password']",
+                "[aria-modal='true'] input[type='password']",
+                "input[name='password']",
+                "input[type='password']",
+                "input[autocomplete='current-password']",
+                "input[placeholder*='Password' i]",
+            ],
+            require_editable=True,
+        )
+        if el is not None:
+            return el
+        for method in ("get_by_label", "get_by_placeholder"):
+            try:
+                fn = getattr(page, method, None)
+                if fn:
+                    found = await cls._first_editable_from_locator(fn(re.compile(r"password|密码", re.I)))
+                    if found is not None:
+                        return found
+            except Exception:
+                continue
+        return None
+
+    @classmethod
+    async def _find_email_input(cls, page: Any) -> Any | None:
+        dialog = await cls._get_visible_dialog(page)
+        el = await cls._find_first_visible(
+            page,
+            [
+                "[role='dialog'] input[type='email']",
+                "dialog input[type='email']",
+                "[aria-modal='true'] input[type='email']",
+                "[role='dialog'] input[name='email']",
+                "[role='dialog'] input[name='username']",
+                "[role='dialog'] input[id='email-input']",
+                "[role='dialog'] input[placeholder*='Email' i]",
+                "[role='dialog'] input[aria-label*='Email' i]",
+                "[role='dialog'] input[placeholder*='邮箱']",
+                "input[name='email']",
+                "input[name='username']",
+                "input[id='email-input']",
+                "input[type='email']",
+                "input[autocomplete='username']",
+                "input[autocomplete='email']",
+                "input[placeholder*='Email' i]",
+                "input[aria-label*='Email' i]",
+                "input[placeholder*='邮箱']",
+            ],
+            require_editable=True,
+        )
+        if el is not None:
+            return el
+
+        scopes = [dialog, page] if dialog is not None else [page]
+        email_re = re.compile(r"email|邮箱", re.I)
+        for scope in scopes:
+            for method in ("get_by_placeholder", "get_by_label"):
+                try:
+                    fn = getattr(scope, method, None)
+                    if fn:
+                        found = await cls._first_editable_from_locator(fn(email_re))
+                        if found is not None:
+                            return found
+                except Exception:
+                    continue
+
+        # Fallback inside an open login dialog: single editable text input
+        if dialog is not None:
+            try:
+                dlg_text = (await dialog.inner_text(timeout=1500)).lower()
+                if any(w in dlg_text for w in ("log in", "sign up", "email", "登录", "邮箱")):
+                    txt_inputs = dialog.locator("input[type='text'], input:not([type])")
+                    if await txt_inputs.count() == 1:
+                        found = await cls._first_editable_from_locator(txt_inputs)
+                        if found is not None:
+                            return found
+            except Exception:
+                pass
+        return None
+
+    @classmethod
+    async def _find_chatgpt_login_button(cls, page: Any) -> Any | None:
+        """
+        Locate the ChatGPT landing-page 'Log in' button safely.
+        If a modal dialog is already open (e.g. 'Log in or sign up'), ONLY click an exact
+        'Log in' button inside that dialog; NEVER try to click the occluded header button behind it.
+        """
+        exact_login_re = re.compile(r"^\s*(log\s*in|sign\s*in|登录)\s*$", re.I)
+        dialog = await cls._get_visible_dialog(page)
+        if dialog is not None:
+            try:
+                in_dlg = dialog.get_by_role("button", name=exact_login_re)
+                if await in_dlg.count() > 0 and await in_dlg.first.is_visible() and await in_dlg.first.is_enabled():
+                    return in_dlg.first
+            except Exception:
+                pass
+            return None
+
+        for sel in ("button[data-testid='login-button']",):
+            try:
+                loc = page.locator(sel)
+                if await loc.count() > 0 and await loc.first.is_visible() and await loc.first.is_enabled():
+                    return loc.first
+            except Exception:
+                continue
+
+        try:
+            btn = page.get_by_role("button", name=exact_login_re)
+            if await btn.count() > 0 and await btn.first.is_visible() and await btn.first.is_enabled():
+                return btn.first
+        except Exception:
+            pass
+
+        try:
+            link = page.get_by_role("link", name=exact_login_re)
+            if await link.count() > 0 and await link.first.is_visible():
+                return link.first
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    async def _click_continue(cls, page: Any, input_loc: Any | None = None) -> bool:
+        """
+        Click the exact primary Continue/Submit button, scoped to an open dialog first.
+        Explicitly refuses social/phone OAuth buttons like 'Continue with Google/Apple/phone'.
+        """
+        dialog = await cls._get_visible_dialog(page)
+        scopes = [dialog, page] if dialog is not None else [page]
+        primary_re = re.compile(r"^\s*(continue|继续|verify|next|submit|验证|下一步)\s*$", re.I)
+        login_re = re.compile(r"^\s*(log\s*in|sign\s*in|登录)\s*$", re.I)
+
+        async def _try_click(loc: Any) -> bool:
+            try:
+                cnt = await loc.count()
+            except Exception:
+                return False
+            for idx in range(min(cnt, 6)):
+                btn = loc.nth(idx)
+                try:
+                    if not await btn.is_visible() or not await btn.is_enabled():
+                        continue
+                    label = await btn.inner_text(timeout=1500)
+                    if not cls._is_safe_submit_label(label):
+                        continue
+                    await btn.click(timeout=4000)
+                    return True
+                except Exception:
+                    continue
+            return False
+
+        for scope in scopes:
+            # 1. Exact Continue / Verify / Next / Submit button
+            if await _try_click(scope.get_by_role("button", name=primary_re)):
+                return True
+            # 2. Exact Log in / Sign in button inside a form or dialog
+            if await _try_click(scope.locator("form button, [role='dialog'] button").filter(has_text=login_re)):
+                return True
+            # 3. Explicit form submit buttons (filtered against social providers)
+            if await _try_click(
+                scope.locator("button[type='submit'][name='action'], form button[type='submit'], [role='dialog'] button[type='submit']")
+            ):
+                return True
+            if await _try_click(scope.locator("button[type='submit']")):
+                return True
+
+        # 4. Safe fallback: submit the active input with Enter
+        if input_loc is not None:
+            try:
+                await input_loc.press("Enter", timeout=3000)
+                return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    async def _detect_human_gate(page: Any) -> str | None:
+        url = (page.url or "").lower()
+        try:
+            title = (await asyncio.wait_for(page.title(), timeout=3.0) or "").lower()
+        except Exception:
+            title = ""
+
+        if "just a moment" in title or "attention required" in title or "challenges.cloudflare.com" in url:
+            return "检测到 Cloudflare 人机验证门禁，请手动完成验证；若服务器浏览器反复循环过不去，请取消任务，改用本地正常浏览器登录后通过「粘贴Token」(/api/auth/session) 或「🔗 OAuth」导入。"
+
+        # Turnstile / Arkose / reCAPTCHA iframe detection (visible widgets only)
+        try:
+            cf_iframe = page.locator(
+                "iframe[src*='challenges.cloudflare.com'], iframe[src*='arkoselabs'], iframe[src*='recaptcha'], iframe[title*='human']"
+            )
+            cnt = await cf_iframe.count()
+            for idx in range(min(cnt, 5)):
+                if await cf_iframe.nth(idx).is_visible():
+                    return "页面出现安全验证组件，请手动完成验证；若服务器浏览器反复循环过不去，请取消任务，改用本地正常浏览器登录后通过「粘贴Token」或「🔗 OAuth」导入。"
+        except Exception:
+            pass
+
+        # Phone number verification / Email OTP verification page (distinct from Authenticator TOTP)
+        try:
+            body_text = (await page.inner_text("body", timeout=3000))[:1800].lower()
+            if (
+                "verify your phone" in body_text
+                or "enter your phone number" in body_text
+                or ("phone number" in body_text and ("send code" in body_text or "sms" in body_text or "whatsapp" in body_text))
+            ):
+                return "OpenAI 要求手机号验证（通常仅 Codex OAuth 新号触发；如该号为母号或只需网页踢拉，可取消后改用「仅 Web 登录」拿 AT+ST）。"
+            if (
+                "/email-verification" in url
+                or "check your inbox" in body_text
+                or "check your email" in body_text
+                or "enter the code we sent" in body_text
+                or "code we just sent" in body_text
+                or "we sent a code to" in body_text
+                or "sent a temporary" in body_text
+                or "sent a login code" in body_text
+                or "sent a verification code" in body_text
+                or "email verification" in body_text
+            ):
+                return "OpenAI 要求输入邮箱一次性验证码，请在实时浏览器画面中填入验证码，完成后系统将自动捕获 Token。"
+        except Exception:
+            pass
+
+        return None
+
+    @classmethod
+    async def _is_authenticator_totp_step(cls, page: Any) -> bool:
+        url = (page.url or "").lower()
+        if "/password" in url or "/email-verification" in url:
+            return False
+        # Never confuse the password page (which may show a 'Log in with a one-time code' link) with 2FA TOTP
+        try:
+            if await cls._find_password_input(page) is not None:
+                return False
+        except Exception:
+            pass
+        if any(k in url for k in ("mfa", "totp", "authenticator")) or (
+            "otp" in url and "phone" not in url and "email" not in url
+        ):
+            return True
+        try:
+            body_text = (await page.inner_text("body", timeout=3000))[:1800].lower()
+            if any(
+                phrase in body_text
+                for phrase in (
+                    "authenticator app",
+                    "enter the 6-digit code",
+                    "6-digit code from",
+                    "verification code from your authenticator",
+                    "two-factor",
+                    "multi-factor",
+                )
+            ) and "inbox" not in body_text and "sent to" not in body_text and "sent a" not in body_text:
+                return True
+        except Exception:
+            pass
+        return False
+
+    _WORKSPACE_UTILITY_EXACT = {
+        "continue",
+        "cancel",
+        "back",
+        "log out",
+        "sign out",
+        "switch account",
+        "help",
+        "privacy",
+        "terms",
+        "manage",
+        "skip",
+        "close",
+        "edit",
+        "allow",
+        "authorize",
+        "deny",
+        "decline",
+        "accept",
+        "accept invitation",
+        "join",
+        "join workspace",
+        "sign in",
+        "log in",
+        "sign up",
+        "learn more",
+        "继续",
+        "取消",
+        "返回",
+        "退出",
+        "允许",
+        "授权",
+    }
+
+    @classmethod
+    def _is_personal_workspace_label(cls, text: str) -> bool:
+        norm = " ".join((text or "").strip().lower().split())
+        if not norm:
+            return False
+        if "personal account" in norm or "personal workspace" in norm:
+            return True
+        if norm in {"personal", "个人", "个人账号", "个人账户", "个人空间"}:
+            return True
+        return norm.startswith("personal ") or norm.startswith("个人")
+
+    @classmethod
+    def _is_workspace_utility_label(cls, text: str) -> bool:
+        norm = " ".join((text or "").strip().lower().split())
+        if not norm or len(norm) > 120:
+            return True
+        if norm in cls._WORKSPACE_UTILITY_EXACT:
+            return True
+        if any(
+            norm.startswith(prefix)
+            for prefix in (
+                "continue with ",
+                "sign in with ",
+                "log in with ",
+                "create ",
+                "add ",
+                "switch ",
+                "log out",
+                "sign out",
+                "forgot ",
+                "need help",
+            )
+        ):
+            return True
+        return False
+
+    @classmethod
+    async def _collect_workspace_options(cls, page: Any, selector: str) -> list[tuple[Any, str]]:
+        out: list[tuple[Any, str]] = []
+        seen_texts: set[str] = set()
+        try:
+            loc = page.locator(selector)
+            cnt = await loc.count()
+            for idx in range(min(cnt, 20)):
+                el = loc.nth(idx)
+                try:
+                    if not await el.is_visible():
+                        continue
+                    if hasattr(el, "is_enabled") and not await el.is_enabled():
+                        continue
+                    txt = " ".join((await el.inner_text(timeout=1200) or "").strip().split())
+                    if not txt or txt.lower() in seen_texts:
+                        continue
+                    seen_texts.add(txt.lower())
+                    out.append((el, txt))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return out
+
+    @classmethod
+    async def _click_workspace_and_continue(cls, page: Any, option_el: Any) -> None:
+        await option_el.click(timeout=4000)
+        await asyncio.sleep(0.45)
+        try:
+            cont = page.get_by_role(
+                "button",
+                name=re.compile(r"^\s*(continue|allow|authorize|继续|允许|授权)\s*$", re.I),
+            )
+            if await cont.count() > 0 and await cont.first.is_visible() and await cont.first.is_enabled():
+                await cont.first.click(timeout=4000)
+        except Exception:
+            # Clicking the workspace card itself may already have triggered navigation
+            pass
+
+    @classmethod
+    async def _handle_workspace_or_consent(
+        cls,
+        page: Any,
+        *,
+        target_team_names: list[str] | None = None,
+        allow_auto_select: bool = True,
+    ) -> tuple[str | None, str | None]:
+        """
+        Inspect workspace selection / invite acceptance / OAuth consent pages.
+        Returns (auto_action_message, human_handoff_reason).
+        - Prefers exact match against known DB Team names (never selects Personal account).
+        - Falls back to auto-selecting the sole non-Personal Team option when paired with Personal.
+        - Pauses in needs_human only when multiple Teams are ambiguous or clicking fails.
+        """
+        url = (page.url or "").lower()
+        if "auth.openai.com" not in url and "chatgpt.com" not in url:
+            return None, None
+        try:
+            body_text = (await page.inner_text("body", timeout=3000))[:2500].lower()
+
+            # 1. Explicit pending invite acceptance screen
+            if allow_auto_select and ("accept invitation" in body_text or "invited you to join" in body_text):
+                accept_btn = page.get_by_role(
+                    "button",
+                    name=re.compile(
+                        r"^\s*(accept(\s+invitation)?|join(\s+workspace)?|接受(邀请)?|加入(工作空间)?)\s*$",
+                        re.I,
+                    ),
+                )
+                if await accept_btn.count() > 0 and await accept_btn.first.is_visible() and await accept_btn.first.is_enabled():
+                    await accept_btn.first.click(timeout=4000)
+                    return "已自动点击接受 Team 邀请...", None
+
+            radio_pool = await cls._collect_workspace_options(
+                page,
+                "[role='radio'], label:has(input[type='radio']), [role='option'], div:has(> input[type='radio'])",
+            )
+            has_workspace_choice = (
+                any(
+                    k in body_text
+                    for k in (
+                        "select a workspace",
+                        "choose a workspace",
+                        "select workspace",
+                        "switch workspace",
+                        "join workspace",
+                        "choose an account",
+                        "select an account",
+                        "which workspace",
+                        "accept invitation",
+                    )
+                )
+                or ("personal account" in body_text and ("workspace" in body_text or "team" in body_text))
+                or len(radio_pool) >= 2
+            )
+
+            if has_workspace_choice:
+                if allow_auto_select:
+                    button_pool = [
+                        (el, txt)
+                        for el, txt in await cls._collect_workspace_options(
+                            page,
+                            "form button, main button, [role='dialog'] button, button, [role='button']",
+                        )
+                        if not cls._is_workspace_utility_label(txt)
+                    ]
+
+                    # Priority A: Match known Team name from our DB (invites / memberships / target_workspace_id)
+                    names = [n.strip() for n in (target_team_names or []) if n and n.strip()]
+                    for tname in names:
+                        tlow = tname.lower()
+                        for pool in (radio_pool, button_pool):
+                            for el, txt in pool:
+                                if tlow in txt.lower() and not cls._is_personal_workspace_label(txt):
+                                    await cls._click_workspace_and_continue(page, el)
+                                    return f"已自动选择目标工作空间：{tname}", None
+                        # Fallback for clickable <div> cards containing the exact Team name
+                        try:
+                            text_loc = page.get_by_text(tname, exact=False)
+                            if await text_loc.count() > 0 and await text_loc.first.is_visible():
+                                await cls._click_workspace_and_continue(page, text_loc.first)
+                                return f"已自动选择目标工作空间：{tname}", None
+                        except Exception:
+                            pass
+
+                    # Priority B: Exactly 1 non-Personal Team option alongside Personal account
+                    candidate_pool: list[tuple[Any, str]] = []
+                    if len(radio_pool) >= 2:
+                        candidate_pool = radio_pool
+                    elif any(cls._is_personal_workspace_label(txt) for _, txt in button_pool):
+                        candidate_pool = button_pool
+
+                    team_opts = [
+                        (el, txt)
+                        for el, txt in candidate_pool
+                        if not cls._is_personal_workspace_label(txt) and not cls._is_workspace_utility_label(txt)
+                    ]
+                    if len(team_opts) == 1:
+                        el, chosen_txt = team_opts[0]
+                        await cls._click_workspace_and_continue(page, el)
+                        return f"已自动选择 Team 工作空间：{chosen_txt[:48]}", None
+
+                return (
+                    None,
+                    "页面出现工作空间选择 / 接受 Team 邀请确认，请在实时浏览器画面中点击要绑定的 Team 工作空间。",
+                )
+
+            if "sign in to codex" in body_text or ("authorize" in body_text and "codex" in body_text):
+                cont = page.get_by_role(
+                    "button",
+                    name=re.compile(r"^\s*(continue|allow|authorize|继续|允许|授权)\s*$", re.I),
+                )
+                if await cont.count() > 0 and await cont.first.is_visible() and await cont.first.is_enabled():
+                    await cont.first.click(timeout=4000)
+                    return "已自动确认 Codex OAuth 授权...", None
+                return None, "请在实时浏览器画面中点击确认 OAuth 授权。"
+        except Exception:
+            pass
+        return None, None
+
+    @classmethod
+    async def _detect_workspace_or_consent(cls, page: Any) -> str | None:
+        _auto_msg, human_hint = await cls._handle_workspace_or_consent(page, allow_auto_select=False)
+        return human_hint
+
+    @staticmethod
+    async def _try_capture_web_session(page: Any, context: Any) -> dict[str, Any] | None:
+        try:
+            session_json = await page.evaluate(
+                """
+                async () => {
+                    try {
+                        const r = await fetch('https://chatgpt.com/api/auth/session', { credentials: 'include' });
+                        if (!r.ok) return null;
+                        return await r.json();
+                    } catch (e) {
+                        return null;
+                    }
+                }
+                """
+            )
+            cookies = await context.cookies(["https://chatgpt.com"])
+            st_cookies: dict[str, str] = {}
+            did = None
+            for c in cookies:
+                cname = c.get("name") or ""
+                cval = c.get("value") or ""
+                if cname == "__Secure-next-auth.session-token" or cname.startswith("__Secure-next-auth.session-token."):
+                    if cval:
+                        st_cookies[cname] = cval
+                elif cname == "oai-did" and cval:
+                    did = cval
+            st = encode_session_cookies(st_cookies)
+            if isinstance(session_json, dict) and (session_json.get("accessToken") or st):
+                return {
+                    "access_token": session_json.get("accessToken"),
+                    "expires": session_json.get("expires"),
+                    "session_token": st,
+                    "oai_device_id": did,
+                }
+            if st:
+                return {"session_token": st, "oai_device_id": did}
+        except Exception:
+            pass
+        return None
+
+
+login_queue = LoginQueueManager()

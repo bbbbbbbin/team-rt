@@ -1,0 +1,35 @@
+services:
+  team-rt:
+    build:
+      context: .
+      args:
+        USE_CN_MIRROR: "true"
+    container_name: team-rt
+    restart: unless-stopped
+    shm_size: "1gb"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # 管理面板（避开 8000 等常用端口；公网服务器建议设置 ADMIN_PASSWORD）
+      - "18765:18765"
+      # noVNC 实时浏览器画面（登录遇验证门禁或空间选择时使用）
+      - "18766:18766"
+    volumes:
+      - ./data:/app/data
+    environment:
+      TZ: Asia/Shanghai
+      DATA_DIR: /app/data
+      PORT: "18765"
+      NOVNC_PORT: "18766"
+      RUNNING_IN_DOCKER: "true"
+      # 开启后你在面板里直接填 127.0.0.1:10808 时，容器内会自动映射访问宿主机的 10808 端口
+      # （请确保本机代理软件如 v2rayN 已勾选“允许来自局域网的连接”）
+      DOCKER_REWRITE_LOCALHOST: "true"
+      # 留空则免密直进；部署到服务器建议填写管理密码
+      ADMIN_PASSWORD: ""
+      # 可选：自定义全局加密密钥（留空会自动生成并持久化到 ./data/.secret_key）
+      APP_SECRET_KEY: ""
+      # 本地前置基础代理（动态代理默认通过此代理链式出站）
+      GLOBAL_PROXY: "socks5://127.0.0.1:10808"
+      PLAYWRIGHT_HEADLESS: "false"
+      PLAYWRIGHT_TIMEOUT_SECONDS: "300"

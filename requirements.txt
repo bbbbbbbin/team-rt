@@ -1,0 +1,14 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+sqlalchemy>=2.0.36
+pydantic>=2.10.0
+pydantic-settings>=2.6.0
+cryptography>=44.0.0
+pyotp>=2.9.0
+curl_cffi>=0.7.4
+playwright>=1.49.0
+apscheduler>=3.10.4
+python-multipart>=0.0.18
+websockets>=13.0
+pytest>=8.3.0
+httpx>=0.28.0

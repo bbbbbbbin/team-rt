@@ -1,0 +1,6 @@
+# Caddy 反向代理示例（自动签发 HTTPS 证书 + 原生支持 /novnc/websockify WebSocket）
+# 把 team.example.com 替换成你解析到 Linux 服务器的域名即可
+
+team.example.com {
+    reverse_proxy 127.0.0.1:18765
+}

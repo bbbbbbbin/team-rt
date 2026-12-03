@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+import re
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from backend.config import get_settings
+from backend.database import init_db
+from backend.routers import accounts, auth, exports, login_tasks, novnc_proxy, profiles, settings, teams
+from backend.services.login_worker import login_queue
+from backend.services.profile_service import profile_browser_manager
+from backend.services.scheduler import refresh_scheduler
+from backend.version import get_build_info
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    login_queue.start()
+    refresh_scheduler.start()
+    try:
+        yield
+    finally:
+        refresh_scheduler.stop()
+        await login_queue.stop()
+        await profile_browser_manager.close_active()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="Team-RT Manager",
+        description="ChatGPT Team 席位管理与 AT/RT 自动登录导出管理器",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    @app.get("/api/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/api/version")
+    def version_info() -> dict[str, str]:
+        return get_build_info()
+
+    app.include_router(auth.router)
+    app.include_router(accounts.router)
+    app.include_router(profiles.router)
+    app.include_router(teams.router)
+    app.include_router(login_tasks.router)
+    app.include_router(exports.router)
+    app.include_router(settings.router)
+    app.include_router(novnc_proxy.router)
+
+    if FRONTEND_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+        @app.get("/", include_in_schema=False)
+        def serve_index() -> HTMLResponse:
+            build = get_build_info()["build"]
+            html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+            # Auto-bust browser cache for styles.css & app.js on every code change
+            html = re.sub(r"(/static/(?:styles\.css|app\.js))\?v=[^\"']+", rf"\1?v={build}", html)
+            return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    cfg = get_settings()
+    uvicorn.run("backend.main:app", host=cfg.host, port=cfg.port, reload=False)

@@ -1,0 +1,41 @@
+# Linux 2c2g 生产服务器部署配置（完整自动登录版：Playwright + Xvfb + 同源鉴权 noVNC）
+#
+# 启动命令：
+#   sudo docker compose -f docker-compose.prod.yml up -d --build
+#
+# 说明：
+#   - 仅开放 18765 管理端口（支持直接 IP:18765 访问，也可改 127.0.0.1:18765 配合 Nginx 反代）
+#   - 绝不暴露 18766 VNC 端口，noVNC 已内置走 /novnc/ 同源鉴权代理（受 ADMIN_PASSWORD 保护）
+#   - 针对 2c2g 机器优化：shm_size=512m、mem_limit=1200m（建议宿主机开启 2G~4G Swap）
+
+services:
+  team-rt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        USE_CN_MIRROR: "${USE_CN_MIRROR:-false}"
+    container_name: team-rt
+    restart: unless-stopped
+    shm_size: "512m"
+    mem_limit: "1200m"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # 默认支持直接 IP:18765 访问（若改用 Nginx 域名反代，建议在 .env 设 BIND_HOST=127.0.0.1）
+      - "${BIND_HOST:-0.0.0.0}:18765:18765"
+    volumes:
+      - ./data:/app/data
+    environment:
+      TZ: Asia/Shanghai
+      DATA_DIR: /app/data
+      PORT: "18765"
+      NOVNC_PORT: "18766"
+      RUNNING_IN_DOCKER: "true"
+      DOCKER_REWRITE_LOCALHOST: "true"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?请在 .env 中设置 ADMIN_PASSWORD}"
+      APP_SECRET_KEY: "${APP_SECRET_KEY:-}"
+      # 海外 VPS 默认留空（在面板里直接配动态住宅代理即可）
+      GLOBAL_PROXY: "${GLOBAL_PROXY:-}"
+      PLAYWRIGHT_HEADLESS: "false"
+      PLAYWRIGHT_TIMEOUT_SECONDS: "300"
