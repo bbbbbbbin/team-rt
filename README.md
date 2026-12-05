@@ -32,6 +32,42 @@
 
 ---
 
+## CloakBrowser 指纹内核（可选）
+
+服务器跑自动登录时，风控最容易抓的破绽是「UA 说是 Windows，但系统、字体、WebGL、时区却都是 Linux 容器」。可选用 [CloakBrowser](https://cloakbrowser.dev) 的补丁版 Chromium 作为指纹内核，把平台、UA-CH、WebGL、字体、时区、WebRTC 统一成一台真实的 Windows 设备。
+
+- **可选开关，失败自动回退**：`CLOAKBROWSER_ENABLED=true` 时，自动登录与 noVNC「打开环境」优先使用 CloakBrowser；启动失败会记录原因并自动回退原生 Chrome，不阻断登录队列。
+- **同一账号同一身份**：指纹 seed 持久化在 `<profile>/.cloakbrowser-seed`，同一个 Profile 反复登录始终是同一台「设备」，不会每次随机换脸。
+- **时区 / 语言 / WebRTC 一致**：启动前按代理出口 IP 探测时区与语言，通过二进制参数写入；WebRTC 出口 IP 固定为代理 IP，避免泄露真实地址。
+- **Windows 字体**：构建镜像时可从本机 `C:\Windows\Fonts` 复制常用字体到 `docker/fonts/windows/`，Dockerfile 会安装进系统；该目录已被 `.gitignore` 忽略，不随仓库分发（微软字体有授权限制）。
+
+### 启用方式
+
+在 `.env` 或 `docker-compose.prod.yml` 中设置：
+
+```bash
+# docker-compose.prod.yml 默认已开启；设为 false 可关闭并回退原生 Chrome
+CLOAKBROWSER_ENABLED=true
+# 二选一：直接给环境变量，或把 key 写到 ./data/cloakbrowser/license.key
+CLOAKBROWSER_LICENSE_KEY=<你的 license key>
+```
+
+首次使用需要免费 license（[cloakbrowser.dev](https://cloakbrowser.dev)）。补丁二进制约 600MB，下载后缓存到 `./data/cloakbrowser/`，容器重建不会丢失（`docker-compose.prod.yml` 已预置挂载）：
+
+```yaml
+volumes:
+  - ./data:/app/data
+  - ./data/cloakbrowser:/root/.cloakbrowser
+```
+
+### 限制
+
+- 免费版只允许 **1 个并发浏览器实例**。登录队列本身是串行的，够用；若登录任务正在运行，noVNC「打开环境」会被阻止，等当前任务结束再打开即可。
+- 依赖与 Playwright 版本需匹配；本项目用 `pip install --no-deps cloakbrowser` 安装，保持 Playwright 1.49 不变。
+- 未启用或启动失败时，行为与旧版完全一致（原生 Chrome / Chromium + 代理链）。
+
+---
+
 ## 快速启动
 
 ### 方式一：Docker 一键部署（推荐）
