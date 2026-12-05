@@ -632,6 +632,8 @@ class LoginQueueManager:
                     last_login_btn_ts = 0.0
                     last_session_check_ts = 0.0
                     pwd_switch_attempts = 0
+                    last_captured_at = ""
+                    stale_session_cleared = False
                     visited_auth_host = False
                     in_human_gate = False
                     last_ui_key: tuple[str, str, str, str | None] | None = None
@@ -743,6 +745,45 @@ class LoginQueueManager:
                                 last_session_check_ts = now
                                 session_bundle = await self._try_capture_web_session(page, context)
                                 if session_bundle and session_bundle.get("access_token"):
+                                    cand_at = session_bundle.get("access_token")
+                                    if cand_at != last_captured_at:
+                                        last_captured_at = cand_at
+                                        verdict, _vdetail = await asyncio.to_thread(
+                                            verify_access_token_sync,
+                                            cand_at,
+                                            proxy_url,
+                                            impersonate,
+                                            session_bundle.get("oai_device_id"),
+                                        )
+                                        if verdict is False and not stale_session_cleared:
+                                            # The persistent profile still holds a
+                                            # __Secure-next-auth.session-token cookie whose
+                                            # embedded AT has been revoked/rotated, so
+                                            # /api/auth/session keeps returning a dead token.
+                                            # Wipe the stale session and force a real
+                                            # email+password+TOTP login instead of failing.
+                                            stale_session_cleared = True
+                                            _set_ui(
+                                                "running",
+                                                "clearing_stale_session",
+                                                "检测到缓存的登录会话已失效，正在清除并重新登录...",
+                                                account_status="logging_in",
+                                            )
+                                            await self._clear_web_session(page, context)
+                                            email_attempts = 0
+                                            pwd_attempts = 0
+                                            totp_attempts = 0
+                                            pwd_switch_attempts = 0
+                                            last_email_url = ""
+                                            last_pwd_url = ""
+                                            last_totp_code = ""
+                                            last_email_ts = 0.0
+                                            last_pwd_ts = 0.0
+                                            last_login_btn_ts = 0.0
+                                            visited_auth_host = False
+                                            session_bundle = None
+                                            await asyncio.sleep(1.5)
+                                            continue
                                     break
 
                         # 4. Auto-fill in strict priority: 2FA -> Password -> Email -> Workspace/Consent -> Landing Log in
@@ -1681,6 +1722,24 @@ class LoginQueueManager:
     async def _detect_workspace_or_consent(cls, page: Any) -> str | None:
         _auto_msg, human_hint = await cls._handle_workspace_or_consent(page, allow_auto_select=False)
         return human_hint
+
+    @staticmethod
+    async def _clear_web_session(page: Any, context: Any) -> None:
+        """Drop a dead OpenAI web session so the login form is shown again."""
+        try:
+            await context.clear_cookies()
+        except Exception:
+            pass
+        try:
+            await page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=60000)
+        except Exception:
+            pass
+        try:
+            await page.evaluate(
+                "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
+            )
+        except Exception:
+            pass
 
     @staticmethod
     async def _try_capture_web_session(page: Any, context: Any) -> dict[str, Any] | None:
