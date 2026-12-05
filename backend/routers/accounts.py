@@ -504,7 +504,7 @@ async def refresh_single_account(
 ) -> dict[str, Any]:
     try:
         res = await refresh_account_token(db, account_id, prefer=prefer, force=True)
-        return {"ok": True, "method": res["method"]}
+        return {"ok": True, "method": res["method"], "rotated": res.get("rotated")}
     except TokenRefreshError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -527,7 +527,8 @@ async def refresh_all_accounts(
             worker_db = SessionLocal()
             try:
                 res = await refresh_account_token(worker_db, acc_id, prefer="auto", force=True)
-                return ActionItemResult(target=email, ok=True, detail=f"刷新成功 ({res['method']})")
+                note = "，AT 未轮换" if res.get("rotated") is False else ""
+                return ActionItemResult(target=email, ok=True, detail=f"刷新成功 ({res['method']}{note})")
             except Exception as exc:
                 return ActionItemResult(target=email, ok=False, detail=str(exc))
             finally:

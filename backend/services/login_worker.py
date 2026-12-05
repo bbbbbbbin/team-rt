@@ -32,12 +32,14 @@ from backend.services.settings_service import (
     write_log,
 )
 from backend.services.sync_service import sync_owner_account
+from backend.services.team_client import TeamAPIError
 from backend.services.token_service import (
     apply_token_bundle,
     build_oauth_authorize_url,
     encode_session_cookies,
     exchange_code_for_tokens_sync,
     generate_pkce_pair,
+    verify_access_token_sync,
 )
 
 logger = logging.getLogger(__name__)
@@ -949,11 +951,36 @@ class LoginQueueManager:
                             write_log(
                                 db,
                                 "auth",
-                                f"浏览器登录成功：已保存 {'RT + AT' if rt else 'AT'}{' + ST' if st else ''}（通道: {chain_desc}）",
+                                f"浏览器登录：已捕获 {'RT + AT' if rt else 'AT'}{' + ST' if st else ''}，待校验 AT 有效性（通道: {chain_desc}）",
                                 target=acc.email,
                             )
                     finally:
                         db.close()
+
+                    # A web session cookie can stay valid while the AT embedded in it has
+                    # been revoked/rotated, so /api/auth/session may still return a dead
+                    # token (HTTP 401 token_revoked). Verify it against the real API before
+                    # reporting success, otherwise the UI claims "登录成功" for a dead AT.
+                    if at:
+                        self._update_task(
+                            task_id,
+                            status="running",
+                            step="verifying_token",
+                            message="已获取 Token，正在校验 AT 是否可用...",
+                        )
+                        verdict, vdetail = await asyncio.to_thread(
+                            verify_access_token_sync,
+                            at,
+                            proxy_url,
+                            impersonate,
+                            oai_device_id,
+                        )
+                        if verdict is False:
+                            self._fail_task(
+                                task_id,
+                                f"登录未成功：捕获到的 AT 已被服务端吊销/失效，无法访问 ChatGPT API（{vdetail}）",
+                            )
+                            return
 
                     sync_note = ""
                     if account_role == "owner":
@@ -963,6 +990,14 @@ class LoginQueueManager:
                             info = await sync_owner_account(db, account_id)
                             sync_note = f" · 已同步 {len(info.get('synced_team_ids') or [])} 个 Team"
                         except Exception as exc:
+                            # A 401 from the Team API means the just-saved AT is not usable,
+                            # so this is a failed login rather than a "成功但同步失败".
+                            if isinstance(exc, TeamAPIError) and exc.status_code == 401:
+                                self._fail_task(
+                                    task_id,
+                                    f"登录未成功：AT 校验通过，但同步 Team 时仍返回 401（{exc}）",
+                                )
+                                return
                             sync_note = f" · Team 同步失败（可在账号池点「同步车」重试）: {exc}"
                         finally:
                             db.close()

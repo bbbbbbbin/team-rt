@@ -1550,7 +1550,11 @@
         refBtn.disabled = true;
         try {
           const res = await api(`/api/accounts/${id}/refresh`, { method: "POST" });
-          toast(`AT 已刷新（方式: ${res.method}）`);
+          toast(
+            res.rotated === false
+              ? `AT 未轮换（方式: ${res.method}，当前 Token 仍有效）`
+              : `AT 已刷新（方式: ${res.method}）`
+          );
           await Promise.all([loadAccounts(), loadOverview()]);
         } catch (err) {
           toast(err.message, "error");

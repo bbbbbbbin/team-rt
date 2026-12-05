@@ -239,6 +239,67 @@ def refresh_with_st_sync(
     }
 
 
+def verify_access_token_sync(
+    access_token: str,
+    proxy_url: str = "",
+    impersonate: str = "chrome136",
+    oai_device_id: str | None = None,
+) -> tuple[bool | None, str]:
+    """
+    Probe a lightweight ChatGPT endpoint to confirm an Access Token is still accepted.
+
+    A web session cookie can stay valid while the access token embedded in it has been
+    revoked/rotated, so ``/api/auth/session`` may still hand back a dead token. Doing a
+    real API call is the only reliable way to tell whether the AT actually works.
+
+    Returns ``(verdict, detail)``:
+      - ``(True, "")``      token accepted (HTTP 2xx)
+      - ``(False, detail)`` token rejected (HTTP 401, e.g. ``token_revoked``)
+      - ``(None, detail)``  check inconclusive (network/proxy/5xx/403): caller must not fail on this alone
+    """
+    token = (access_token or "").strip()
+    if not token:
+        return False, "access_token 为空"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Referer": "https://chatgpt.com/",
+    }
+    if oai_device_id:
+        headers["oai-device-id"] = oai_device_id
+    try:
+        resp = curl_requests.get(
+            "https://chatgpt.com/backend-api/me",
+            headers=headers,
+            proxies=normalize_proxy_for_curl(proxy_url),
+            impersonate=impersonate or "chrome136",
+            timeout=30,
+        )
+    except Exception as exc:
+        return None, f"AT 有效性校验请求失败: {exc}"
+
+    if 200 <= resp.status_code < 300:
+        return True, ""
+
+    detail = (resp.text or "")[:300].strip()
+    try:
+        payload = resp.json()
+        err = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(err, dict):
+            detail = str(err.get("message") or err.get("code") or detail)
+        elif isinstance(err, str):
+            detail = err
+    except Exception:
+        pass
+
+    if resp.status_code == 401:
+        # Definitive: ChatGPT rejected the bearer token (e.g. token_revoked).
+        return False, f"HTTP {resp.status_code}: {detail or 'token rejected'}"
+    # 403 here is usually Cloudflare / WAF rather than a revoked token, so treat it
+    # as inconclusive and let the caller keep the login instead of falsely failing it.
+    return None, f"HTTP {resp.status_code}: {detail or 'unexpected response'}"
+
+
 def _parse_iso_dt(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -387,9 +448,12 @@ async def refresh_account_token(
             for method in methods:
                 try:
                     if method == "rt" and rt:
+                        prev_at = crypto.decrypt(account.access_token_enc)
                         data = await asyncio.to_thread(
                             refresh_with_rt_sync, rt, client_id, proxy_url, impersonate
                         )
+                        # Persist the rotated bundle first: the old RT is already invalidated,
+                        # so dropping the new one would force a full re-login.
                         apply_token_bundle(
                             db,
                             account,
@@ -400,6 +464,20 @@ async def refresh_account_token(
                             expires_in=data.get("expires_in"),
                             commit=True,
                         )
+                        new_at = data.get("access_token") or ""
+                        verdict, vdetail = await asyncio.to_thread(
+                            verify_access_token_sync,
+                            new_at,
+                            proxy_url,
+                            impersonate,
+                            account.oai_device_id,
+                        )
+                        if verdict is False:
+                            account.auth_status = "expired"
+                            account.last_error = f"RT 刷新得到的 AT 已被服务端拒绝（{vdetail}）"
+                            account.updated_at = utcnow()
+                            db.commit()
+                            raise TokenRefreshError(account.last_error)
                         write_log(
                             db,
                             "refresh",
@@ -409,32 +487,52 @@ async def refresh_account_token(
                         return {
                             "refreshed": True,
                             "method": "rt",
-                            "access_token": data["access_token"],
+                            "access_token": new_at,
+                            "rotated": new_at != prev_at,
                         }
 
                     if method == "st" and st:
+                        prev_at = crypto.decrypt(account.access_token_enc)
                         data = await asyncio.to_thread(
                             refresh_with_st_sync, st, proxy_url, impersonate
                         )
+                        new_at = data.get("access_token") or ""
                         apply_token_bundle(
                             db,
                             account,
-                            access_token=data.get("access_token"),
+                            access_token=new_at,
                             session_token=data.get("session_token"),
                             token_source="session",
                             expires_iso=data.get("expires"),
                             commit=True,
                         )
+                        verdict, vdetail = await asyncio.to_thread(
+                            verify_access_token_sync,
+                            new_at,
+                            proxy_url,
+                            impersonate,
+                            account.oai_device_id,
+                        )
+                        if verdict is False:
+                            account.auth_status = "expired"
+                            account.last_error = (
+                                f"Session 中的 AT 已被服务端吊销，ST 无法刷新（{vdetail}），请重新登录"
+                            )
+                            account.updated_at = utcnow()
+                            db.commit()
+                            raise TokenRefreshError(account.last_error)
+                        rotated = bool(new_at and new_at != prev_at)
                         write_log(
                             db,
                             "refresh",
-                            f"已通过 Session Token 刷新 AT（通道: {chain_desc}）",
+                            f"已通过 Session Token 刷新 AT（{'AT 已更新' if rotated else 'Session 未轮换，沿用当前有效 Token'}，通道: {chain_desc}）",
                             target=account.email,
                         )
                         return {
                             "refreshed": True,
                             "method": "st",
-                            "access_token": data["access_token"],
+                            "access_token": new_at,
+                            "rotated": rotated,
                         }
                 except Exception as exc:
                     last_exc = exc
