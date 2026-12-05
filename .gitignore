@@ -1,14 +1,35 @@
+# Python
 __pycache__/
 *.py[cod]
+*.pyc
 *$py.class
 .venv/
 venv/
 env/
+
+# Environment files and secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.tar.gz
+*.p12
+*.pfx
+.secret_key
+**/.secret_key
+
+# Data, databases and browser profiles
 data/
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
+*.sqlite*
 *.sqlite3
+
+# Test and build artifacts
 .pytest_cache/
 .pytest_tmp/
 .coverage
@@ -16,13 +37,11 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+
+# OS junk
 .DS_Store
 Thumbs.db
 
-# Local secrets, database files and build/test artifacts
-*.pem
-*.key
-*.tar.gz
-.secret_key
-*.sqlite*
-*.pyc
+# Microsoft proprietary fonts copied from a licensed Windows install for the
+# CloakBrowser Windows persona; keep them out of git.
+docker/fonts/windows/

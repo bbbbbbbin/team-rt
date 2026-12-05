@@ -32,13 +32,15 @@
     <!-- Left Navigation Rail -->
     <aside class="sidebar">
       <div class="sidebar-header">
-        <div class="brand-mark">
-          <span class="brand-dot"></span>
-          <span>TEAM-RT</span>
+        <div class="sidebar-brand-row">
+          <div class="brand-mark">
+            <span class="brand-dot"></span>
+            <span>TEAM-RT</span>
+          </div>
+          <span class="version-pill mono" id="appVersionPill" title="服务端当前构建版本">v1.0</span>
         </div>
-        <span class="version-pill mono" id="appVersionPill" title="服务端当前构建版本">v1.0</span>
+        <div class="sidebar-build-time mono" id="appBuildTime"></div>
       </div>
-      <div class="muted text-xs mono" id="appBuildTime" style="padding:0 16px 10px;margin-top:-6px;opacity:0.8"></div>
 
       <nav class="nav-list">
         <button class="nav-item active" data-view="teams">
@@ -221,6 +223,7 @@
               <option value="CA">区域预设：CA (加拿大)</option>
             </select>
             <button class="btn btn-secondary" id="btnBatchGenerateProfiles">🎲 一键批量分配环境</button>
+            <button class="btn btn-secondary" id="btnPruneAllProfiles" title="仅删除 Chrome 后台模型、Code Cache、HTTP/GPU 缓存，完整保留 Cookie 与登录态">✂ 一键精简缓存（保登录）</button>
             <button class="btn btn-ghost" id="btnRefreshProfiles">↻ 刷新</button>
           </div>
         </div>
@@ -229,6 +232,7 @@
           <div class="profiles-engine-info">
             <span class="muted text-xs">服务器默认引擎：</span>
             <span class="pill pill-muted" id="profilesChromeBadge">检测中...</span>
+            <span class="pill pill-muted mono hidden" id="profilesTotalCacheBadge"></span>
             <span class="muted text-xs mono" id="profilesChromePath"></span>
           </div>
           <div id="activeProfileWindowBar" class="active-win-bar hidden">
@@ -281,9 +285,9 @@
         <div class="login-layout">
           <div class="panel vnc-panel">
             <div class="panel-head">
-              <div>
+              <div class="panel-head-title">
                 <strong>实时浏览器画面 (noVNC)</strong>
-                <span class="muted text-xs" id="vncUrlLabel"></span>
+                <span class="muted text-xs mono vnc-url-label" id="vncUrlLabel"></span>
               </div>
               <div class="panel-head-actions">
                 <button class="btn btn-primary btn-xs hidden" id="btnVncCaptureProfile" title="关闭手动打开的独立 Chrome 窗口并立即提取已登录的 Web Session AT+ST">✓ 关闭并提取 Session</button>
@@ -532,7 +536,7 @@
                 <div id="dynModePool" class="dyn-submode hidden">
                   <label class="field">
                     <span>代理池列表（每行一条，支持 http:// 或 socks5://，轮询分配）</span>
-                    <textarea id="setDynPool" class="code-area" rows="4" placeholder="http://user:pass@192.0.2.10:8000&#10;socks5://user:pass@192.0.2.11:1080"></textarea>
+                    <textarea id="setDynPool" class="code-area" rows="4" placeholder="http://user:pass@1.2.3.4:8000&#10;socks5://user:pass@5.6.7.8:1080"></textarea>
                   </label>
                 </div>
               </div>

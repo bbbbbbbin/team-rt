@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import secrets
 from typing import Any
@@ -11,13 +12,19 @@ from sqlalchemy.orm import Session
 from backend.config import get_settings
 from backend.crypto import generate_totp, get_crypto, utcnow
 from backend.database import SessionLocal
-from backend.models import Account, LoginTask, Team, TeamInvite, TeamMember
+from backend.models import Account, BrowserProfile, LoginTask, Team, TeamInvite, TeamMember
+from backend.services.browser_engine import launch_cloak_context, use_cloak_browser
 from backend.services.profile_service import (
+    SLIM_BROWSER_ARGS,
+    WEBGL_BROWSER_ARGS,
+    apply_geo_to_profile,
     clean_singleton_locks,
     detect_chrome_executable,
     get_or_create_profile,
     get_profile_dir,
+    probe_exit_geo,
     profile_browser_manager,
+    prune_profile_cache,
 )
 from backend.services.settings_service import (
     get_runtime_settings,
@@ -32,6 +39,8 @@ from backend.services.token_service import (
     exchange_code_for_tokens_sync,
     generate_pkce_pair,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def parse_playwright_proxy(proxy_url: str | None) -> dict[str, str] | None:
@@ -385,6 +394,7 @@ class LoginQueueManager:
                     target_team_names.append(t_row.name.strip())
             profile_name = profile.profile_name
             profile_engine = profile.engine
+            profile_id = profile.id
             profile_cdp_url = (profile.cdp_url or "").strip()
             profile_vp_w = profile.viewport_width
             profile_vp_h = profile.viewport_height
@@ -429,6 +439,23 @@ class LoginQueueManager:
                 account_proxy_url=account_proxy_override,
                 account_hint=email.split("@")[0],
             ) as (proxy_url, chain_desc):
+                # Align the browser timezone/locale with the real exit IP before
+                # launching Chrome. A timezone that disagrees with the proxy IP is
+                # one of the strongest signals risk engines key on.
+                geo = await probe_exit_geo(proxy_url, impersonate)
+                if geo:
+                    db_geo = SessionLocal()
+                    try:
+                        p_geo = db_geo.get(BrowserProfile, profile_id)
+                        if p_geo is not None:
+                            apply_geo_to_profile(p_geo, geo)
+                            p_geo.last_used_at = utcnow()
+                            db_geo.commit()
+                            profile_tz = (p_geo.timezone_id or profile_tz).strip()
+                            profile_locale = (p_geo.locale or profile_locale).strip()
+                    finally:
+                        db_geo.close()
+
                 proxy_cfg = parse_playwright_proxy(proxy_url)
                 async with async_playwright() as pw:
                     common_args = [
@@ -437,6 +464,8 @@ class LoginQueueManager:
                         f"--lang={profile_locale}",
                         "--disable-blink-features=AutomationControlled",
                         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                        *WEBGL_BROWSER_ARGS,
+                        *SLIM_BROWSER_ARGS,
                     ]
                     if get_settings().running_in_docker:
                         common_args[:0] = ["--no-sandbox", "--disable-dev-shm-usage"]
@@ -457,21 +486,57 @@ class LoginQueueManager:
                         profile_dir = get_profile_dir(account_id)
                         profile_dir.mkdir(parents=True, exist_ok=True)
                         clean_singleton_locks(profile_dir)
-                        ctx_kwargs: dict[str, Any] = {
-                            "headless": env.playwright_headless,
-                            "args": common_args,
-                            "ignore_default_args": ["--enable-automation"],
-                            "viewport": {"width": profile_vp_w, "height": profile_vp_h},
-                            "device_scale_factor": profile_dpr,
-                            "locale": profile_locale,
-                            "timezone_id": profile_tz,
-                            "color_scheme": profile_color_scheme,
-                        }
-                        if use_chrome_channel:
-                            ctx_kwargs["channel"] = "chrome"
-                        if proxy_cfg:
-                            ctx_kwargs["proxy"] = proxy_cfg
-                        context = await pw.chromium.launch_persistent_context(str(profile_dir), **ctx_kwargs)
+
+                        cloak_context = None
+                        if use_cloak_browser():
+                            # CloakBrowser carries the fingerprint in a patched
+                            # Chromium binary (C++ level), not a JS shim. The seed
+                            # lives in <profile>/.cloakbrowser-seed, so the same
+                            # account keeps the same device identity across logins.
+                            cloak_args = [
+                                f"--window-size={profile_vp_w},{profile_vp_h}",
+                                "--window-position=0,0",
+                                *SLIM_BROWSER_ARGS,
+                            ]
+                            if geo and geo.get("ip"):
+                                cloak_args.append(f"--fingerprint-webrtc-ip={geo['ip']}")
+                            try:
+                                cloak_context = await launch_cloak_context(
+                                    str(profile_dir),
+                                    headless=env.playwright_headless,
+                                    proxy_url=proxy_url,
+                                    args=cloak_args,
+                                    timezone_id=profile_tz,
+                                    locale=profile_locale,
+                                    color_scheme=profile_color_scheme,
+                                )
+                                actual_engine = "cloak"
+                            except Exception as exc:
+                                logger.warning(
+                                    "CloakBrowser 启动失败，回退原生 Chrome: %s", exc
+                                )
+                                self._update_task(
+                                    task_id,
+                                    message=f"CloakBrowser 启动失败，已回退原生 Chrome：{exc}",
+                                )
+
+                        if cloak_context is not None:
+                            context = cloak_context
+                        else:
+                            ctx_kwargs: dict[str, Any] = {
+                                "headless": env.playwright_headless,
+                                "args": common_args,
+                                "ignore_default_args": ["--enable-automation"],
+                                "no_viewport": True,
+                                "locale": profile_locale,
+                                "timezone_id": profile_tz,
+                                "color_scheme": profile_color_scheme,
+                            }
+                            if use_chrome_channel:
+                                ctx_kwargs["channel"] = "chrome"
+                            if proxy_cfg:
+                                ctx_kwargs["proxy"] = proxy_cfg
+                            context = await pw.chromium.launch_persistent_context(str(profile_dir), **ctx_kwargs)
                         persistent_context = context
                         page = context.pages[0] if context.pages else await context.new_page()
                     else:
@@ -486,8 +551,7 @@ class LoginQueueManager:
                             launch_kwargs["proxy"] = proxy_cfg
                         browser = await pw.chromium.launch(**launch_kwargs)
                         new_ctx_kwargs: dict[str, Any] = {
-                            "viewport": {"width": profile_vp_w, "height": profile_vp_h},
-                            "device_scale_factor": profile_dpr,
+                            "no_viewport": True,
                             "locale": profile_locale,
                             "timezone_id": profile_tz,
                             "color_scheme": profile_color_scheme,
@@ -919,6 +983,10 @@ class LoginQueueManager:
             if persistent_context is not None:
                 try:
                     await persistent_context.close()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.to_thread(prune_profile_cache, get_profile_dir(account_id))
                 except Exception:
                     pass
             if browser is not None and not is_external_cdp:

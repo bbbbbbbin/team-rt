@@ -12,11 +12,17 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.crypto import dt_to_iso, utcnow
-from backend.models import Account, BrowserProfile
+from backend.models import Account, BrowserProfile, LoginTask
+from backend.services.browser_engine import (
+    cloak_spawn_args,
+    ensure_cloak_binary,
+    use_cloak_browser,
+)
 from backend.services.proxy_chain import LocalProxyChainRelay
 from backend.services.settings_service import (
     build_proxy_hops,
     get_runtime_settings,
+    normalize_proxy_for_curl,
     write_log,
 )
 
@@ -89,6 +95,119 @@ def detect_chromium_executable() -> str | None:
     return None
 
 
+# Non-intrusive Chromium/Chrome launch flags that prevent multi-hundred-MB
+# background component/model downloads and bound HTTP/media caches without
+# touching web-facing fingerprint or auth/cookie persistence.
+SLIM_BROWSER_ARGS: tuple[str, ...] = (
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--disk-cache-size=10485760",
+    "--media-cache-size=1048576",
+    "--disable-crash-reporter",
+    "--no-crash-upload",
+    "--metrics-recording-only",
+    "--disable-sync",
+)
+
+# Chrome 137+ disables the SwiftShader WebGL fallback by default on GPU-less
+# Linux hosts, leaving WebGL unavailable (a strong headless/VM signal).
+# Restore the software renderer so WebGL / WebGL2 behave like a normal desktop.
+WEBGL_BROWSER_ARGS: tuple[str, ...] = (
+    "--enable-unsafe-swiftshader",
+)
+
+# Expendable Chrome root-level component downloads, telemetry & shader caches.
+# NEVER includes Local State or Default/ auth/storage directories.
+_PRUNABLE_ROOT_ITEMS: tuple[str, ...] = (
+    "optimization_guide_model_store",
+    "component_crx_cache",
+    "WasmTtsEngine",
+    "CertificateRevocation",
+    "BrowserMetrics",
+    "BrowserMetrics-spare.pma",
+    "Safe Browsing",
+    "OnDeviceHeadSuggestModel",
+    "ActorSafetyLists",
+    "hyphen-data",
+    "ZxcvbnData",
+    "Dictionaries",
+    "Subresource Filter",
+    "WidevineCdm",
+    "Crashpad",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+    "Crowd Deny",
+    "MEIPreload",
+    "OriginTrials",
+    "PKIMetadata",
+    "PrivacySandboxAttestationsPreloaded",
+    "ProbabilisticRevealTokenRegistry",
+    "SafetyTips",
+    "SSLErrorAssistant",
+    "ThirdPartyModuleList64",
+    "TrustTokenKeyCommitments",
+    "FileTypePolicies",
+    "MediaFoundationWidevineCdm",
+    "AmountExtractionHeuristicRegexes",
+    "AutofillStates",
+    "DesktopSharingHub",
+    "FirstPartySetsPreloaded",
+    "InterventionPolicyDatabase",
+    "OpenCookieDatabase",
+    "TpcdMetadata",
+    "SingletonLock",
+    "SingletonSocket",
+    "SingletonCookie",
+)
+
+# Expendable caches inside Default/ (strictly preserves Cookies, Local Storage,
+# Session Storage, IndexedDB, Storage, Preferences, Login Data, Web Data, etc.).
+_PRUNABLE_DEFAULT_ITEMS: tuple[str, ...] = (
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "Shared Dictionary",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+    "Service Worker/CacheStorage",
+    "Service Worker/ScriptCache",
+    "Application Cache",
+    "Blob_Storage",
+    "Media Cache",
+    "VideoDecodeStats",
+    "Site Characteristics Database",
+    "optimization_guide_hint_cache_store",
+    "optimization_guide_model_metadata_store",
+)
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return 0 if path.is_symlink() else path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    if not os.path.islink(fpath):
+                        total += os.path.getsize(fpath)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
 def get_profile_dir(account_id: int) -> Path:
     return get_settings().data_path / "profiles" / f"acc_{account_id}"
 
@@ -104,24 +223,97 @@ def clean_singleton_locks(profile_dir: Path) -> None:
             pass
 
 
+def prune_profile_cache(profile_dir: Path) -> dict[str, Any]:
+    """
+    Losslessly slim a persistent Chrome/Chromium profile directory by removing only
+    re-downloadable static caches, shader caches, telemetry, and background component
+    models. Strictly preserves Cookies, Local Storage, Session Storage, IndexedDB,
+    Preferences, and Local State so login sessions & Cloudflare trust remain intact.
+    """
+    if not profile_dir.exists():
+        return {"before_mb": 0.0, "after_mb": 0.0, "freed_mb": 0.0, "removed_items": 0}
+
+    before_bytes = _dir_size_bytes(profile_dir)
+    removed = 0
+
+    def _remove_target(target: Path) -> None:
+        nonlocal removed
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink(missing_ok=True)
+                removed += 1
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                removed += 1
+        except Exception:
+            pass
+
+    for name in _PRUNABLE_ROOT_ITEMS:
+        _remove_target(profile_dir / name)
+
+    default_dir = profile_dir / "Default"
+    if default_dir.is_dir():
+        for rel in _PRUNABLE_DEFAULT_ITEMS:
+            _remove_target(default_dir / rel)
+
+    after_bytes = _dir_size_bytes(profile_dir)
+    freed_bytes = max(0, before_bytes - after_bytes)
+    return {
+        "before_mb": round(before_bytes / (1024 * 1024), 2),
+        "after_mb": round(after_bytes / (1024 * 1024), 2),
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "removed_items": removed,
+    }
+
+
+def prune_all_profiles(*, skip_account_ids: set[int] | None = None) -> dict[str, Any]:
+    """Prune expendable caches across all acc_* profile directories on disk."""
+    base = get_settings().data_path / "profiles"
+    skip = skip_account_ids or set()
+    if not base.exists():
+        return {
+            "pruned_count": 0,
+            "skipped_count": 0,
+            "before_mb": 0.0,
+            "after_mb": 0.0,
+            "freed_mb": 0.0,
+        }
+
+    pruned_count = 0
+    skipped_count = 0
+    before_mb = 0.0
+    after_mb = 0.0
+
+    for entry in sorted(base.iterdir()):
+        if not entry.is_dir() or not entry.name.startswith("acc_"):
+            continue
+        aid_str = entry.name[4:]
+        if aid_str.isdigit() and int(aid_str) in skip:
+            skipped_count += 1
+            sz = round(_dir_size_bytes(entry) / (1024 * 1024), 2)
+            before_mb += sz
+            after_mb += sz
+            continue
+        res = prune_profile_cache(entry)
+        pruned_count += 1
+        before_mb += res["before_mb"]
+        after_mb += res["after_mb"]
+
+    return {
+        "pruned_count": pruned_count,
+        "skipped_count": skipped_count,
+        "before_mb": round(before_mb, 2),
+        "after_mb": round(after_mb, 2),
+        "freed_mb": round(max(0.0, before_mb - after_mb), 2),
+    }
+
+
 def get_profile_disk_stats(account_id: int) -> tuple[bool, float]:
     """Return (dir_exists, size_in_mb) for an account's persistent browser profile directory."""
     d = get_profile_dir(account_id)
     if not d.exists():
         return False, 0.0
-    total = 0
-    try:
-        for root, _dirs, files in os.walk(d):
-            for fname in files:
-                fpath = os.path.join(root, fname)
-                try:
-                    if not os.path.islink(fpath):
-                        total += os.path.getsize(fpath)
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return True, round(total / (1024 * 1024), 2)
+    return True, round(_dir_size_bytes(d) / (1024 * 1024), 2)
 
 
 def infer_locale_for_region(country_code: str | None) -> str | None:
@@ -129,6 +321,64 @@ def infer_locale_for_region(country_code: str | None) -> str | None:
         return None
     entry = REGION_PROFILES.get(country_code.strip().upper())
     return entry[1] if entry else None
+
+
+async def probe_exit_geo(proxy_url: str | None, impersonate: str = "chrome136") -> dict[str, Any] | None:
+    """Probe ipinfo through the exact exit proxy the browser will use.
+
+    Used to keep the browser timezone/locale aligned with the real exit IP,
+    which is one of the strongest anti-bot consistency signals.
+    """
+    if not proxy_url:
+        return None
+    proxies = normalize_proxy_for_curl(proxy_url)
+    if not proxies:
+        return None
+
+    def _fetch() -> dict[str, Any] | None:
+        try:
+            from curl_cffi import requests as curl_requests
+
+            resp = curl_requests.get(
+                "https://ipinfo.io/json",
+                proxies=proxies,
+                impersonate=impersonate or "chrome136",
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+        return None
+
+    try:
+        return await asyncio.to_thread(_fetch)
+    except Exception:
+        return None
+
+
+def apply_geo_to_profile(profile: BrowserProfile, geo: dict[str, Any]) -> bool:
+    """Align profile timezone/locale and last-exit fields with a probe result.
+
+    Returns True when the timezone was changed.
+    """
+    tz = str(geo.get("timezone") or "").strip()
+    country = str(geo.get("country") or "").strip().upper()
+    tz_changed = bool(tz) and tz != (profile.timezone_id or "")
+    if tz_changed:
+        profile.timezone_id = tz
+    locale = infer_locale_for_region(country) if country else None
+    if locale and locale != (profile.locale or ""):
+        profile.locale = locale
+    if geo.get("ip"):
+        profile.last_exit_ip = str(geo["ip"])
+    parts = [str(p) for p in (geo.get("country"), geo.get("region"), geo.get("city")) if p]
+    if parts:
+        profile.last_exit_location = " / ".join(parts)
+    if tz:
+        profile.last_exit_timezone = tz
+    return tz_changed
 
 
 def get_or_create_profile(db: Session, account: Account, *, commit: bool = True) -> BrowserProfile:
@@ -229,13 +479,33 @@ class InteractiveBrowserManager:
         if profile.engine == "cdp":
             raise ValueError("当前环境引擎设为外部 CDP，请在外部指纹浏览器中打开，或将引擎切换为 Chrome / Chromium")
 
-        exe = (
-            detect_chrome_executable() or detect_chromium_executable()
-            if profile.engine == "chrome"
-            else detect_chromium_executable() or detect_chrome_executable()
-        )
-        if not exe:
-            raise RuntimeError("服务器未检测到可用的 Chrome / Chromium 可执行文件")
+        use_cloak = use_cloak_browser()
+        if use_cloak:
+            # Free CloakBrowser licences allow one concurrent browser. The login
+            # worker is sequential and closes any noVNC window first, so the only
+            # conflict is a manual open requested while a login task is running.
+            running = (
+                db.query(LoginTask)
+                .filter(LoginTask.status.in_(["running", "needs_human"]))
+                .count()
+            )
+            if running:
+                raise ValueError(
+                    "自动登录任务正在使用浏览器；CloakBrowser 免费版仅允许 1 个并发实例，"
+                    "请等待当前任务结束后再打开环境"
+                )
+            try:
+                exe = await ensure_cloak_binary()
+            except Exception as exc:
+                raise RuntimeError(f"CloakBrowser 不可用：{exc}") from exc
+        else:
+            exe = (
+                detect_chrome_executable() or detect_chromium_executable()
+                if profile.engine == "chrome"
+                else detect_chromium_executable() or detect_chrome_executable()
+            )
+            if not exe:
+                raise RuntimeError("服务器未检测到可用的 Chrome / Chromium 可执行文件")
 
         runtime = get_runtime_settings(db)
         effective_override = (profile.proxy_override or "").strip() or account.proxy_url
@@ -251,10 +521,20 @@ class InteractiveBrowserManager:
             relay: LocalProxyChainRelay | None = None
             proxy_arg: str | None = None
             chain_desc = "直连"
+            geo: dict[str, Any] | None = None
             if hops:
                 relay = LocalProxyChainRelay(hops)
                 proxy_arg = await relay.start()
                 chain_desc = " → ".join(h.masked_url for h in hops)
+
+            # Keep the native Chrome window's timezone consistent with the real
+            # exit IP, otherwise the browser claims a timezone the IP is not in.
+            if proxy_arg:
+                geo = await probe_exit_geo(proxy_arg)
+                if geo:
+                    apply_geo_to_profile(profile, geo)
+                    profile.updated_at = utcnow()
+                    db.commit()
 
             profile_dir = get_profile_dir(account.id)
             profile_dir.mkdir(parents=True, exist_ok=True)
@@ -266,23 +546,52 @@ class InteractiveBrowserManager:
             if profile.locale and os.name != "nt":
                 env["LANG"] = f"{profile.locale.replace('-', '_')}.UTF-8"
 
-            args = [
-                exe,
-                f"--user-data-dir={profile_dir}",
-                f"--window-size={profile.viewport_width},{profile.viewport_height}",
-                "--window-position=0,0",
-                f"--lang={profile.locale or 'en-US'}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-blink-features=AutomationControlled",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ]
-            if get_settings().running_in_docker:
-                args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
-            if proxy_arg:
-                args.append(f"--proxy-server={proxy_arg}")
-                args.append("--proxy-bypass-list=localhost;127.0.0.1;::1")
-            args.append(target_url)
+            if use_cloak:
+                extra_args = [
+                    f"--window-size={profile.viewport_width},{profile.viewport_height}",
+                    "--window-position=0,0",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    *SLIM_BROWSER_ARGS,
+                ]
+                if proxy_arg:
+                    extra_args.append(f"--proxy-server={proxy_arg}")
+                    extra_args.append("--proxy-bypass-list=localhost;127.0.0.1;::1")
+                if geo and geo.get("ip"):
+                    extra_args.append(f"--fingerprint-webrtc-ip={geo['ip']}")
+                if get_settings().running_in_docker:
+                    extra_args.append("--disable-dev-shm-usage")
+                args = [
+                    exe,
+                    f"--user-data-dir={profile_dir}",
+                    *cloak_spawn_args(
+                        profile_dir=str(profile_dir),
+                        extra_args=extra_args,
+                        timezone_id=profile.timezone_id,
+                        locale=profile.locale,
+                    ),
+                    target_url,
+                ]
+            else:
+                args = [
+                    exe,
+                    f"--user-data-dir={profile_dir}",
+                    f"--window-size={profile.viewport_width},{profile.viewport_height}",
+                    "--window-position=0,0",
+                    f"--lang={profile.locale or 'en-US'}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-blink-features=AutomationControlled",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    *WEBGL_BROWSER_ARGS,
+                    *SLIM_BROWSER_ARGS,
+                ]
+                if get_settings().running_in_docker:
+                    args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+                if proxy_arg:
+                    args.append(f"--proxy-server={proxy_arg}")
+                    args.append("--proxy-bypass-list=localhost;127.0.0.1;::1")
+                args.append(target_url)
 
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -302,13 +611,13 @@ class InteractiveBrowserManager:
                 "account_id": account.id,
                 "email": account.email,
                 "profile_name": profile.profile_name,
-                "engine": "chrome" if "google-chrome" in exe.lower() or "chrome.exe" in exe.lower() else "chromium",
+                "engine": "cloak" if use_cloak else ("chrome" if "google-chrome" in exe.lower() or "chrome.exe" in exe.lower() else "chromium"),
                 "pid": proc.pid,
                 "url": target_url,
                 "proxy_chain": chain_desc,
                 "started_at": dt_to_iso(utcnow()),
             }
-            self._watcher_task = asyncio.create_task(self._watch_exit(proc, relay))
+            self._watcher_task = asyncio.create_task(self._watch_exit(proc, relay, account.id))
 
         profile.last_used_at = utcnow()
         db.commit()
@@ -324,22 +633,30 @@ class InteractiveBrowserManager:
         self,
         proc: asyncio.subprocess.Process,
         relay: LocalProxyChainRelay | None,
+        account_id: int,
     ) -> None:
+        cancelled = False
         try:
             await proc.wait()
         except asyncio.CancelledError:
+            cancelled = True
             return
         except Exception:
             pass
         finally:
-            async with self._lock:
-                if self._proc is proc:
-                    self._proc = None
-                    self._active_meta = None
-                    self._relay = None
-            if relay is not None:
+            if not cancelled:
+                async with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                        self._active_meta = None
+                        self._relay = None
+                if relay is not None:
+                    try:
+                        await relay.stop()
+                    except Exception:
+                        pass
                 try:
-                    await relay.stop()
+                    await asyncio.to_thread(prune_profile_cache, get_profile_dir(account_id))
                 except Exception:
                     pass
 
@@ -347,6 +664,7 @@ class InteractiveBrowserManager:
         proc = self._proc
         relay = self._relay
         watcher = self._watcher_task
+        closed_account_id = self._active_meta.get("account_id") if self._active_meta else None
         self._proc = None
         self._relay = None
         self._active_meta = None
@@ -369,6 +687,11 @@ class InteractiveBrowserManager:
         if relay is not None:
             try:
                 await relay.stop()
+            except Exception:
+                pass
+        if had_proc and isinstance(closed_account_id, int):
+            try:
+                await asyncio.to_thread(prune_profile_cache, get_profile_dir(closed_account_id))
             except Exception:
                 pass
         return had_proc

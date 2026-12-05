@@ -67,15 +67,15 @@ def test_dynamic_template_and_docker_rewrite():
 
 def test_extract_proxy_from_api_formats():
     assert (
-        _extract_proxy_from_api_text("192.0.2.10:8888", default_scheme="http", default_user="u", default_pass="p")
-        == "http://u:p@192.0.2.10:8888"
+        _extract_proxy_from_api_text("1.2.3.4:8888", default_scheme="http", default_user="u", default_pass="p")
+        == "http://u:p@1.2.3.4:8888"
     )
     assert (
-        _extract_proxy_from_api_text("192.0.2.11:9000:alice:secret", default_scheme="socks5")
-        == "socks5://alice:secret@192.0.2.11:9000"
+        _extract_proxy_from_api_text("5.6.7.8:9000:alice:secret", default_scheme="socks5")
+        == "socks5://alice:secret@5.6.7.8:9000"
     )
-    j = json.dumps({"code": 0, "data": [{"ip": "192.0.2.12", "port": 7000, "user": "bob", "pass": "pw"}]})
-    assert _extract_proxy_from_api_text(j, default_scheme="http") == "http://bob:pw@192.0.2.12:7000"
+    j = json.dumps({"code": 0, "data": [{"ip": "9.9.9.9", "port": 7000, "user": "bob", "pass": "pw"}]})
+    assert _extract_proxy_from_api_text(j, default_scheme="http") == "http://bob:pw@9.9.9.9:7000"
 
 
 def test_build_proxy_hops_chained_via_10808():

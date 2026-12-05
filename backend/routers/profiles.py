@@ -30,6 +30,8 @@ from backend.services.profile_service import (
     get_profile_disk_stats,
     infer_locale_for_region,
     profile_browser_manager,
+    prune_all_profiles,
+    prune_profile_cache,
     randomize_profile,
 )
 from backend.services.settings_service import (
@@ -129,11 +131,13 @@ def list_profiles(
 
     chrome_path = detect_chrome_executable()
     chromium_path = detect_chromium_executable()
+    total_cache_mb = round(sum(float(x.get("cache_size_mb") or 0.0) for x in items), 2)
     return {
         "profiles": items,
         "chrome_installed": bool(chrome_path),
         "chrome_path": chrome_path,
         "chromium_path": chromium_path,
+        "total_cache_mb": total_cache_mb,
         "active_window": profile_browser_manager.get_active(),
     }
 
@@ -355,6 +359,57 @@ async def open_interactive_profile(
 async def close_interactive_profile() -> dict[str, bool]:
     closed = await profile_browser_manager.close_active()
     return {"ok": True, "closed": closed}
+
+
+@router.post("/prune-all")
+async def prune_all_profile_caches(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Losslessly slim expendable Chrome caches across all idle profiles while keeping login sessions intact."""
+    skip_ids: set[int] = set()
+    active_win = profile_browser_manager.get_active()
+    if active_win and isinstance(active_win.get("account_id"), int):
+        skip_ids.add(active_win["account_id"])
+    active_tasks = (
+        db.query(LoginTask.account_id)
+        .filter(LoginTask.status.in_(["running", "needs_human"]))
+        .all()
+    )
+    for (aid,) in active_tasks:
+        skip_ids.add(aid)
+
+    res = await asyncio.to_thread(prune_all_profiles, skip_account_ids=skip_ids)
+    write_log(
+        db,
+        "system",
+        f"一键精简全部浏览器缓存（保登录）：处理 {res['pruned_count']} 个环境，"
+        f"释放 {res['freed_mb']:.1f} MB（{res['before_mb']:.1f} MB → {res['after_mb']:.1f} MB）",
+    )
+    return {"ok": True, **res}
+
+
+@router.post("/{account_id}/prune-cache")
+async def prune_single_profile_cache(account_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Losslessly slim expendable Chrome caches for a single account while preserving login Cookies/Storage."""
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if profile_browser_manager.is_account_open(account_id):
+        raise HTTPException(status_code=409, detail="该账号的独立浏览器窗口正在运行，请先关闭后再精简缓存")
+    active_login = (
+        db.query(LoginTask)
+        .filter(LoginTask.account_id == account_id, LoginTask.status.in_(["running", "needs_human"]))
+        .first()
+    )
+    if active_login is not None:
+        raise HTTPException(status_code=409, detail="该账号正在执行自动登录任务，完成后将自动精简缓存")
+
+    res = await asyncio.to_thread(prune_profile_cache, get_profile_dir(account_id))
+    write_log(
+        db,
+        "system",
+        f"精简浏览器缓存（保登录）：释放 {res['freed_mb']:.1f} MB（{res['before_mb']:.1f} MB → {res['after_mb']:.1f} MB）",
+        target=acc.email,
+    )
+    return {"ok": True, **res}
 
 
 @router.delete("/{account_id}/cache")

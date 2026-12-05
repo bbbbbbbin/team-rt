@@ -26,6 +26,8 @@ services:
       - "${BIND_HOST:-0.0.0.0}:18765:18765"
     volumes:
       - ./data:/app/data
+      # CloakBrowser 指纹内核 + license 持久化：容器重建后无需重新下载 200MB
+      - ./data/cloakbrowser:/root/.cloakbrowser
     environment:
       TZ: Asia/Shanghai
       DATA_DIR: /app/data
@@ -39,3 +41,6 @@ services:
       GLOBAL_PROXY: "${GLOBAL_PROXY:-}"
       PLAYWRIGHT_HEADLESS: "false"
       PLAYWRIGHT_TIMEOUT_SECONDS: "300"
+      # 指纹内核：true=CloakBrowser（失败自动回退原生 Chrome）
+      CLOAKBROWSER_ENABLED: "${CLOAKBROWSER_ENABLED:-true}"
+      CLOAKBROWSER_LICENSE_KEY: "${CLOAKBROWSER_LICENSE_KEY:-}"

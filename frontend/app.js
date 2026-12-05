@@ -287,6 +287,7 @@
     state.profilesMeta = {
       chrome_installed: !!data.chrome_installed,
       chrome_path: data.chrome_path || null,
+      total_cache_mb: data.total_cache_mb,
       active_window: data.active_window || null,
     };
     if ($("navProfileCount")) {
@@ -526,6 +527,12 @@
     if (pathEl) {
       pathEl.textContent = state.profilesMeta.chrome_path || "";
     }
+    const totalCacheEl = $("profilesTotalCacheBadge");
+    if (totalCacheEl) {
+      const totalMb = Number(state.profilesMeta.total_cache_mb ?? state.profiles.reduce((s, x) => s + (x.cache_size_mb || 0), 0));
+      totalCacheEl.textContent = `总缓存 ${totalMb.toFixed(1)} MB`;
+      totalCacheEl.classList.remove("hidden");
+    }
 
     const body = $("profilesTableBody");
     if (!body) return;
@@ -597,7 +604,8 @@
               <button class="btn btn-secondary btn-xs" data-login-profile="${p.account_id}" title="使用该独立环境参数发起自动登录">▶ 自动登录</button>
               <button class="btn btn-secondary btn-xs" data-probe-profile="${p.account_id}" title="实测该账号粘性代理出口 IP 并自动对齐时区与语言">⚡ 测IP对齐时区</button>
               <button class="btn btn-ghost btn-xs" data-edit-profile="${p.account_id}">⚙ 配置</button>
-              <button class="btn btn-ghost btn-xs" data-clear-profile-cache="${p.account_id}" title="删除该账号的浏览器缓存目录 acc_${p.account_id}">🧹 清缓存</button>
+              <button class="btn btn-ghost btn-xs" data-prune-profile-cache="${p.account_id}" title="仅清理静态/模型/GPU缓存，保留 Cookie 与登录态">✂ 精简</button>
+              <button class="btn btn-ghost btn-xs" data-clear-profile-cache="${p.account_id}" title="彻底删除该账号缓存目录 acc_${p.account_id}（会清除登录态）">🧹 清空</button>
             </div>
           </td>
         </tr>
@@ -662,7 +670,11 @@
 
   function renderLoginTasks() {
     const url = resolveNoVncUrl();
-    $("vncUrlLabel").textContent = url;
+    const vncLabel = $("vncUrlLabel");
+    if (vncLabel) {
+      vncLabel.title = url;
+      vncLabel.textContent = url.startsWith("/novnc/") ? "内置 noVNC · 1440×900 同源加密通道" : url;
+    }
 
     const list = $("loginTasksList");
     const tasks = state.loginTasksData.tasks || [];
@@ -672,7 +684,8 @@
     }
 
     list.innerHTML = tasks.map((t) => {
-      const cls = t.status === "needs_human" ? "needs-human" : "";
+      const statusCls = `status-${escapeHtml(t.status || "queued")}`;
+      const cls = t.status === "needs_human" ? `needs-human ${statusCls}` : statusCls;
       const pillMap = {
         queued: ["pill-muted", "排队中"],
         running: ["pill-cyan", "自动登录中"],
@@ -683,21 +696,22 @@
       };
       const [pCls, pTxt] = pillMap[t.status] || ["pill-muted", t.status];
       const canCancel = ["queued", "running", "needs_human"].includes(t.status);
+      const rawMsg = t.message || t.error || t.step || "";
 
       return `
         <div class="task-item ${cls}">
           <div class="task-item-top">
-            <div class="mono" style="font-size:12.5px;font-weight:600">${escapeHtml(t.email)}</div>
-            <div style="display:flex;gap:6px;align-items:center">
+            <div class="task-email mono" title="${escapeHtml(t.email)}">${escapeHtml(t.email)}</div>
+            <div class="task-badges">
               ${t.webmail_url ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(t.webmail_url)}" target="_blank" rel="noopener noreferrer" title="打开该账号接码邮箱">✉ 查邮件</a>` : ""}
               <span class="pill ${pCls}">${pTxt}</span>
               ${canCancel ? `<button class="btn btn-danger btn-xs" data-cancel-task="${t.id}">取消</button>` : ""}
             </div>
           </div>
-          <div class="text-xs ${t.status === "failed" ? "text-crimson" : "muted"}">
-            ${escapeHtml(t.message || t.error || t.step)}
+          <div class="task-msg ${t.status === "failed" ? "is-error" : "muted"}" title="${escapeHtml(rawMsg)}">
+            ${escapeHtml(rawMsg)}
           </div>
-          <div class="text-xs muted mono">
+          <div class="task-meta text-xs muted mono">
             #${t.id} · ${t.account_role === "owner" ? "母号" : "子号"} · ${escapeHtml(t.mode)} · ${formatTime(t.created_at)}
           </div>
         </div>
@@ -2179,6 +2193,24 @@
       }
     });
 
+    $("btnPruneAllProfiles").addEventListener("click", async () => {
+      const btn = $("btnPruneAllProfiles");
+      btn.disabled = true;
+      const origTxt = btn.textContent;
+      btn.textContent = "精简中...";
+      try {
+        const res = await api("/api/profiles/prune-all", { method: "POST" });
+        const skipNote = res.skipped_count ? `（跳过 ${res.skipped_count} 个运行中环境）` : "";
+        toast(`精简完成：释放 ${res.freed_mb.toFixed(1)} MB（${res.before_mb.toFixed(1)} → ${res.after_mb.toFixed(1)} MB）${skipNote}`);
+        await loadProfiles();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origTxt;
+      }
+    });
+
     $("btnViewActiveWinVnc").addEventListener("click", () => {
       switchView("login");
       connectNoVncEmbed();
@@ -2254,13 +2286,29 @@
         return;
       }
 
+      const pruneBtn = e.target.closest("[data-prune-profile-cache]");
+      if (pruneBtn) {
+        const aid = Number(pruneBtn.dataset.pruneProfileCache);
+        pruneBtn.disabled = true;
+        try {
+          const res = await api(`/api/profiles/${aid}/prune-cache`, { method: "POST" });
+          toast(`已精简冗余缓存：释放 ${res.freed_mb.toFixed(1)} MB（保留登录态，现 ${res.after_mb.toFixed(1)} MB）`);
+          await loadProfiles();
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          pruneBtn.disabled = false;
+        }
+        return;
+      }
+
       const clearBtn = e.target.closest("[data-clear-profile-cache]");
       if (clearBtn) {
         const aid = Number(clearBtn.dataset.clearProfileCache);
-        if (!confirm("确定清空该环境的 Cookie 与 LocalStorage 缓存目录吗？")) return;
+        if (!confirm("确定彻底清空该环境的 Cookie、LocalStorage 与登录态目录吗？（仅需省空间请点「✂ 精简」）")) return;
         try {
           await api(`/api/profiles/${aid}/cache`, { method: "DELETE" });
-          toast("环境缓存已清空");
+          toast("环境缓存已彻底清空");
           await loadProfiles();
         } catch (err) {
           toast(err.message, "error");

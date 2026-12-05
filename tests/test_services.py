@@ -446,3 +446,61 @@ def test_workspace_auto_selection_prefers_db_team_and_skips_personal():
         assert r_p.clicked is False and r_1.clicked is False and r_2.clicked is False
 
     asyncio.run(_run())
+
+
+def test_prune_profile_cache_keeps_auth_and_removes_bloat(tmp_path):
+    from backend.services.profile_service import SLIM_BROWSER_ARGS, prune_profile_cache
+
+    assert "--disable-component-update" in SLIM_BROWSER_ARGS
+    assert "--disable-background-networking" in SLIM_BROWSER_ARGS
+    assert any(a.startswith("--disk-cache-size=") for a in SLIM_BROWSER_ARGS)
+
+    prof = tmp_path / "acc_99"
+    # Auth / fingerprint essential files that MUST be preserved
+    (prof / "Default" / "Local Storage" / "leveldb").mkdir(parents=True)
+    (prof / "Default" / "IndexedDB").mkdir(parents=True)
+    (prof / "Default" / "Service Worker" / "Database").mkdir(parents=True)
+    (prof / "Local State").write_bytes(b'{"os_crypt":{"encrypted_key":"keep"}}')
+    (prof / "Default" / "Cookies").write_bytes(b"sqlite-cookies-keep")
+    (prof / "Default" / "Preferences").write_bytes(b'{"profile":{"name":"keep"}}')
+    (prof / "Default" / "Local Storage" / "leveldb" / "000001.ldb").write_bytes(b"ls-keep")
+    (prof / "Default" / "IndexedDB" / "data.bin").write_bytes(b"idb-keep")
+    (prof / "Default" / "Service Worker" / "Database" / "0001.ldb").write_bytes(b"sw-db-keep")
+
+    # Expendable Chrome bloat that MUST be removed
+    for bloat_path in (
+        prof / "optimization_guide_model_store" / "model.tflite",
+        prof / "component_crx_cache" / "pkg.crx",
+        prof / "WasmTtsEngine" / "tts.wasm",
+        prof / "BrowserMetrics" / "m.pma",
+        prof / "BrowserMetrics-spare.pma",
+        prof / "Default" / "Code Cache" / "js" / "bundle.bin",
+        prof / "Default" / "Cache" / "Cache_Data" / "f_000001",
+        prof / "Default" / "GPUCache" / "data_0",
+        prof / "Default" / "Service Worker" / "CacheStorage" / "blob.bin",
+        prof / "Default" / "Service Worker" / "ScriptCache" / "s.bin",
+        prof / "SingletonLock",
+    ):
+        bloat_path.parent.mkdir(parents=True, exist_ok=True)
+        bloat_path.write_bytes(b"x" * (200 * 1024))
+
+    res = prune_profile_cache(prof)
+    assert res["freed_mb"] >= 2.0
+    assert res["after_mb"] < 0.1
+    assert res["removed_items"] >= 10
+
+    # Essential auth & state files MUST still exist intact
+    assert (prof / "Local State").read_bytes() == b'{"os_crypt":{"encrypted_key":"keep"}}'
+    assert (prof / "Default" / "Cookies").read_bytes() == b"sqlite-cookies-keep"
+    assert (prof / "Default" / "Preferences").read_bytes() == b'{"profile":{"name":"keep"}}'
+    assert (prof / "Default" / "Local Storage" / "leveldb" / "000001.ldb").read_bytes() == b"ls-keep"
+    assert (prof / "Default" / "IndexedDB" / "data.bin").read_bytes() == b"idb-keep"
+    assert (prof / "Default" / "Service Worker" / "Database" / "0001.ldb").read_bytes() == b"sw-db-keep"
+
+    # Expendable caches MUST be gone
+    assert not (prof / "optimization_guide_model_store").exists()
+    assert not (prof / "component_crx_cache").exists()
+    assert not (prof / "Default" / "Code Cache").exists()
+    assert not (prof / "Default" / "Cache").exists()
+    assert not (prof / "Default" / "Service Worker" / "CacheStorage").exists()
+    assert not (prof / "SingletonLock").exists()
