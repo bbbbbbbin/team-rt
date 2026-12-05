@@ -631,6 +631,7 @@ class LoginQueueManager:
                     last_ws_ts = 0.0
                     last_login_btn_ts = 0.0
                     last_session_check_ts = 0.0
+                    pwd_switch_attempts = 0
                     visited_auth_host = False
                     in_human_gate = False
                     last_ui_key: tuple[str, str, str, str | None] | None = None
@@ -691,6 +692,28 @@ class LoginQueueManager:
                         current_url = page.url or ""
                         if "auth.openai.com" in current_url or "/auth/" in current_url:
                             visited_auth_host = True
+
+                        # Owners should log in with password + TOTP. OpenAI's web flow
+                        # sometimes routes to "Check your inbox" (email OTP) right after
+                        # the email step; that page exposes a "Continue with password"
+                        # link. Click it so we can fill the stored password instead of
+                        # pausing for a human to fetch an emailed code.
+                        if (
+                            password
+                            and pwd_attempts == 0
+                            and pwd_switch_attempts < 2
+                            and "/email-verification" in current_url.lower()
+                        ):
+                            pwd_switch_attempts += 1
+                            _set_ui(
+                                "running",
+                                "switching_to_password",
+                                "检测到邮箱验证码页，正在切换为密码登录...",
+                                account_status="logging_in",
+                            )
+                            if await self._switch_to_password_login(page):
+                                await asyncio.sleep(0.8)
+                                continue
 
                         human_reason = await self._detect_human_gate(page)
                         if human_reason:
@@ -787,7 +810,18 @@ class LoginQueueManager:
                                     continue
 
                             if email_attempts < 3:
-                                email_input = await self._find_email_input(page)
+                                # Never re-submit the email on a post-email page. The password
+                                # page still renders an "Email address" text input (and the MFA
+                                # page may linger for ~1s), so without this guard the email
+                                # branch would fire again right after the password submit and
+                                # reset the flow into the email-OTP path.
+                                email_stage_blocked = any(
+                                    key in current_url.lower()
+                                    for key in ("/password", "/mfa", "mfa-challenge", "email-verification")
+                                )
+                                email_input = (
+                                    None if email_stage_blocked else await self._find_email_input(page)
+                                )
                                 if email_input is not None and (current_url != last_email_url or (now - last_email_ts) > 8.0):
                                     in_human_gate = False
                                     _set_ui(
@@ -1287,6 +1321,47 @@ class LoginQueueManager:
             except Exception:
                 pass
         return False
+
+    @classmethod
+    async def _switch_to_password_login(cls, page: Any, timeout_seconds: float = 6.0) -> bool:
+        """
+        Switch OpenAI's email-OTP page to the password page by clicking the
+        "Continue with password" link. Falls back to navigating to /log-in/password.
+        """
+        selectors = [
+            "a[href='/log-in/password']",
+            "a[href*='/log-in/password']",
+            "a:has-text('Continue with password')",
+            "button:has-text('Continue with password')",
+            "[role='link']:has-text('Continue with password')",
+            "[role='button']:has-text('Continue with password')",
+        ]
+        loop = asyncio.get_running_loop()
+        end = loop.time() + max(1.0, timeout_seconds)
+        while loop.time() < end:
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel)
+                    cnt = await loc.count()
+                    for idx in range(min(cnt, 4)):
+                        el = loc.nth(idx)
+                        if await el.is_visible() and await el.is_enabled():
+                            await el.click(timeout=4000)
+                            await asyncio.sleep(0.8)
+                            return True
+                except Exception:
+                    continue
+            await asyncio.sleep(0.5)
+        # Last resort: navigate directly; the auth transaction cookies are already set.
+        try:
+            await page.goto(
+                "https://auth.openai.com/log-in/password",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            return True
+        except Exception:
+            return False
 
     @staticmethod
     async def _detect_human_gate(page: Any) -> str | None:
