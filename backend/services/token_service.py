@@ -239,6 +239,56 @@ def refresh_with_st_sync(
     }
 
 
+def fetch_web_session_json_sync(
+    session_token: str,
+    proxy_url: str = "",
+    impersonate: str = "chrome136",
+) -> dict[str, Any]:
+    """
+    GET https://chatgpt.com/api/auth/session and return the COMPLETE JSON.
+
+    This backs the account-pool "凭证" dialog, which lets the operator copy the
+    whole session payload (user/account/accessToken/sessionToken/expires/...).
+    The response's rotated session cookie is returned alongside so the caller
+    can persist it and never lose the session.
+    """
+    proxies = normalize_proxy_for_curl(proxy_url)
+    req_cookies = _decode_session_cookies(session_token)
+    if not req_cookies:
+        raise TokenRefreshError("Session Token 为空")
+    try:
+        resp = curl_requests.get(
+            "https://chatgpt.com/api/auth/session",
+            cookies=req_cookies,
+            headers={
+                "Accept": "application/json",
+                "Referer": "https://chatgpt.com/",
+            },
+            proxies=proxies,
+            impersonate=impersonate or "chrome136",
+            timeout=40,
+        )
+    except Exception as exc:  # curl_cffi raises its own error types
+        raise TokenRefreshError(f"请求 /api/auth/session 失败: {exc}") from exc
+    if resp.status_code != 200:
+        raise TokenRefreshError(
+            f"获取 /api/auth/session 失败 (HTTP {resp.status_code})",
+            status_code=resp.status_code,
+            body=resp.text[:500],
+        )
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise TokenRefreshError(" /api/auth/session 返回格式异常")
+
+    rotated_map: dict[str, str] = {}
+    for k, v in resp.cookies.items():
+        if k == "__Secure-next-auth.session-token" or k.startswith("__Secure-next-auth.session-token."):
+            if v:
+                rotated_map[k] = v
+    new_st = encode_session_cookies(rotated_map)
+    return {"session": data, "session_token": new_st or session_token}
+
+
 def verify_access_token_sync(
     access_token: str,
     proxy_url: str = "",

@@ -1300,17 +1300,36 @@
     }
   }
 
+  let secretsModalAccountId = 0;
+
   async function openSecretsModal(accountId) {
     try {
       const data = await api(`/api/accounts/${accountId}/secrets`);
+      secretsModalAccountId = accountId;
       $("secretsModalEmail").textContent = data.email;
       $("secretRtVal").value = data.refresh_token || "";
       $("secretAtVal").value = data.access_token || "";
       $("secretAtExp").textContent = data.at_expires_at ? `（截止 ${formatTime(data.at_expires_at)}）` : "";
       $("secretCpaVal").value = JSON.stringify(data.cpa_json, null, 2);
+      $("secretSessionVal").value = "";
+      $("secretSessionStatus").textContent = "获取中...";
       openModal("secretsModal");
+      fetchFullSession(accountId);
     } catch (err) {
       toast(err.message, "error");
+    }
+  }
+
+  async function fetchFullSession(accountId) {
+    try {
+      const session = await api(`/api/accounts/${accountId}/session`);
+      if (secretsModalAccountId !== accountId) return;
+      $("secretSessionVal").value = JSON.stringify(session, null, 2);
+      $("secretSessionStatus").textContent = "";
+    } catch (err) {
+      if (secretsModalAccountId !== accountId) return;
+      $("secretSessionVal").value = "";
+      $("secretSessionStatus").textContent = `获取失败：${err.message}`;
     }
   }
 
@@ -1747,6 +1766,7 @@
     $("copySecretRt").addEventListener("click", () => copyText($("secretRtVal").value, "RT"));
     $("copySecretAt").addEventListener("click", () => copyText($("secretAtVal").value, "AT"));
     $("copySecretCpa").addEventListener("click", () => copyText($("secretCpaVal").value, "CPA JSON"));
+    $("copySecretSession").addEventListener("click", () => copyText($("secretSessionVal").value, "完整 Session"));
 
     // Clear per-account browser profile cache
     $("btnClearAccProfile").addEventListener("click", async () => {

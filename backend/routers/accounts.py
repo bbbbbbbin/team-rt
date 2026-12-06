@@ -54,6 +54,7 @@ from backend.services.token_service import (
     apply_token_bundle,
     build_oauth_authorize_url,
     exchange_code_for_tokens_sync,
+    fetch_web_session_json_sync,
     generate_pkce_pair,
     refresh_account_token,
 )
@@ -473,6 +474,47 @@ def get_account_secrets(account_id: int, db: Session = Depends(get_db)) -> Accou
         at_expires_at=dt_to_iso(acc.at_expires_at),
         cpa_json=build_cpa_dict(acc),
     )
+
+
+@router.get("/{account_id}/session")
+async def get_account_session(
+    account_id: int, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """Return the complete live ``/api/auth/session`` JSON for the 凭证 dialog."""
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    crypto = get_crypto()
+    st = crypto.decrypt(acc.session_token_enc) or ""
+    if not st:
+        raise HTTPException(status_code=400, detail="该账号没有 Session Token，请先浏览器登录")
+
+    runtime = get_runtime_settings(db)
+    profile = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc.id).first()
+    exit_region = ((profile.exit_region if profile else None) or "").strip() or None
+    account_proxy = ((profile.proxy_override or "").strip() or acc.proxy_url) if profile else acc.proxy_url
+    try:
+        async with open_runtime_proxy(
+            runtime,
+            account_proxy_url=account_proxy,
+            account_hint=acc.email.split("@")[0],
+            region_override=exit_region,
+        ) as (proxy_url, _chain_desc):
+            result = await asyncio.to_thread(
+                fetch_web_session_json_sync,
+                st,
+                proxy_url,
+                runtime.default_impersonate,
+            )
+    except TokenRefreshError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    new_st = result.get("session_token")
+    if new_st and new_st != st:
+        # OpenAI may rotate the session cookie on this call; keep it.
+        acc.session_token_enc = crypto.encrypt(new_st)
+        db.commit()
+    return result["session"]
 
 
 @router.get("/{account_id}/totp", response_model=TotpCodeOut)

@@ -907,6 +907,13 @@
           </div>
           <textarea id="secretCpaVal" class="code-area" rows="8" readonly></textarea>
         </div>
+        <div class="secret-block">
+          <div class="secret-label-row">
+            <span>完整 Session (/api/auth/session) <span id="secretSessionStatus" class="muted text-xs"></span></span>
+            <button class="btn btn-primary btn-xs" id="copySecretSession">复制 Session</button>
+          </div>
+          <textarea id="secretSessionVal" class="code-area" rows="10" readonly placeholder="打开弹窗后自动获取完整 /api/auth/session 内容（含 AT、ST、user、account、expires 等）"></textarea>
+        </div>
       </div>
     </div>
   </div>
@@ -1086,6 +1093,6 @@
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>
