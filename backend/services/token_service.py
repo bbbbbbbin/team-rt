@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.crypto import extract_openai_claims, get_crypto, utcnow
-from backend.models import Account
+from backend.models import Account, BrowserProfile
 from backend.services.settings_service import (
     get_runtime_settings,
     normalize_proxy_for_curl,
@@ -439,11 +439,23 @@ async def refresh_account_token(
             if st:
                 methods.append("st")
 
+        # Keep the refresh exit IP in the same country the environment was
+        # logged in with. Refreshing a JP session from the default (US) region
+        # makes OpenAI treat it as a foreign request and can invalidate the
+        # browser login, so mirror the profile's pinned country here too.
+        profile = (
+            db.query(BrowserProfile)
+            .filter(BrowserProfile.account_id == account.id)
+            .first()
+        )
+        exit_region = ((profile.exit_region if profile else None) or "").strip() or None
+
         last_exc: Exception | None = None
         async with open_runtime_proxy(
             runtime,
             account_proxy_url=account.proxy_url,
             account_hint=account.email.split("@")[0],
+            region_override=exit_region,
         ) as (proxy_url, chain_desc):
             for method in methods:
                 try:

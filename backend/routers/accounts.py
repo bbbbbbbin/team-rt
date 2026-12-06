@@ -23,7 +23,7 @@ from backend.crypto import (
     utcnow,
 )
 from backend.database import SessionLocal, get_db
-from backend.models import Account, Team, TeamInvite, TeamMember
+from backend.models import Account, BrowserProfile, Team, TeamInvite, TeamMember
 from backend.routers.auth import require_admin
 from backend.schemas import (
     AccountCreate,
@@ -631,11 +631,14 @@ async def complete_manual_oauth(
         raise HTTPException(status_code=400, detail="回调 URL 的 state 与本次授权链接不匹配，请确认未粘错账号")
 
     runtime = get_runtime_settings(db)
+    profile = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc.id).first()
+    exit_region = ((profile.exit_region if profile else None) or "").strip() or None
     try:
         async with open_runtime_proxy(
             runtime,
             account_proxy_url=acc.proxy_url,
             account_hint=acc.email.split("@")[0],
+            region_override=exit_region,
         ) as (proxy_url, chain_desc):
             token_data = await asyncio.to_thread(
                 exchange_code_for_tokens_sync,

@@ -6,7 +6,7 @@ from typing import Any, Callable, TypeVar
 from sqlalchemy.orm import Session
 
 from backend.crypto import utcnow
-from backend.models import Account, Team, TeamInvite, TeamMember
+from backend.models import Account, BrowserProfile, Team, TeamInvite, TeamMember
 from backend.services.settings_service import (
     get_runtime_settings,
     open_runtime_proxy,
@@ -33,10 +33,19 @@ async def run_with_team_client(
     """
     runtime = get_runtime_settings(db)
     token = await ensure_valid_access_token(db, owner_account.id)
+    # Same country as the browser environment so team sync never looks like a
+    # request from a different region than the one the session was created in.
+    profile = (
+        db.query(BrowserProfile)
+        .filter(BrowserProfile.account_id == owner_account.id)
+        .first()
+    )
+    exit_region = ((profile.exit_region if profile else None) or "").strip() or None
     async with open_runtime_proxy(
         runtime,
         account_proxy_url=owner_account.proxy_url,
         account_hint=owner_account.email.split("@")[0],
+        region_override=exit_region,
     ) as (proxy_url, _chain_desc):
         client = ChatGPTTeamClient(
             access_token=token,
