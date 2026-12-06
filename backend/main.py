@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
+import os
 from pathlib import Path
 import re
 
@@ -17,6 +19,13 @@ from backend.services.scheduler import refresh_scheduler
 from backend.version import get_build_info
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+# Workers write diagnostics through the stdlib logger; without this the root
+# logger stays at WARNING and those lines are silently dropped.
+logging.basicConfig(
+    level=os.getenv("TEAM_RT_LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 
 
 @asynccontextmanager

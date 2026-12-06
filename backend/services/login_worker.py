@@ -620,6 +620,7 @@ class LoginQueueManager:
                         message=f"正在打开 OpenAI 登录页（{'OAuth PKCE 拿 RT+AT' if use_oauth else 'Web 网页登录拿 AT+ST'} · 环境: {profile_name} [{actual_engine}] · 通道: {chain_desc}）...",
                     )
                     await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+                    logger.info("login task %s page loaded url=%s", task_id, (page.url or "")[:140])
 
                     email_attempts = 0
                     last_email_url = ""
@@ -639,6 +640,7 @@ class LoginQueueManager:
                     visited_auth_host = False
                     in_human_gate = False
                     last_ui_key: tuple[str, str, str, str | None] | None = None
+                    last_loop_log = 0.0
 
                     def _set_ui(
                         status: str,
@@ -666,6 +668,18 @@ class LoginQueueManager:
 
                     while asyncio.get_running_loop().time() < deadline:
                         now = asyncio.get_running_loop().time()
+                        if now - last_loop_log >= 15:
+                            last_loop_log = now
+                            logger.info(
+                                "login task %s loop url=%s engine=%s email_att=%d pwd_att=%d totp_att=%d ws_att=%d",
+                                task_id,
+                                (page.url or "")[:140],
+                                actual_engine,
+                                email_attempts,
+                                pwd_attempts,
+                                totp_attempts,
+                                ws_attempts,
+                            )
                         if cancel_event.is_set() or self._shutdown:
                             self._update_task(
                                 task_id,
@@ -912,6 +926,14 @@ class LoginQueueManager:
 
                             if "chatgpt.com" in current_url and email_attempts == 0 and (now - last_login_btn_ts) > 8.0:
                                 login_btn = await self._find_chatgpt_login_button(page)
+                                logger.debug(
+                                    "login task %s landing login-btn found=%s url=%s",
+                                    task_id,
+                                    bool(login_btn),
+                                    current_url[:120],
+                                )
+                                if login_btn is None:
+                                    last_login_btn_ts = now
                                 if login_btn is not None:
                                     in_human_gate = False
                                     _set_ui(
@@ -934,7 +956,7 @@ class LoginQueueManager:
                                     account_status="logging_in",
                                 )
                         except Exception:
-                            pass
+                            logger.debug("login task %s auto-fill step error", task_id, exc_info=True)
 
                         await asyncio.sleep(0.8)
 
@@ -1109,6 +1131,35 @@ class LoginQueueManager:
             if callback_server is not None:
                 await callback_server.stop()
 
+    # Multilingual labels. The ChatGPT UI renders in the browser locale, so with a
+    # non-English exit country (e.g. JP -> ja-JP) the buttons are localised. Match the
+    # languages for the countries we expose: en / ja / de / fr / zh-Hans / zh-Hant.
+    _LOGIN_LABEL_RE = re.compile(
+        r"^\s*("
+        r"log\s*in|sign\s*in|"
+        r"登录|登入|登錄|登录/注册|登錄/註冊|登录或注册|登錄或註冊|"
+        r"ログイン|サインイン|"
+        r"anmelden|einloggen|"
+        r"connexion|se\s+connecter|"
+        r"iniciar\s+sesi[oó]n|entrar|"
+        r"로그인"
+        r")\s*$",
+        re.I,
+    )
+    _PRIMARY_LABEL_RE = re.compile(
+        r"^\s*("
+        r"continue|next|submit|verify|confirm|"
+        r"继续|繼續|下一步|确认|確認|提交|验证|驗證|"
+        r"続行|次へ|次に進む|確認|続ける|送信|"
+        r"weiter|fortfahren|bestätigen|absenden|"
+        r"continuer|suivant|confirmer|envoyer|"
+        r"continuar|siguiente|confirmar|"
+        r"다음|계속|확인|"
+        r"продолжить|далее|подтвердить"
+        r")\s*$",
+        re.I,
+    )
+
     _EXCLUDED_SUBMIT_WORDS = (
         "google",
         "apple",
@@ -1126,6 +1177,16 @@ class LoginQueueManager:
         "try another",
         "log out",
         "sign out",
+        "キャンセル",
+        "戻る",
+        "新規登録",
+        "ログアウト",
+        "abbrechen",
+        "zurück",
+        "abmelden",
+        "annuler",
+        "retour",
+        "déconnexion",
     )
 
     @classmethod
@@ -1206,7 +1267,7 @@ class LoginQueueManager:
             try:
                 fn = getattr(page, method, None)
                 if fn:
-                    found = await cls._first_editable_from_locator(fn(re.compile(r"password|密码", re.I)))
+                    found = await cls._first_editable_from_locator(fn(re.compile(r"password|密码|密碼|パスワード|passwort|mot de passe", re.I)))
                     if found is not None:
                         return found
             except Exception:
@@ -1244,7 +1305,7 @@ class LoginQueueManager:
             return el
 
         scopes = [dialog, page] if dialog is not None else [page]
-        email_re = re.compile(r"email|邮箱", re.I)
+        email_re = re.compile(r"email|e-mail|邮箱|郵箱|メール|correo|adresse", re.I)
         for scope in scopes:
             for method in ("get_by_placeholder", "get_by_label"):
                 try:
@@ -1260,7 +1321,7 @@ class LoginQueueManager:
         if dialog is not None:
             try:
                 dlg_text = (await dialog.inner_text(timeout=1500)).lower()
-                if any(w in dlg_text for w in ("log in", "sign up", "email", "登录", "邮箱")):
+                if any(w in dlg_text for w in ("log in", "sign up", "email", "登录", "登入", "邮箱", "メール", "ログイン", "anmelden", "connexion")):
                     txt_inputs = dialog.locator("input[type='text'], input:not([type])")
                     if await txt_inputs.count() == 1:
                         found = await cls._first_editable_from_locator(txt_inputs)
@@ -1274,10 +1335,16 @@ class LoginQueueManager:
     async def _find_chatgpt_login_button(cls, page: Any) -> Any | None:
         """
         Locate the ChatGPT landing-page 'Log in' button safely.
-        If a modal dialog is already open (e.g. 'Log in or sign up'), ONLY click an exact
-        'Log in' button inside that dialog; NEVER try to click the occluded header button behind it.
+
+        Prefer an exact 'Log in' button inside an open dialog (e.g. 'Log in or
+        sign up'). ChatGPT also keeps an always-present, form-less dialog
+        container on the public landing page, so a dialog that holds no login
+        field is ignored and the page-wide header button is used instead.
+        Labels are matched in every locale the app can set (see
+        ``_LOGIN_LABEL_RE``), and finally by rendered text because localised
+        controls can expose an empty accessible name.
         """
-        exact_login_re = re.compile(r"^\s*(log\s*in|sign\s*in|登录)\s*$", re.I)
+        exact_login_re = cls._LOGIN_LABEL_RE
         dialog = await cls._get_visible_dialog(page)
         if dialog is not None:
             try:
@@ -1286,9 +1353,31 @@ class LoginQueueManager:
                     return in_dlg.first
             except Exception:
                 pass
-            return None
+            # ChatGPT keeps an always-present dialog container (mobile sidebar /
+            # pre-rendered login sheet) that reports as visible on the public
+            # landing page. Returning None here used to skip the real header
+            # button forever. Only bail out when the dialog actually holds a form
+            # field (a genuine login modal is handled by the earlier branches);
+            # otherwise fall through to the page-wide search below.
+            try:
+                login_fields = (
+                    "input[type='email']:visible, "
+                    "input[name='email']:visible, "
+                    "input[autocomplete='username']:visible, "
+                    "input[type='password']:visible, "
+                    "input[name='password']:visible"
+                )
+                if await dialog.locator(login_fields).count() > 0:
+                    return None
+            except Exception:
+                pass
 
-        for sel in ("button[data-testid='login-button']",):
+        for sel in (
+            "button[data-testid='login-button']",
+            "a[href*='/auth/login']",
+            "a[href*='login_with']",
+            "a[href*='login']",
+        ):
             try:
                 loc = page.locator(sel)
                 if await loc.count() > 0 and await loc.first.is_visible() and await loc.first.is_enabled():
@@ -1309,6 +1398,31 @@ class LoginQueueManager:
                 return link.first
         except Exception:
             pass
+
+        # Last resort: locate by visible text. On chatgpt.com the header login
+        # control can expose an empty accessible name (localised label wrapped in
+        # an aria-hidden span), so get_by_role/name misses it even though the text
+        # is plainly "ログイン". has_text works on the rendered DOM text instead.
+        try:
+            by_text = page.locator(
+                "button:visible, [role='button']:visible, a:visible"
+            ).filter(has_text=exact_login_re)
+            cnt = await by_text.count()
+            for idx in range(min(cnt, 4)):
+                el = by_text.nth(idx)
+                if await el.is_visible() and await el.is_enabled():
+                    return el
+        except Exception:
+            pass
+        try:
+            txt = page.get_by_text(exact_login_re)
+            cnt = await txt.count()
+            for idx in range(min(cnt, 4)):
+                el = txt.nth(idx)
+                if await el.is_visible():
+                    return el
+        except Exception:
+            pass
         return None
 
     @classmethod
@@ -1319,8 +1433,8 @@ class LoginQueueManager:
         """
         dialog = await cls._get_visible_dialog(page)
         scopes = [dialog, page] if dialog is not None else [page]
-        primary_re = re.compile(r"^\s*(continue|继续|verify|next|submit|验证|下一步)\s*$", re.I)
-        login_re = re.compile(r"^\s*(log\s*in|sign\s*in|登录)\s*$", re.I)
+        primary_re = cls._PRIMARY_LABEL_RE
+        login_re = cls._LOGIN_LABEL_RE
 
         async def _try_click(loc: Any) -> bool:
             try:
@@ -1344,6 +1458,12 @@ class LoginQueueManager:
         for scope in scopes:
             # 1. Exact Continue / Verify / Next / Submit button
             if await _try_click(scope.get_by_role("button", name=primary_re)):
+                return True
+            # 1b. Text-based fallback: localised buttons can expose an empty
+            # accessible name, which get_by_role/name then misses.
+            if await _try_click(
+                scope.locator("button:visible, [role='button']:visible").filter(has_text=primary_re)
+            ):
                 return True
             # 2. Exact Log in / Sign in button inside a form or dialog
             if await _try_click(scope.locator("form button, [role='dialog'] button").filter(has_text=login_re)):
@@ -1371,6 +1491,16 @@ class LoginQueueManager:
         Switch OpenAI's email-OTP page to the password page by clicking the
         "Continue with password" link. Falls back to navigating to /log-in/password.
         """
+        # The href selector is locale-independent; the text selectors are a
+        # fallback for markup changes and localised labels (JA/DE/FR/ZH).
+        password_link_re = re.compile(
+            r"continue with (a )?password|use (a )?password|"
+            r"パスワード(を)?(使用|で続行|でログイン)|"
+            r"mit (dem )?passwort|"
+            r"continuer avec (un )?mot de passe|"
+            r"使用密码继续|使用密碼繼續|密码登录|密碼登入",
+            re.I,
+        )
         selectors = [
             "a[href='/log-in/password']",
             "a[href*='/log-in/password']",
@@ -1392,6 +1522,15 @@ class LoginQueueManager:
                             await el.click(timeout=4000)
                             await asyncio.sleep(0.8)
                             return True
+                except Exception:
+                    continue
+            for role in ("link", "button"):
+                try:
+                    loc = page.get_by_role(role, name=password_link_re)
+                    if await loc.count() > 0 and await loc.first.is_visible() and await loc.first.is_enabled():
+                        await loc.first.click(timeout=4000)
+                        await asyncio.sleep(0.8)
+                        return True
                 except Exception:
                     continue
             await asyncio.sleep(0.5)
@@ -1436,6 +1575,10 @@ class LoginQueueManager:
                 "verify your phone" in body_text
                 or "enter your phone number" in body_text
                 or ("phone number" in body_text and ("send code" in body_text or "sms" in body_text or "whatsapp" in body_text))
+                or "電話番号を確認" in body_text
+                or "電話番号を入力" in body_text
+                or "telefonnummer" in body_text
+                or "numéro de téléphone" in body_text
             ):
                 return "OpenAI 要求手机号验证（通常仅 Codex OAuth 新号触发；如该号为母号或只需网页踢拉，可取消后改用「仅 Web 登录」拿 AT+ST）。"
             if (
@@ -1449,6 +1592,14 @@ class LoginQueueManager:
                 or "sent a login code" in body_text
                 or "sent a verification code" in body_text
                 or "email verification" in body_text
+                or "受信トレイ" in body_text
+                or "メールを確認" in body_text
+                or "認証コードを送信" in body_text
+                or "一時的なコード" in body_text
+                or "posteingang" in body_text
+                or "e-mail überprüfen" in body_text
+                or "boîte de réception" in body_text
+                or "vérifiez votre e-mail" in body_text
             ):
                 return "OpenAI 要求输入邮箱一次性验证码，请在实时浏览器画面中填入验证码，完成后系统将自动捕获 Token。"
         except Exception:
@@ -1482,8 +1633,30 @@ class LoginQueueManager:
                     "verification code from your authenticator",
                     "two-factor",
                     "multi-factor",
+                    "認証アプリ",
+                    "6桁のコード",
+                    "認証コードを入力",
+                    "2要素認証",
+                    "二要素認証",
+                    "authenticator-app",
+                    "6-stelligen code",
+                    "zwei-faktor",
+                    "application d'authentification",
+                    "code à 6 chiffres",
+                    "deux facteurs",
                 )
-            ) and "inbox" not in body_text and "sent to" not in body_text and "sent a" not in body_text:
+            ) and not any(
+                neg in body_text
+                for neg in (
+                    "inbox",
+                    "sent to",
+                    "sent a",
+                    "受信トレイ",
+                    "送信しました",
+                    "posteingang",
+                    "boîte de réception",
+                )
+            ):
                 return True
         except Exception:
             pass
@@ -1516,11 +1689,31 @@ class LoginQueueManager:
         "sign up",
         "learn more",
         "继续",
+        "繼續",
         "取消",
         "返回",
         "退出",
         "允许",
+        "允許",
         "授权",
+        "授權",
+        "続行",
+        "続ける",
+        "許可",
+        "許可する",
+        "認可",
+        "キャンセル",
+        "戻る",
+        "weiter",
+        "fortfahren",
+        "zulassen",
+        "autorisieren",
+        "abbrechen",
+        "zurück",
+        "continuer",
+        "autoriser",
+        "annuler",
+        "retour",
     }
 
     @classmethod
@@ -1530,7 +1723,7 @@ class LoginQueueManager:
             return False
         if "personal account" in norm or "personal workspace" in norm:
             return True
-        if norm in {"personal", "个人", "个人账号", "个人账户", "个人空间"}:
+        if norm in {"personal", "个人", "个人账号", "个人账户", "个人空间", "個人", "個人用アカウント", "個人アカウント"}:
             return True
         return norm.startswith("personal ") or norm.startswith("个人")
 
@@ -1591,7 +1784,13 @@ class LoginQueueManager:
         try:
             cont = page.get_by_role(
                 "button",
-                name=re.compile(r"^\s*(continue|allow|authorize|继续|允许|授权)\s*$", re.I),
+                name=re.compile(
+                    r"^\s*(continue|allow|authorize|继续|繼續|允许|允許|授权|授權|"
+                    r"続行|続ける|許可|許可する|認可|"
+                    r"weiter|fortfahren|zulassen|autorisieren|"
+                    r"continuer|autoriser)\s*$",
+                    re.I,
+                ),
             )
             if await cont.count() > 0 and await cont.first.is_visible() and await cont.first.is_enabled():
                 await cont.first.click(timeout=4000)
@@ -1746,20 +1945,32 @@ class LoginQueueManager:
     @staticmethod
     async def _try_capture_web_session(page: Any, context: Any) -> dict[str, Any] | None:
         try:
-            session_json = await page.evaluate(
-                """
-                async () => {
-                    try {
-                        const r = await fetch('https://chatgpt.com/api/auth/session', { credentials: 'include' });
-                        if (!r.ok) return null;
-                        return await r.json();
-                    } catch (e) {
-                        return null;
+            # An in-page fetch carries no timeout of its own. On a slow/distant
+            # exit country the request can hang forever and freeze the whole login
+            # loop at the initial "navigating" step, so bound it explicitly.
+            session_json = await asyncio.wait_for(
+                page.evaluate(
+                    """
+                    async () => {
+                        try {
+                            const ctrl = new AbortController();
+                            const t = setTimeout(() => ctrl.abort(), 6000);
+                            const r = await fetch('https://chatgpt.com/api/auth/session', {
+                                credentials: 'include',
+                                signal: ctrl.signal,
+                            });
+                            clearTimeout(t);
+                            if (!r.ok) return null;
+                            return await r.json();
+                        } catch (e) {
+                            return null;
+                        }
                     }
-                }
-                """
+                    """
+                ),
+                timeout=10,
             )
-            cookies = await context.cookies(["https://chatgpt.com"])
+            cookies = await asyncio.wait_for(context.cookies(["https://chatgpt.com"]), timeout=6)
             st_cookies: dict[str, str] = {}
             did = None
             for c in cookies:
