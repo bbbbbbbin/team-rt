@@ -175,7 +175,7 @@ def test_full_owner_subaccount_invite_kick_export_flow(test_client, monkeypatch:
             "refresh_interval_minutes": 10,
             "refresh_ahead_minutes": 15,
             "oauth_client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
-            "default_impersonate": "chrome136",
+            "default_impersonate": "chrome152",
             "novnc_url": "",
         },
     )

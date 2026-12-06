@@ -277,7 +277,7 @@ async def probe_profile_proxy(
                     r = curl_requests.get(
                         "https://ipinfo.io/json",
                         proxies=proxies,
-                        impersonate=runtime.default_impersonate or "chrome136",
+                        impersonate=runtime.default_impersonate or "chrome152",
                         timeout=20,
                     )
                     if r.status_code == 200:
@@ -287,7 +287,7 @@ async def probe_profile_proxy(
                 return curl_requests.get(
                     "https://api.ipify.org?format=json",
                     proxies=proxies,
-                    impersonate=runtime.default_impersonate or "chrome136",
+                    impersonate=runtime.default_impersonate or "chrome152",
                     timeout=20,
                 )
 

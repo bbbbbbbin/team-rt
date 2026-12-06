@@ -109,7 +109,7 @@ async def test_proxy_chain(payload: ProxyTestRequest, db: Session = Depends(get_
                     r = curl_requests.get(
                         payload.test_url,
                         proxies=proxies,
-                        impersonate=runtime.default_impersonate or "chrome136",
+                        impersonate=runtime.default_impersonate or "chrome152",
                         timeout=20,
                     )
                     if r.status_code == 200:
@@ -120,7 +120,7 @@ async def test_proxy_chain(payload: ProxyTestRequest, db: Session = Depends(get_
                 return curl_requests.get(
                     "https://api.ipify.org?format=json",
                     proxies=proxies,
-                    impersonate=runtime.default_impersonate or "chrome136",
+                    impersonate=runtime.default_impersonate or "chrome152",
                     timeout=20,
                 )
 

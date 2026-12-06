@@ -39,12 +39,12 @@ class ChatGPTTeamClient:
         access_token: str,
         proxy_url: str = "",
         oai_device_id: str | None = None,
-        impersonate: str = "chrome136",
+        impersonate: str = "chrome152",
     ) -> None:
         self.access_token = access_token
         self.proxies = normalize_proxy_for_curl(proxy_url)
         self.oai_device_id = oai_device_id or ""
-        self.impersonate = impersonate or "chrome136"
+        self.impersonate = impersonate or "chrome152"
 
     def _headers(self, account_id: str | None = None) -> dict[str, str]:
         headers = {

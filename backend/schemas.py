@@ -249,7 +249,7 @@ class SettingsPayload(BaseModel):
     refresh_interval_minutes: int = Field(default=15, ge=1, le=1440)
     refresh_ahead_minutes: int = Field(default=20, ge=1, le=720)
     oauth_client_id: str = "app_EMoamEEZ73f0CkXaXp7hrann"
-    default_impersonate: str = "chrome136"
+    default_impersonate: str = "chrome152"
     novnc_url: str = ""
 
 

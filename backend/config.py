@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     playwright_timeout_seconds: int = 300
     novnc_url: str = ""
     novnc_port: int = 18766
-    default_impersonate: str = "chrome136"
+    default_impersonate: str = "chrome152"
 
     @property
     def data_path(self) -> Path:

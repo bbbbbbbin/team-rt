@@ -83,7 +83,7 @@ def exchange_code_for_tokens_sync(
     client_id: str,
     redirect_uri: str,
     proxy_url: str = "",
-    impersonate: str = "chrome136",
+    impersonate: str = "chrome152",
 ) -> dict[str, Any]:
     env = get_settings()
     proxies = normalize_proxy_for_curl(proxy_url)
@@ -121,7 +121,7 @@ def refresh_with_rt_sync(
     refresh_token: str,
     client_id: str,
     proxy_url: str = "",
-    impersonate: str = "chrome136",
+    impersonate: str = "chrome152",
 ) -> dict[str, Any]:
     env = get_settings()
     proxies = normalize_proxy_for_curl(proxy_url)
@@ -195,7 +195,7 @@ def encode_session_cookies(cookie_map: dict[str, str]) -> str | None:
 def refresh_with_st_sync(
     session_token: str,
     proxy_url: str = "",
-    impersonate: str = "chrome136",
+    impersonate: str = "chrome152",
 ) -> dict[str, Any]:
     proxies = normalize_proxy_for_curl(proxy_url)
     req_cookies = _decode_session_cookies(session_token)
@@ -242,7 +242,7 @@ def refresh_with_st_sync(
 def fetch_web_session_json_sync(
     session_token: str,
     proxy_url: str = "",
-    impersonate: str = "chrome136",
+    impersonate: str = "chrome152",
 ) -> dict[str, Any]:
     """
     GET https://chatgpt.com/api/auth/session and return the COMPLETE JSON.
@@ -265,7 +265,7 @@ def fetch_web_session_json_sync(
                 "Referer": "https://chatgpt.com/",
             },
             proxies=proxies,
-            impersonate=impersonate or "chrome136",
+            impersonate=impersonate or "chrome152",
             timeout=40,
         )
     except Exception as exc:  # curl_cffi raises its own error types
@@ -292,7 +292,7 @@ def fetch_web_session_json_sync(
 def verify_access_token_sync(
     access_token: str,
     proxy_url: str = "",
-    impersonate: str = "chrome136",
+    impersonate: str = "chrome152",
     oai_device_id: str | None = None,
 ) -> tuple[bool | None, str]:
     """
@@ -322,7 +322,7 @@ def verify_access_token_sync(
             "https://chatgpt.com/backend-api/me",
             headers=headers,
             proxies=normalize_proxy_for_curl(proxy_url),
-            impersonate=impersonate or "chrome136",
+            impersonate=impersonate or "chrome152",
             timeout=30,
         )
     except Exception as exc:

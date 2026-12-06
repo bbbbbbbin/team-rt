@@ -1231,7 +1231,7 @@
     $("setRefreshInterval").value = s.refresh_interval_minutes || 15;
     $("setRefreshAhead").value = s.refresh_ahead_minutes || 20;
     $("setOauthClientId").value = s.oauth_client_id || "";
-    $("setImpersonate").value = s.default_impersonate || "chrome136";
+    $("setImpersonate").value = s.default_impersonate || "chrome152";
     $("setNovncUrl").value = s.novnc_url || "";
     if (s.dynamic_proxy_template) {
       parse711RawString(s.dynamic_proxy_template, true);

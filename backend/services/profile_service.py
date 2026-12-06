@@ -323,7 +323,7 @@ def infer_locale_for_region(country_code: str | None) -> str | None:
     return entry[1] if entry else None
 
 
-async def probe_exit_geo(proxy_url: str | None, impersonate: str = "chrome136") -> dict[str, Any] | None:
+async def probe_exit_geo(proxy_url: str | None, impersonate: str = "chrome152") -> dict[str, Any] | None:
     """Probe ipinfo through the exact exit proxy the browser will use.
 
     Used to keep the browser timezone/locale aligned with the real exit IP,
@@ -342,7 +342,7 @@ async def probe_exit_geo(proxy_url: str | None, impersonate: str = "chrome136") 
             resp = curl_requests.get(
                 "https://ipinfo.io/json",
                 proxies=proxies,
-                impersonate=impersonate or "chrome136",
+                impersonate=impersonate or "chrome152",
                 timeout=15,
             )
             if resp.status_code == 200:
