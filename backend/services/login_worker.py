@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 import re
 import secrets
 from typing import Any
@@ -264,15 +265,137 @@ class LoginQueueManager:
 
             self._active_task_id = next_id
             self._cancel_active_event = asyncio.Event()
+            exec_task: asyncio.Task[None] | None = None
             try:
-                await self._execute_task(next_id, self._cancel_active_event)
+                # A crashed browser (or a wedged Playwright driver) can leave a
+                # protocol await pending forever. The loop below only checks its
+                # deadline between iterations, so a stuck await would block this
+                # single-worker queue indefinitely. Bound the whole task.
+                hard_timeout = max(120, int(get_settings().playwright_timeout_seconds) + 90)
+                exec_task = asyncio.create_task(
+                    self._execute_task(next_id, self._cancel_active_event),
+                    name=f"team-rt-login-{next_id}",
+                )
+                done, _pending = await asyncio.wait({exec_task}, timeout=hard_timeout)
+                if exec_task in done:
+                    if exec_task.cancelled():
+                        pass
+                    else:
+                        exc = exec_task.exception()
+                        if exc is not None:
+                            self._fail_task(next_id, f"登录执行器异常: {exc}")
+                else:
+                    logger.error(
+                        "login task %s exceeded hard timeout (%ss); killing browser",
+                        next_id,
+                        hard_timeout,
+                    )
+                    self._fail_task(
+                        next_id,
+                        "登录超时（浏览器无响应），任务已中止，请重新发起",
+                    )
+                    await self._kill_task_browser(next_id)
+                    exec_task.cancel()
+                    try:
+                        await asyncio.wait({exec_task}, timeout=15)
+                    except Exception:
+                        pass
+                    if not exec_task.done():
+                        logger.error(
+                            "login task %s cleanup still pending; abandoning task", next_id
+                        )
             except asyncio.CancelledError:
+                if exec_task is not None:
+                    exec_task.cancel()
                 raise
             except Exception as exc:
                 self._fail_task(next_id, f"登录执行器异常: {exc}")
             finally:
                 self._active_task_id = None
                 self._cancel_active_event = None
+
+    async def _kill_task_browser(self, task_id: int) -> None:
+        """Force-kill a wedged browser for the task's account so the queue can move on."""
+        db = SessionLocal()
+        try:
+            task = db.get(LoginTask, task_id)
+            account_id = task.account_id if task is not None else None
+        finally:
+            db.close()
+        if account_id is None:
+            return
+        profile_dir = str(get_profile_dir(account_id))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pkill",
+                "-9",
+                "-f",
+                profile_dir,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=10)
+        except Exception as exc:
+            logger.warning("kill browser for login task %s failed: %s", task_id, exc)
+
+    @staticmethod
+    async def _dump_timeout_snapshot(page: Any, task_id: int) -> None:
+        """Persist what the login page looked like when the loop timed out."""
+        try:
+            dump_dir = Path("/app/data/debug")
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            base = dump_dir / f"login_timeout_{task_id}"
+            try:
+                await asyncio.wait_for(
+                    page.screenshot(path=str(base) + ".png", full_page=False),
+                    timeout=10,
+                )
+            except Exception as exc:
+                logger.warning("login task %s timeout screenshot failed: %s", task_id, exc)
+            try:
+                info = await asyncio.wait_for(
+                    page.evaluate(
+                        """
+                        () => {
+                            const vis = (el) => {
+                                const r = el.getBoundingClientRect();
+                                const s = getComputedStyle(el);
+                                return r.width > 0 && r.height > 0
+                                    && s.visibility !== 'hidden' && s.display !== 'none';
+                            };
+                            return {
+                                url: location.href,
+                                title: document.title,
+                                inputs: [...document.querySelectorAll('input')]
+                                    .filter(vis)
+                                    .map((i) => ({type: i.type, name: i.name,
+                                                  ac: i.autocomplete, ph: i.placeholder})),
+                                buttons: [...document.querySelectorAll('button,[role=button],a')]
+                                    .filter(vis)
+                                    .map((b) => (b.innerText || b.getAttribute('aria-label') || '').trim())
+                                    .filter(Boolean)
+                                    .slice(0, 30),
+                            };
+                        }
+                        """
+                    ),
+                    timeout=8,
+                )
+                logger.warning("login task %s timeout page info: %s", task_id, info)
+            except Exception as exc:
+                logger.warning("login task %s timeout page info failed: %s", task_id, exc)
+            try:
+                text = await asyncio.wait_for(page.inner_text("body"), timeout=8)
+                Path(str(base) + ".txt").write_text(text[:4000], encoding="utf-8")
+                logger.warning(
+                    "login task %s timeout page text: %s",
+                    task_id,
+                    text[:600].replace("\n", " | "),
+                )
+            except Exception as exc:
+                logger.warning("login task %s timeout page text failed: %s", task_id, exc)
+        except Exception as exc:
+            logger.warning("login task %s timeout snapshot failed: %s", task_id, exc)
 
     def _claim_next_task_id(self) -> int | None:
         db = SessionLocal()
@@ -619,7 +742,36 @@ class LoginQueueManager:
                         step="navigating",
                         message=f"正在打开 OpenAI 登录页（{'OAuth PKCE 拿 RT+AT' if use_oauth else 'Web 网页登录拿 AT+ST'} · 环境: {profile_name} [{actual_engine}] · 通道: {chain_desc}）...",
                     )
-                    await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+                    # A crashed/wedged browser driver can leave goto() pending forever.
+                    # Bound it, and retry once for transient proxy tunnel failures
+                    # (ERR_TUNNEL_CONNECTION_FAILED / 502) instead of hanging the queue.
+                    last_nav_error: BaseException | None = None
+                    for nav_attempt in (1, 2):
+                        try:
+                            await asyncio.wait_for(
+                                page.goto(
+                                    target_url,
+                                    wait_until="domcontentloaded",
+                                    timeout=60000,
+                                ),
+                                timeout=90,
+                            )
+                            last_nav_error = None
+                            break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            last_nav_error = exc
+                            logger.warning(
+                                "login task %s navigation attempt %d failed: %s",
+                                task_id,
+                                nav_attempt,
+                                exc,
+                            )
+                            if nav_attempt == 1:
+                                await asyncio.sleep(3)
+                    if last_nav_error is not None:
+                        raise RuntimeError(f"打开 OpenAI 登录页失败: {last_nav_error}")
                     logger.info("login task %s page loaded url=%s", task_id, (page.url or "")[:140])
 
                     email_attempts = 0
@@ -749,7 +901,9 @@ class LoginQueueManager:
                         if not use_oauth and current_url.startswith("https://chatgpt.com") and "/auth/" not in current_url:
                             has_st_cookie = False
                             try:
-                                ck_list = await context.cookies(["https://chatgpt.com"])
+                                ck_list = await asyncio.wait_for(
+                                    context.cookies(["https://chatgpt.com"]), timeout=8
+                                )
                                 has_st_cookie = any(
                                     (c.get("name") or "").startswith("__Secure-next-auth.session-token") and c.get("value")
                                     for c in ck_list
@@ -961,9 +1115,11 @@ class LoginQueueManager:
                         await asyncio.sleep(0.8)
 
                     if use_oauth and oauth_result is None:
+                        await self._dump_timeout_snapshot(page, task_id)
                         self._fail_task(task_id, f"登录超时（{env.playwright_timeout_seconds} 秒内未收到 OAuth 回调）")
                         return
                     if not use_oauth and (not session_bundle or not session_bundle.get("access_token")):
+                        await self._dump_timeout_snapshot(page, task_id)
                         self._fail_task(task_id, f"登录超时（{env.playwright_timeout_seconds} 秒内未获取到 Web Session AT）")
                         return
 
