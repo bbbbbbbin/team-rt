@@ -1312,6 +1312,7 @@
       $("secretAtExp").textContent = data.at_expires_at ? `（截止 ${formatTime(data.at_expires_at)}）` : "";
       $("secretCpaVal").value = JSON.stringify(data.cpa_json, null, 2);
       $("secretSessionVal").value = "";
+      $("secretCoreVal").value = "";
       $("secretSessionStatus").textContent = "获取中...";
       openModal("secretsModal");
       fetchFullSession(accountId);
@@ -1320,15 +1321,35 @@
     }
   }
 
+  function buildCoreSession(session) {
+    if (!session || typeof session !== "object") return null;
+    const account = session.account || {};
+    const user = session.user || {};
+    const statsig = session.statsigContext || {};
+    const core = {
+      accessToken: session.accessToken || "",
+      sessionToken: session.sessionToken || "",
+      account: { id: account.id || "" },
+      user: { id: user.id || "", email: user.email || "" },
+      statsigContext: { deviceId: statsig.deviceId || "" },
+    };
+    if (account.planType) core.account.planType = account.planType;
+    if (session.expires) core.expires = session.expires;
+    return core;
+  }
+
   async function fetchFullSession(accountId) {
     try {
       const session = await api(`/api/accounts/${accountId}/session`);
       if (secretsModalAccountId !== accountId) return;
       $("secretSessionVal").value = JSON.stringify(session, null, 2);
+      const core = buildCoreSession(session);
+      $("secretCoreVal").value = core ? JSON.stringify(core, null, 2) : "";
       $("secretSessionStatus").textContent = "";
     } catch (err) {
       if (secretsModalAccountId !== accountId) return;
       $("secretSessionVal").value = "";
+      $("secretCoreVal").value = "";
       $("secretSessionStatus").textContent = `获取失败：${err.message}`;
     }
   }
@@ -1767,6 +1788,7 @@
     $("copySecretAt").addEventListener("click", () => copyText($("secretAtVal").value, "AT"));
     $("copySecretCpa").addEventListener("click", () => copyText($("secretCpaVal").value, "CPA JSON"));
     $("copySecretSession").addEventListener("click", () => copyText($("secretSessionVal").value, "完整 Session"));
+    $("copySecretCore").addEventListener("click", () => copyText($("secretCoreVal").value, "精简凭证"));
 
     // Clear per-account browser profile cache
     $("btnClearAccProfile").addEventListener("click", async () => {

@@ -909,6 +909,13 @@
         </div>
         <div class="secret-block">
           <div class="secret-label-row">
+            <span>精简凭证（7 字段）<span class="muted text-xs"> · accessToken / sessionToken / account.id / user.id / user.email / deviceId / planType</span></span>
+            <button class="btn btn-primary btn-xs" id="copySecretCore">复制精简凭证</button>
+          </div>
+          <textarea id="secretCoreVal" class="code-area" rows="11" readonly placeholder="打开弹窗后自动从完整 session 中提取；有 planType / expires 会一并带上"></textarea>
+        </div>
+        <div class="secret-block">
+          <div class="secret-label-row">
             <span>完整 Session (/api/auth/session) <span id="secretSessionStatus" class="muted text-xs"></span></span>
             <button class="btn btn-primary btn-xs" id="copySecretSession">复制 Session</button>
           </div>
