@@ -127,6 +127,24 @@ def parse_proxy_endpoint(raw: str | None, default_scheme: str = "http") -> Proxy
     )
 
 
+_REGION_TOKEN_RE = re.compile(r"(?i)(region-)[a-z]{2}\b")
+
+
+def apply_region_to_proxy(proxy_url: str | None, region: str | None) -> str | None:
+    """Rewrite the ``region-XX`` token in a proxy URL to the chosen country.
+
+    Only touches URLs that actually carry a ``region-XX`` token (711Proxy /
+    trustsource style). Other proxies are returned unchanged so arbitrary
+    credentials are never mangled.
+    """
+    if not proxy_url or not region:
+        return proxy_url
+    reg = region.strip().upper()
+    if len(reg) != 2 or not reg.isalpha():
+        return proxy_url
+    return _REGION_TOKEN_RE.sub(lambda m: f"{m.group(1)}{reg}", proxy_url)
+
+
 def render_dynamic_template(template: str, account_hint: str = "") -> str:
     """
     Substitute rotating session placeholders in a dynamic proxy template URL.

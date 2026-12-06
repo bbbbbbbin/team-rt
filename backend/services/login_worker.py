@@ -403,6 +403,7 @@ class LoginQueueManager:
             profile_dpr = profile.device_scale_factor
             profile_tz = (profile.timezone_id or "America/New_York").strip()
             profile_locale = (profile.locale or "en-US").strip()
+            profile_exit_region = (profile.exit_region or "").strip() or None
             profile_color_scheme = profile.color_scheme if profile.color_scheme in {"light", "dark"} else "light"
         finally:
             db.close()
@@ -440,6 +441,7 @@ class LoginQueueManager:
                 runtime,
                 account_proxy_url=account_proxy_override,
                 account_hint=email.split("@")[0],
+                region_override=profile_exit_region,
             ) as (proxy_url, chain_desc):
                 # Align the browser timezone/locale with the real exit IP before
                 # launching Chrome. A timezone that disagrees with the proxy IP is

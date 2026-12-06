@@ -27,6 +27,21 @@
     notifiedNewBuild: null,
   };
 
+  // Default timezone / locale per exit country (mirrors backend REGION_PROFILES).
+  const REGION_DEFAULTS = {
+    US: { tz: "America/New_York", locale: "en-US" },
+    GB: { tz: "Europe/London", locale: "en-GB" },
+    UK: { tz: "Europe/London", locale: "en-GB" },
+    CA: { tz: "America/Toronto", locale: "en-CA" },
+    JP: { tz: "Asia/Tokyo", locale: "ja-JP" },
+    SG: { tz: "Asia/Singapore", locale: "en-SG" },
+    DE: { tz: "Europe/Berlin", locale: "de-DE" },
+    FR: { tz: "Europe/Paris", locale: "fr-FR" },
+    HK: { tz: "Asia/Hong_Kong", locale: "zh-HK" },
+    TW: { tz: "Asia/Taipei", locale: "zh-TW" },
+    AU: { tz: "Australia/Sydney", locale: "en-AU" },
+  };
+
   // ---------- Helpers ----------
   function $(id) { return document.getElementById(id); }
 
@@ -583,6 +598,7 @@
               <span class="pill pill-muted mono">${p.viewport_width}×${p.viewport_height}${p.device_scale_factor > 1 ? ` @${p.device_scale_factor}x` : ""}</span>
               <span class="pill ${tzAligned ? "pill-emerald" : "pill-muted"} mono" title="环境系统时区">${escapeHtml(p.timezone_id)}</span>
               <span class="pill pill-muted mono">${escapeHtml(p.locale)}</span>
+              ${p.exit_region ? `<span class="pill pill-cyan mono" title="出口国家 / 地区（代理 region-XX）">🌐 ${escapeHtml(p.exit_region)}</span>` : ""}
               <span class="pill pill-muted">${p.color_scheme === "dark" ? "深色" : "浅色"}</span>
             </div>
             ${p.engine === "cdp" && p.cdp_url ? `<div class="muted text-xs mono" style="margin-top:4px">CDP: ${escapeHtml(p.cdp_url)}</div>` : ""}
@@ -637,6 +653,7 @@
     $("pfColorScheme").value = p.color_scheme || "light";
     $("pfUserAgent").value = p.user_agent || "";
     $("pfProxyOverride").value = p.proxy_override || "";
+    $("pfRegion").value = p.exit_region || "";
     $("pfNotes").value = p.notes || "";
     syncProfileModalFields();
     openModal("profileModal");
@@ -2322,6 +2339,13 @@
 
     // Profile Edit Modal listeners
     $("pfEngine").addEventListener("change", syncProfileModalFields);
+    $("pfRegion").addEventListener("change", () => {
+      const d = REGION_DEFAULTS[$("pfRegion").value];
+      if (d) {
+        $("pfTimezone").value = d.tz;
+        $("pfLocale").value = d.locale;
+      }
+    });
     $("pfViewportPreset").addEventListener("change", () => {
       const val = $("pfViewportPreset").value;
       if (val && val !== "custom" && val.includes("x")) {
@@ -2365,6 +2389,7 @@
             color_scheme: $("pfColorScheme").value,
             user_agent: $("pfUserAgent").value.trim(),
             proxy_override: $("pfProxyOverride").value.trim(),
+            exit_region: $("pfRegion").value,
             notes: $("pfNotes").value.trim(),
           },
         });

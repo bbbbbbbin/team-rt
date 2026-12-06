@@ -33,6 +33,7 @@ from backend.services.profile_service import (
     prune_all_profiles,
     prune_profile_cache,
     randomize_profile,
+    REGION_PROFILES,
 )
 from backend.services.settings_service import (
     get_runtime_settings,
@@ -77,6 +78,7 @@ def _serialize_profile(
         locale=profile.locale,
         color_scheme=profile.color_scheme,
         proxy_override=profile.proxy_override,
+        exit_region=profile.exit_region,
         effective_proxy=eff_proxy,
         last_exit_ip=profile.last_exit_ip,
         last_exit_location=profile.last_exit_location,
@@ -175,6 +177,17 @@ def update_profile(
         profile.color_scheme = payload.color_scheme
     if payload.proxy_override is not None:
         profile.proxy_override = payload.proxy_override.strip() or None
+    if payload.exit_region is not None:
+        reg = (payload.exit_region or "").strip().upper() or None
+        profile.exit_region = reg
+        # When only the country is supplied (e.g. via API), align timezone/locale
+        # to it unless the caller explicitly provided them.
+        entry = REGION_PROFILES.get(reg) if reg else None
+        if entry:
+            if not (payload.timezone_id and payload.timezone_id.strip()):
+                profile.timezone_id = entry[0][0]
+            if not (payload.locale and payload.locale.strip()):
+                profile.locale = entry[1]
     if payload.notes is not None:
         profile.notes = payload.notes.strip() or None
 
@@ -254,6 +267,7 @@ async def probe_profile_proxy(
             runtime,
             account_proxy_url=override_proxy,
             account_hint=acc.email.split("@")[0],
+            region_override=(profile.exit_region or "").strip() or None,
         ) as (proxy_url, desc):
             chain_desc = desc
             proxies = normalize_proxy_for_curl(proxy_url)

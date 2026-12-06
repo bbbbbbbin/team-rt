@@ -1043,6 +1043,23 @@
         </div>
 
         <label class="field">
+          <span>出口国家 / 地区（保存后把该环境代理 URL 的 <code>region-XX</code> 切到该国，并自动对齐时区/语言；留空继承全局）</span>
+          <select id="pfRegion">
+            <option value="">继承全局（不指定）</option>
+            <option value="US">US 美国</option>
+            <option value="GB">GB 英国</option>
+            <option value="CA">CA 加拿大</option>
+            <option value="JP">JP 日本</option>
+            <option value="SG">SG 新加坡</option>
+            <option value="DE">DE 德国</option>
+            <option value="FR">FR 法国</option>
+            <option value="HK">HK 香港</option>
+            <option value="TW">TW 台湾</option>
+            <option value="AU">AU 澳大利亚</option>
+          </select>
+        </label>
+
+        <label class="field">
           <span>自定义 User-Agent（已停用：始终使用真实原生 UA，保证 UA / Client Hints / platform 一致）</span>
           <input type="text" id="pfUserAgent" class="mono" placeholder="已停用：自动使用浏览器真实原生 UA" disabled />
         </label>
@@ -1069,6 +1086,6 @@
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

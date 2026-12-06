@@ -303,6 +303,7 @@ class BrowserProfileUpdate(BaseModel):
     locale: str | None = None
     color_scheme: ColorScheme | None = None
     proxy_override: str | None = None
+    exit_region: str | None = None
     notes: str | None = None
 
 
@@ -326,6 +327,7 @@ class BrowserProfileOut(BaseModel):
     locale: str
     color_scheme: str
     proxy_override: str | None = None
+    exit_region: str | None = None
     effective_proxy: str | None = None
     last_exit_ip: str | None = None
     last_exit_location: str | None = None

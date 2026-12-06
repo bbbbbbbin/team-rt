@@ -46,10 +46,23 @@ def reset_engine(database_url: str) -> Engine:
     return engine
 
 
+def _ensure_schema_compat() -> None:
+    """Idempotent additive column migrations for databases created by older versions."""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    if "browser_profiles" in insp.get_table_names():
+        cols = {c["name"] for c in insp.get_columns("browser_profiles")}
+        if "exit_region" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE browser_profiles ADD COLUMN exit_region VARCHAR(8)"))
+
+
 def init_db() -> None:
     import backend.models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    _ensure_schema_compat()
 
 
 def get_db() -> Generator[Session, None, None]:

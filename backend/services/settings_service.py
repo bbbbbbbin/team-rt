@@ -13,6 +13,7 @@ from backend.schemas import SettingsPayload
 from backend.services.proxy_chain import (
     ProxyChainError,
     ProxyEndpoint,
+    apply_region_to_proxy,
     fetch_dynamic_proxy_from_api_sync,
     normalize_proxy_url,
     open_proxy_session,
@@ -142,6 +143,7 @@ async def build_proxy_hops(
     *,
     account_proxy_url: str | None = None,
     account_hint: str = "",
+    region_override: str | None = None,
 ) -> list[ProxyEndpoint]:
     """
     Build ordered proxy hop list [hop1, hop2, ...] for an outgoing task/request.
@@ -157,6 +159,7 @@ async def build_proxy_hops(
     if account_proxy_url and account_proxy_url.strip():
         rendered = render_dynamic_template(account_proxy_url.strip(), account_hint=account_hint)
         rendered = rewrite_localhost_for_docker(rendered, env.running_in_docker, runtime.docker_rewrite_localhost)
+        rendered = apply_region_to_proxy(rendered, region_override) or rendered
         acc_ep = parse_proxy_endpoint(rendered, default_scheme="http")
         if acc_ep is None:
             return [base_ep] if base_ep else []
@@ -188,6 +191,7 @@ async def build_proxy_hops(
             dyn_raw = render_dynamic_template(picked, account_hint=account_hint)
 
         dyn_raw = rewrite_localhost_for_docker(dyn_raw, env.running_in_docker, runtime.docker_rewrite_localhost)
+        dyn_raw = apply_region_to_proxy(dyn_raw, region_override) or dyn_raw
         dyn_ep = parse_proxy_endpoint(dyn_raw, default_scheme="http")
         if dyn_ep is None:
             return [base_ep] if base_ep else []
@@ -206,11 +210,13 @@ async def open_runtime_proxy(
     account_proxy_url: str | None = None,
     account_hint: str = "",
     force_relay: bool = False,
+    region_override: str | None = None,
 ) -> AsyncIterator[tuple[str, str]]:
     hops = await build_proxy_hops(
         runtime,
         account_proxy_url=account_proxy_url,
         account_hint=account_hint,
+        region_override=region_override,
     )
     async with open_proxy_session(hops, force_relay=force_relay) as pair:
         yield pair

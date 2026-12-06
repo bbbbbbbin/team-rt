@@ -191,6 +191,9 @@ class BrowserProfile(Base):
     color_scheme: Mapped[str] = mapped_column(String(16), default="light", nullable=False)  # light | dark
 
     proxy_override: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Per-environment exit country (ISO-3166 alpha-2). When set, the proxy URL's
+    # region-XX token is rewritten to this country at launch time.
+    exit_region: Mapped[str | None] = mapped_column(String(8), nullable=True)
     last_exit_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_exit_location: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_exit_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)

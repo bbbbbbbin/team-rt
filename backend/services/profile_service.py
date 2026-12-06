@@ -420,7 +420,9 @@ def randomize_profile(
 ) -> BrowserProfile:
     """Assign a fresh realistic desktop viewport, timezone, locale, and color scheme."""
     vp_w, vp_h = random.choice(DESKTOP_VIEWPORT_PRESETS)
-    reg_key = (region or "US").strip().upper()
+    # A pinned exit country wins so the browser timezone/locale never disagrees
+    # with the proxy's region-XX; otherwise fall back to the requested region.
+    reg_key = ((profile.exit_region or region or "US")).strip().upper()
     tzs, loc = REGION_PROFILES.get(reg_key, REGION_PROFILES["US"])
 
     profile.viewport_width = vp_w
@@ -513,6 +515,7 @@ class InteractiveBrowserManager:
             runtime,
             account_proxy_url=effective_override,
             account_hint=account.email.split("@")[0],
+            region_override=(profile.exit_region or "").strip() or None,
         )
 
         async with self._lock:
