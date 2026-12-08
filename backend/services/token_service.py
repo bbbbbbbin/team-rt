@@ -21,6 +21,7 @@ from backend.services.settings_service import (
     get_runtime_settings,
     normalize_proxy_for_curl,
     open_runtime_proxy,
+    resolve_account_proxy_context,
     write_log,
 )
 
@@ -553,22 +554,16 @@ async def refresh_account_token(
             if st:
                 methods.append("st")
 
-        # Keep the refresh exit IP in the same country the environment was
-        # logged in with. Refreshing a JP session from the default (US) region
-        # makes OpenAI treat it as a foreign request and can invalidate the
-        # browser login, so mirror the profile's pinned country here too.
-        profile = (
-            db.query(BrowserProfile)
-            .filter(BrowserProfile.account_id == account.id)
-            .first()
-        )
-        exit_region = ((profile.exit_region if profile else None) or "").strip() or None
+        # Keep the refresh exit IP in the same country & rotated session the environment
+        # was logged in with. Refreshing a JP session from the default (US) region
+        # makes OpenAI treat it as a foreign request and can invalidate the browser login.
+        account_proxy, account_hint, exit_region = resolve_account_proxy_context(db, account)
 
         last_exc: Exception | None = None
         async with open_runtime_proxy(
             runtime,
-            account_proxy_url=account.proxy_url,
-            account_hint=account.email.split("@")[0],
+            account_proxy_url=account_proxy,
+            account_hint=account_hint,
             region_override=exit_region,
         ) as (proxy_url, chain_desc):
             for method in methods:

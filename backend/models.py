@@ -199,6 +199,9 @@ class BrowserProfile(Base):
     color_scheme: Mapped[str] = mapped_column(String(16), default="light", nullable=False)  # light | dark
 
     proxy_override: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Incrementing salt mixed into {acct_session8} so auto-failover and manual
+    # "换IP" immediately assign a fresh 711Proxy sticky session per account.
+    proxy_session_nonce: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     # Per-environment exit country (ISO-3166 alpha-2). When set, the proxy URL's
     # region-XX token is rewritten to this country at launch time.
     exit_region: Mapped[str | None] = mapped_column(String(8), nullable=True)

@@ -341,6 +341,7 @@ class LoginTaskCreateRequest(BaseModel):
     target_workspace_id: str | None = None
     rotate_2fa: bool = False
     force_relogin: bool = False
+    rotate_proxy_session: bool = False
 
 
 class LoginTaskOut(BaseModel):
@@ -468,6 +469,7 @@ class BrowserProfileUpdate(BaseModel):
     locale: str | None = None
     color_scheme: ColorScheme | None = None
     proxy_override: str | None = None
+    proxy_session_nonce: int | None = Field(default=None, ge=0)
     exit_region: str | None = None
     notes: str | None = None
 
@@ -492,6 +494,7 @@ class BrowserProfileOut(BaseModel):
     locale: str
     color_scheme: str
     proxy_override: str | None = None
+    proxy_session_nonce: int = 0
     exit_region: str | None = None
     effective_proxy: str | None = None
     last_exit_ip: str | None = None
@@ -521,4 +524,9 @@ class BrowserProfileOpenRequest(BaseModel):
 
 
 class BrowserProfileProbeRequest(BaseModel):
+    align_timezone: bool = True
+
+
+class BrowserProfileRotateSessionRequest(BaseModel):
+    probe: bool = True
     align_timezone: bool = True

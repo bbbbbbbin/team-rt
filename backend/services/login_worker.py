@@ -24,11 +24,14 @@ from backend.services.profile_service import (
     detect_chrome_executable,
     get_or_create_profile,
     get_profile_dir,
-    probe_exit_geo,
+    probe_exit_health,
     profile_browser_manager,
     prune_profile_cache,
 )
+from backend.services.proxy_chain import ProxyChainError, is_proxy_network_error
 from backend.services.settings_service import (
+    build_account_proxy_hint,
+    can_rotate_account_proxy,
     get_runtime_settings,
     open_runtime_proxy,
     write_log,
@@ -603,6 +606,7 @@ class LoginQueueManager:
             profile_tz = (profile.timezone_id or "America/New_York").strip()
             profile_locale = (profile.locale or "en-US").strip()
             profile_exit_region = (profile.exit_region or "").strip() or None
+            profile_session_nonce = int(getattr(profile, "proxy_session_nonce", 0) or 0)
             profile_color_scheme = profile.color_scheme if profile.color_scheme in {"light", "dark"} else "light"
         finally:
             db.close()
@@ -627,25 +631,205 @@ class LoginQueueManager:
                 self._fail_task(task_id, f"无法监听 OAuth 回调端口 {env.oauth_callback_port}: {exc}")
                 return
 
+        # Ensure any standalone noVNC interactive Chrome window on this profile closes cleanly first
+        await profile_browser_manager.close_active(only_account_id=account_id)
+
+        can_rotate_proxy = can_rotate_account_proxy(runtime, account_proxy_override) and not (
+            profile_engine == "cdp" and profile_cdp_url
+        )
+        max_session_attempts = 4 if can_rotate_proxy else 1
+
+        try:
+            for session_attempt in range(1, max_session_attempts + 1):
+                if cancel_event.is_set() or self._shutdown:
+                    self._update_task(
+                        task_id,
+                        status="cancelled",
+                        step="cancelled",
+                        message="登录任务已被用户取消",
+                        account_status="unverified",
+                    )
+                    return
+                try:
+                    rotate_reason = await self._run_login_attempt(
+                        task_id=task_id,
+                        cancel_event=cancel_event,
+                        env=env,
+                        runtime=runtime,
+                        async_playwright=async_playwright,
+                        callback_server=callback_server,
+                        redirect_uri=redirect_uri,
+                        state=state,
+                        code_verifier=code_verifier,
+                        code_challenge=code_challenge,
+                        use_oauth=use_oauth,
+                        email=email,
+                        password=password,
+                        totp_secret=totp_secret,
+                        account_proxy_override=account_proxy_override,
+                        client_id=client_id,
+                        impersonate=impersonate,
+                        mode=mode,
+                        rotate_2fa=rotate_2fa,
+                        force_relogin=force_relogin,
+                        previous_at=previous_at,
+                        account_id=account_id,
+                        account_role=account_role,
+                        target_team_names=target_team_names,
+                        has_local_pending_invites=has_local_pending_invites,
+                        profile_name=profile_name,
+                        profile_engine=profile_engine,
+                        profile_id=profile_id,
+                        profile_cdp_url=profile_cdp_url,
+                        profile_vp_w=profile_vp_w,
+                        profile_vp_h=profile_vp_h,
+                        profile_dpr=profile_dpr,
+                        profile_tz=profile_tz,
+                        profile_locale=profile_locale,
+                        profile_exit_region=profile_exit_region,
+                        profile_color_scheme=profile_color_scheme,
+                        profile_session_nonce=profile_session_nonce,
+                        can_rotate_proxy=can_rotate_proxy,
+                        session_attempt=session_attempt,
+                        max_session_attempts=max_session_attempts,
+                    )
+                except ProxyChainError as exc:
+                    if can_rotate_proxy and session_attempt < max_session_attempts:
+                        rotate_reason = str(exc)
+                    else:
+                        raise
+
+                if rotate_reason and can_rotate_proxy and session_attempt < max_session_attempts:
+                    profile_session_nonce = self._rotate_task_proxy_session(
+                        task_id=task_id,
+                        profile_id=profile_id,
+                        email=email,
+                        reason=rotate_reason,
+                        next_attempt=session_attempt + 1,
+                        max_attempts=max_session_attempts,
+                        fallback_nonce=profile_session_nonce,
+                    )
+                    await asyncio.sleep(1.2)
+                    continue
+                return
+        finally:
+            if callback_server is not None:
+                await callback_server.stop()
+
+    def _rotate_task_proxy_session(
+        self,
+        *,
+        task_id: int,
+        profile_id: int,
+        email: str,
+        reason: str,
+        next_attempt: int,
+        max_attempts: int,
+        fallback_nonce: int,
+    ) -> int:
+        """Persist an incremented proxy_session_nonce for the profile so the next attempt gets a fresh 711 IP."""
+        new_nonce = fallback_nonce + 1
+        db_rot = SessionLocal()
+        try:
+            p_rot = db_rot.get(BrowserProfile, profile_id)
+            if p_rot is not None:
+                p_rot.proxy_session_nonce = int(getattr(p_rot, "proxy_session_nonce", 0) or 0) + 1
+                p_rot.last_exit_ip = None
+                p_rot.last_exit_location = None
+                p_rot.last_exit_timezone = None
+                p_rot.updated_at = utcnow()
+                db_rot.commit()
+                new_nonce = p_rot.proxy_session_nonce
+            short_reason = " ".join((reason or "网络异常").split())[:150]
+            msg = (
+                f"当前代理 IP 网络异常（{short_reason}），已自动切换 711 Session "
+                f"(#{new_nonce}) 重试（第 {next_attempt}/{max_attempts} 次）..."
+            )
+            write_log(db_rot, "auth", msg, level="warning", target=email)
+        finally:
+            db_rot.close()
+        logger.warning("login task %s auto-rotated proxy session to #%d: %s", task_id, new_nonce, reason)
+        self._update_task(
+            task_id,
+            status="running",
+            step="rotating_proxy_session",
+            message=msg,
+            account_status="logging_in",
+        )
+        return new_nonce
+
+    async def _run_login_attempt(
+        self,
+        *,
+        task_id: int,
+        cancel_event: asyncio.Event,
+        env: Any,
+        runtime: Any,
+        async_playwright: Any,
+        callback_server: _OAuthCallbackServer | None,
+        redirect_uri: str,
+        state: str,
+        code_verifier: str,
+        code_challenge: str,
+        use_oauth: bool,
+        email: str,
+        password: str | None,
+        totp_secret: str | None,
+        account_proxy_override: str | None,
+        client_id: str,
+        impersonate: str,
+        mode: str,
+        rotate_2fa: bool,
+        force_relogin: bool,
+        previous_at: str,
+        account_id: int,
+        account_role: str,
+        target_team_names: list[str],
+        has_local_pending_invites: bool,
+        profile_name: str,
+        profile_engine: str,
+        profile_id: int,
+        profile_cdp_url: str,
+        profile_vp_w: int,
+        profile_vp_h: int,
+        profile_dpr: int,
+        profile_tz: str,
+        profile_locale: str,
+        profile_exit_region: str | None,
+        profile_color_scheme: str,
+        profile_session_nonce: int,
+        can_rotate_proxy: bool,
+        session_attempt: int,
+        max_session_attempts: int,
+    ) -> str | None:
+        """Execute a single browser login attempt.
+
+        Returns ``None`` when the attempt reached a terminal state (succeeded, failed, or cancelled),
+        or a non-empty error reason string when a proxy/network failure should trigger automatic
+        711Proxy session rotation and retry.
+        """
         browser = None
         persistent_context = None
         cdp_owned_page = None
         is_external_cdp = False
 
-        # Ensure any standalone noVNC interactive Chrome window on this profile closes cleanly first
-        await profile_browser_manager.close_active(only_account_id=account_id)
-
         try:
             async with open_runtime_proxy(
                 runtime,
                 account_proxy_url=account_proxy_override,
-                account_hint=email.split("@")[0],
+                account_hint=build_account_proxy_hint(email, profile_session_nonce),
                 region_override=profile_exit_region,
             ) as (proxy_url, chain_desc):
-                # Align the browser timezone/locale with the real exit IP before
-                # launching Chrome. A timezone that disagrees with the proxy IP is
-                # one of the strongest signals risk engines key on.
-                geo = await probe_exit_geo(proxy_url, impersonate)
+                # Check tunnel reachability & align browser timezone/locale with the real
+                # exit IP BEFORE launching Chrome. Dead residential IPs rotate in seconds
+                # instead of hanging Playwright for 60s on ERR_TUNNEL_CONNECTION_FAILED.
+                geo: dict[str, Any] | None = None
+                if proxy_url and not (profile_engine == "cdp" and profile_cdp_url):
+                    health = await probe_exit_health(proxy_url, impersonate)
+                    if not health.get("ok") and can_rotate_proxy and session_attempt < max_session_attempts:
+                        return str(health.get("error") or "代理出口探测不可达")
+                    raw_geo = health.get("geo")
+                    geo = raw_geo if isinstance(raw_geo, dict) else None
                 if geo:
                     db_geo = SessionLocal()
                     try:
@@ -841,42 +1025,83 @@ class LoginQueueManager:
                         if use_oauth
                         else "https://chatgpt.com/"
                     )
+                    session_badge = f" · S#{profile_session_nonce}" if profile_session_nonce > 0 else ""
                     self._update_task(
                         task_id,
                         status="running",
                         step="navigating",
-                        message=f"正在打开 OpenAI 登录页（{'OAuth PKCE 拿 RT+AT' if use_oauth else 'Web 网页登录拿 AT+ST'}{' · 强制重登接邀' if force_relogin else ''} · 环境: {profile_name} [{actual_engine}] · 通道: {chain_desc}）...",
+                        message=f"正在打开 OpenAI 登录页（{'OAuth PKCE 拿 RT+AT' if use_oauth else 'Web 网页登录拿 AT+ST'}{' · 强制重登接邀' if force_relogin else ''} · 环境: {profile_name} [{actual_engine}]{session_badge} · 通道: {chain_desc}）...",
                     )
                     # A crashed/wedged browser driver can leave goto() pending forever.
-                    # Bound it, and retry once for transient proxy tunnel failures
-                    # (ERR_TUNNEL_CONNECTION_FAILED / 502) instead of hanging the queue.
+                    # Bound it; on proxy/tunnel failures with a rotatable proxy (e.g. 711Proxy),
+                    # immediately rotate to a fresh session instead of retrying the same dead IP.
+                    can_retry_new_session = can_rotate_proxy and session_attempt < max_session_attempts
+                    nav_timeout_ms = 45000 if can_retry_new_session else 60000
+                    nav_outer_timeout = 75 if can_retry_new_session else 90
+                    nav_attempts = (1,) if can_retry_new_session else (1, 2)
                     last_nav_error: BaseException | None = None
-                    for nav_attempt in (1, 2):
+                    for nav_attempt in nav_attempts:
                         try:
                             await asyncio.wait_for(
                                 page.goto(
                                     target_url,
                                     wait_until="domcontentloaded",
-                                    timeout=60000,
+                                    timeout=nav_timeout_ms,
                                 ),
-                                timeout=90,
+                                timeout=nav_outer_timeout,
                             )
                             last_nav_error = None
                             break
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            if "is interrupted by another navigation" in str(exc).lower():
+                                await asyncio.sleep(1.2)
+                                cur_after_int = (page.url or "").lower()
+                                if cur_after_int.startswith(("https://chatgpt.com", "https://auth.openai.com")) and not cur_after_int.startswith("chrome-error://"):
+                                    logger.info(
+                                        "login task %s goto interrupted by in-site redirect to %s; continuing",
+                                        task_id,
+                                        cur_after_int[:140],
+                                    )
+                                    last_nav_error = None
+                                    break
                             last_nav_error = exc
                             logger.warning(
-                                "login task %s navigation attempt %d failed: %s",
+                                "login task %s navigation attempt %d (session %d/%d) failed: %s",
                                 task_id,
                                 nav_attempt,
+                                session_attempt,
+                                max_session_attempts,
                                 exc,
                             )
-                            if nav_attempt == 1:
+                            if can_retry_new_session and is_proxy_network_error(exc):
+                                return str(exc)
+                            if nav_attempt < nav_attempts[-1]:
                                 await asyncio.sleep(3)
                     if last_nav_error is not None:
-                        raise RuntimeError(f"打开 OpenAI 登录页失败: {last_nav_error}")
+                        if can_retry_new_session and is_proxy_network_error(last_nav_error):
+                            return str(last_nav_error)
+                        rot_note = f"（已自动切换 {session_attempt - 1} 次代理 Session）" if session_attempt > 1 else ""
+                        raise RuntimeError(f"打开 OpenAI 登录页失败{rot_note}: {last_nav_error}")
+
+                    async def _detect_chrome_network_error_page() -> str | None:
+                        cur_u = (page.url or "").lower()
+                        if not cur_u.startswith("chrome-error://"):
+                            return None
+                        try:
+                            err_txt = await asyncio.wait_for(page.inner_text("body"), timeout=4)
+                        except Exception:
+                            err_txt = ""
+                        clean_txt = " ".join((err_txt or "").split())[:220]
+                        if is_proxy_network_error(clean_txt) or not clean_txt:
+                            return clean_txt or "浏览器显示网络错误页 (chrome-error://)"
+                        return None
+
+                    if can_retry_new_session:
+                        nav_err_page = await _detect_chrome_network_error_page()
+                        if nav_err_page:
+                            return nav_err_page
                     if force_relogin and not use_oauth:
                         try:
                             cur_after_nav = (page.url or "").lower()
@@ -988,6 +1213,10 @@ class LoginQueueManager:
                         # Running this before _try_capture_web_session avoids sending /api/auth/session fetches
                         # while the page is sitting on a Cloudflare challenge.
                         current_url = page.url or ""
+                        if current_url.lower().startswith("chrome-error://") and can_retry_new_session:
+                            mid_err_page = await _detect_chrome_network_error_page()
+                            if mid_err_page:
+                                return mid_err_page
                         if "auth.openai.com" in current_url or "/auth/" in current_url:
                             visited_auth_host = True
 
@@ -1613,8 +1842,7 @@ class LoginQueueManager:
                     await browser.close()
                 except Exception:
                     pass
-            if callback_server is not None:
-                await callback_server.stop()
+        return None
 
     # Multilingual labels. The ChatGPT UI renders in the browser locale, so with a
     # non-English exit country (e.g. JP -> ja-JP) the buttons are localised. Match the

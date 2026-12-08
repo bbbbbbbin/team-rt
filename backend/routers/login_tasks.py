@@ -13,6 +13,7 @@ from backend.models import Account, LoginTask
 from backend.routers.auth import require_admin
 from backend.schemas import LoginTaskCreateRequest, LoginTaskOut
 from backend.services.login_worker import login_queue
+from backend.services.profile_service import rotate_profile_session_nonce
 from backend.services.settings_service import get_runtime_settings, write_log
 
 router = APIRouter(prefix="/api/login-tasks", tags=["login-tasks"], dependencies=[Depends(require_admin)])
@@ -91,6 +92,10 @@ def enqueue_login_tasks(payload: LoginTaskCreateRequest, db: Session = Depends(g
         )
         if existing_active is not None:
             if existing_active.status == "queued":
+                if payload.rotate_proxy_session:
+                    rotate_profile_session_nonce(db, acc, commit=False)
+                    if "切新IP" not in (existing_active.message or ""):
+                        existing_active.message = f"{existing_active.message or '已加入登录队列'} · 切新IP"
                 if payload.rotate_2fa and not existing_active.rotate_2fa:
                     existing_active.rotate_2fa = True
                     if "更换 2FA" not in (existing_active.message or ""):
@@ -103,6 +108,9 @@ def enqueue_login_tasks(payload: LoginTaskCreateRequest, db: Session = Depends(g
                         existing_active.message = f"{existing_active.message or '已加入登录队列'} · 强制重登接邀"
             created_tasks.append(existing_active)
             continue
+
+        if payload.rotate_proxy_session:
+            rotate_profile_session_nonce(db, acc, commit=False)
 
         effective_mode = payload.mode
         if effective_mode == "auto":
@@ -119,6 +127,7 @@ def enqueue_login_tasks(payload: LoginTaskCreateRequest, db: Session = Depends(g
         mode_label = "仅 Web 拿 AT+ST" if effective_mode == "session_only" else "OAuth 拿 RT+AT"
         relogin_suffix = " + 强制重登接邀" if payload.force_relogin else ""
         rotate_suffix = " + 登录后更换 2FA" if payload.rotate_2fa else ""
+        proxy_suffix = " + 切新 711 IP" if payload.rotate_proxy_session else ""
         task = LoginTask(
             account_id=acc.id,
             mode=effective_mode,
@@ -127,7 +136,7 @@ def enqueue_login_tasks(payload: LoginTaskCreateRequest, db: Session = Depends(g
             force_relogin=bool(payload.force_relogin),
             status="queued",
             step="queued",
-            message=f"已加入登录队列（{mode_label}{relogin_suffix}{rotate_suffix}），等待执行...",
+            message=f"已加入登录队列（{mode_label}{relogin_suffix}{rotate_suffix}{proxy_suffix}），等待执行...",
             created_at=utcnow(),
         )
         db.add(task)
@@ -140,6 +149,7 @@ def enqueue_login_tasks(payload: LoginTaskCreateRequest, db: Session = Depends(g
         [
             " · 强制重登接邀" if payload.force_relogin else "",
             " · 更换2FA" if payload.rotate_2fa else "",
+            " · 切新IP" if payload.rotate_proxy_session else "",
         ]
     )
     write_log(

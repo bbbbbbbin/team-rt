@@ -436,6 +436,7 @@
               <option value="CA">区域预设：CA (加拿大)</option>
             </select>
             <button class="btn btn-secondary" id="btnBatchGenerateProfiles">🎲 一键批量分配环境</button>
+            <button class="btn btn-secondary" id="btnRotateAllSessions" title="将全部账号的 711Proxy 粘性 Session 版本号 +1，下次登录/同步/打开环境立即分配全新出口 IP">🔄 全员换 Session</button>
             <button class="btn btn-secondary" id="btnPruneAllProfiles" title="仅删除 Chrome 后台模型、Code Cache、HTTP/GPU 缓存，完整保留 Cookie 与登录态">✂ 一键精简缓存（保登录）</button>
             <button class="btn btn-ghost" id="btnRefreshProfiles">↻ 刷新</button>
           </div>
@@ -1586,6 +1587,11 @@
           </p>
         </label>
 
+        <label class="checkbox-field" style="margin:10px 0 4px">
+          <input type="checkbox" id="loginOptRotateProxy" />
+          <span class="text-xs">🔄 登录前先强制切换新 711 Session（换新 IP；即使不勾选，遇代理断连也会自动切换重试最多 3 次）</span>
+        </label>
+
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" data-close-modal="loginOptionsModal">取消</button>
           <button type="submit" class="btn btn-primary" id="btnConfirmLoginOpt">▶ 开始登录</button>
@@ -1626,6 +1632,6 @@
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

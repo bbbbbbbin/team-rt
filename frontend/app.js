@@ -1448,10 +1448,13 @@
       };
       const [eCls, eTxt] = engMap[p.engine] || ["pill-muted", p.engine];
       const tzAligned = p.last_exit_timezone && p.last_exit_timezone === p.timezone_id;
+      const sessionBadge = (p.proxy_session_nonce || 0) > 0
+        ? ` <span class="pill pill-muted mono" title="当前 711Proxy 粘性 Session 轮换版本">S#${p.proxy_session_nonce}</span>`
+        : "";
       const proxyLabel = p.proxy_override
-        ? `<span class="pill pill-cyan" title="${escapeHtml(p.proxy_override)}">独立代理</span>`
+        ? `<span class="pill pill-cyan" title="${escapeHtml(p.proxy_override)}">独立代理</span>${sessionBadge}`
         : (p.effective_proxy
-          ? `<span class="muted text-xs" title="${escapeHtml(p.effective_proxy)}">${p.effective_proxy.includes("->") ? "动态链式" : "继承全局/711粘性"}</span>`
+          ? `<span class="muted text-xs" title="${escapeHtml(p.effective_proxy)}">${p.effective_proxy.includes("->") ? "动态链式" : "继承全局/711粘性"}</span>${sessionBadge}`
           : `<span class="muted text-xs">直连</span>`);
 
       const ipLine = p.last_exit_ip
@@ -1499,6 +1502,7 @@
                 ? `<button class="btn btn-danger btn-xs" data-close-profile="${p.account_id}">✕ 关闭窗口</button>`
                 : `<button class="btn btn-primary btn-xs" data-open-profile="${p.account_id}" title="在服务器 noVNC 桌面打开该账号的原生独立 Chrome 窗口">🖥 打开环境</button>`}
               <button class="btn btn-secondary btn-xs" data-login-profile="${p.account_id}" title="使用该独立环境参数发起自动登录">▶ 自动登录</button>
+              <button class="btn btn-secondary btn-xs" data-rotate-profile-session="${p.account_id}" title="立即切换新的 711Proxy 粘性 Session（换新 IP）并实测连通性与对齐时区">🔄 换IP</button>
               <button class="btn btn-secondary btn-xs" data-probe-profile="${p.account_id}" title="实测该账号粘性代理出口 IP 并自动对齐时区与语言">⚡ 测IP对齐时区</button>
               <button class="btn btn-ghost btn-xs" data-edit-profile="${p.account_id}">⚙ 配置</button>
               <button class="btn btn-ghost btn-xs" data-prune-profile-cache="${p.account_id}" title="仅清理静态/模型/GPU缓存，保留 Cookie 与登录态">✂ 精简</button>
@@ -1594,6 +1598,7 @@
       };
       const [pCls, pTxt] = pillMap[t.status] || ["pill-muted", t.status];
       const canCancel = ["queued", "running", "needs_human"].includes(t.status);
+      const canRetryRotate = t.status === "failed" && t.step !== "banned";
       const rawMsg = t.message || t.error || t.step || "";
 
       return `
@@ -1605,6 +1610,7 @@
               ${t.rotate_2fa ? `<span class="pill pill-amber" title="登录成功后自动更换 2FA 并覆盖密钥">🔐 更换2FA</span>` : ""}
               ${t.webmail_url ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(t.webmail_url)}" target="_blank" rel="noopener noreferrer" title="打开该账号接码邮箱">✉ 查邮件</a>` : ""}
               <span class="pill ${pCls}">${pTxt}</span>
+              ${canRetryRotate ? `<button class="btn btn-secondary btn-xs" data-retry-rotate-task="${t.id}" title="自动切换新 711Proxy Session 并重新加入登录队列">🔄 换IP重试</button>` : ""}
               ${canCancel ? `<button class="btn btn-danger btn-xs" data-cancel-task="${t.id}">取消</button>` : ""}
             </div>
           </div>
@@ -2934,6 +2940,7 @@
     if ($("loginOptMode")) $("loginOptMode").value = defaultMode;
     if ($("loginOptForceRelogin")) $("loginOptForceRelogin").checked = !!forceRelogin;
     if ($("loginOptRotate2fa")) $("loginOptRotate2fa").checked = false;
+    if ($("loginOptRotateProxy")) $("loginOptRotateProxy").checked = false;
     syncLoginOptSubmitUi();
     openModal("loginOptionsModal");
     setTimeout(() => {
@@ -2946,7 +2953,8 @@
     targetWorkspaceId = null,
     modeOverride = null,
     rotate2fa = false,
-    forceRelogin = false
+    forceRelogin = false,
+    rotateProxySession = false
   ) {
     if (!accountIds.length) return false;
     const mode = modeOverride || ($("loginModeSelect") ? $("loginModeSelect").value : "auto") || "auto";
@@ -2956,6 +2964,7 @@
         mode,
         rotate_2fa: !!rotate2fa,
         force_relogin: !!forceRelogin,
+        rotate_proxy_session: !!rotateProxySession,
       };
       if (targetWorkspaceId) body.target_workspace_id = targetWorkspaceId;
       const tasks = await api("/api/login-tasks", {
@@ -2965,6 +2974,7 @@
       const extras = [
         forceRelogin ? "强制重登接邀" : "",
         rotate2fa ? "含更换 2FA" : "",
+        rotateProxySession ? "已切换新 711 IP" : "",
       ].filter(Boolean).join(" · ");
       toast(`已加入登录队列（${tasks.length} 个账号${extras ? ` · ${extras}` : ""}），可前往「登录队列」查看进度与实时画面`);
       await loadLoginTasks();
@@ -4178,12 +4188,14 @@
           const mode = $("loginOptMode")?.value || "auto";
           const rotate2fa = !!($("loginOptRotate2fa") && $("loginOptRotate2fa").checked);
           const forceRelogin = !!($("loginOptForceRelogin") && $("loginOptForceRelogin").checked);
+          const rotateProxy = !!($("loginOptRotateProxy") && $("loginOptRotateProxy").checked);
           const ok = await enqueueLogin(
             pendingLoginOpt.accountIds,
             pendingLoginOpt.targetWorkspaceId,
             mode,
             rotate2fa,
-            forceRelogin
+            forceRelogin,
+            rotateProxy
           );
           if (ok) {
             const cb = pendingLoginOpt.onQueued;
@@ -4640,6 +4652,27 @@
     });
 
     $("loginTasksList").addEventListener("click", async (e) => {
+      const retryBtn = e.target.closest("[data-retry-rotate-task]");
+      if (retryBtn) {
+        const tid = Number(retryBtn.dataset.retryRotateTask);
+        const task = (state.loginTasksData.tasks || []).find((x) => x.id === tid);
+        if (!task) return;
+        retryBtn.disabled = true;
+        try {
+          await enqueueLogin(
+            [task.account_id],
+            task.target_workspace_id || null,
+            task.mode || "auto",
+            !!task.rotate_2fa,
+            !!task.force_relogin,
+            true
+          );
+          await loadProfiles();
+        } finally {
+          retryBtn.disabled = false;
+        }
+        return;
+      }
       const btn = e.target.closest("[data-cancel-task]");
       if (!btn) return;
       try {
@@ -4866,6 +4899,24 @@
       }
     });
 
+    $("btnRotateAllSessions")?.addEventListener("click", async () => {
+      if (!confirm("确定为全部账号切换新的 711Proxy 粘性 Session 吗？切换后所有账号下次登录/同步/打开环境都将分配新出口 IP（彼此仍独立粘性）。")) return;
+      const btn = $("btnRotateAllSessions");
+      btn.disabled = true;
+      const origTxt = btn.textContent;
+      btn.textContent = "切换中...";
+      try {
+        const res = await api("/api/profiles/rotate-all-sessions", { method: "POST" });
+        toast(`已为 ${res.rotated_count} 个账号切换至新的 711Proxy Session`);
+        await loadProfiles();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origTxt;
+      }
+    });
+
     $("btnPruneAllProfiles").addEventListener("click", async () => {
       const btn = $("btnPruneAllProfiles");
       btn.disabled = true;
@@ -4924,6 +4975,36 @@
       const loginBtn = e.target.closest("[data-login-profile]");
       if (loginBtn) {
         openLoginOptionsModal([Number(loginBtn.dataset.loginProfile)]);
+        return;
+      }
+
+      const rotateSessBtn = e.target.closest("[data-rotate-profile-session]");
+      if (rotateSessBtn) {
+        const aid = Number(rotateSessBtn.dataset.rotateProfileSession);
+        rotateSessBtn.disabled = true;
+        const origTxt = rotateSessBtn.textContent;
+        rotateSessBtn.textContent = "换IP中...";
+        try {
+          const res = await api(`/api/profiles/${aid}/rotate-session`, {
+            method: "POST",
+            body: { probe: true, align_timezone: true },
+          });
+          if (res.ok) {
+            const note = res.rotatable === false ? "（注意：当前为静态代理，IP 可能未变化）" : "";
+            toast(
+              `已切至 S#${res.proxy_session_nonce} · 新 IP: ${res.exit_ip || "已连通"}${res.location ? ` (${res.location})` : ""}${res.aligned_timezone ? ` · 时区 ${res.timezone}` : ""}${note}`,
+              res.rotatable === false ? "amber" : "ok"
+            );
+          } else {
+            toast(`已切至 S#${res.proxy_session_nonce}，但实测失败（尝试 ${res.attempts} 次）: ${res.detail || "连接异常"}`, "error");
+          }
+          await loadProfiles();
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          rotateSessBtn.disabled = false;
+          rotateSessBtn.textContent = origTxt;
+        }
         return;
       }
 

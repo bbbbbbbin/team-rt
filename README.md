@@ -20,7 +20,7 @@
      - **动态模板模式**：如 `http://user-session-{session}:pass@gate.provider.com:7777`（支持 `{session}`、`{acct_session8}`、`{rand8}`、`{rand16}`、`{account}`、`{ts}`，单次登录或单账号粘滞 IP 不变，换号自动切新 IP；内置 711Proxy 快捷解析器）。
      - **动态 API 提取模式**：填入供应商提取链接（自动识别 `ip:port`、`ip:port:user:pass`、URL 或 JSON，支持提取 API 本身也走本地 10808）。
      - **代理池轮询模式**：多行代理列表轮询使用，每条同样支持经本地 10808 链式出站。
-   - 面板内置 **「测试当前代理链」** 与独立环境 **「测 IP 对齐时区」** 按钮，一键实测出口 IP、延迟、归属地并自动对齐时区/语言。
+   - 面板内置 **「测试当前代理链」**、独立环境 **「🔄 换IP（切 711 Session）」/「全员换 Session」** 与 **「测 IP 对齐时区」** 按钮，一键切换并实测出口 IP、延迟、归属地且自动对齐时区/语言；登录队列内置 **死 IP 自动切 711 Session 故障转移**（启动前探活失败、打开登录页触发 `ERR_TUNNEL_CONNECTION_FAILED` / `ERR_EMPTY_RESPONSE` / 超时，或登录中途跳 `chrome-error://` 网络错误页时，自动递增账号 `proxy_session_nonce` 换新 IP 并重试最多 3 次，同时自动持久化健康 Session 供后续刷新与同步复用；失败任务卡亦支持一键「🔄 换IP重试」）。
 3. **Playwright 2FA 自动登录 + 强制重登接邀 + 高可用队列**
    - 自动填入 `邮箱 → 密码 → 实时 2FA 码`，按角色智能选择模式（母号默认 Web Session 拿 `AT + ST` 避开手机验证，子号默认 OAuth PKCE 捕获 `RT + AT + id_token` 并备份 `ST`）。
    - **子号强制重登接邀 (`force_relogin`) & 待接邀核验**：支持保留设备 Cookie（`oai-did` / `cf_clearance`）的同时清空旧登录态重新 Web 登录，循环自动接受全部待处理 Team 空间邀请并联动同步车队；支持直接点「核验接邀」实时查询远端待接受邀请列表。

@@ -20,9 +20,12 @@ from backend.services.browser_engine import (
 )
 from backend.services.proxy_chain import LocalProxyChainRelay
 from backend.services.settings_service import (
+    build_account_proxy_hint,
     build_proxy_hops,
+    can_rotate_account_proxy,
     get_runtime_settings,
     normalize_proxy_for_curl,
+    resolve_account_proxy_context,
     write_log,
 )
 
@@ -323,39 +326,127 @@ def infer_locale_for_region(country_code: str | None) -> str | None:
     return entry[1] if entry else None
 
 
+async def probe_exit_health(
+    proxy_url: str | None,
+    impersonate: str = "chrome152",
+    timeout: int = 12,
+) -> dict[str, Any]:
+    """Probe proxy tunnel health & exit geo through the exact exit proxy the browser will use.
+
+    Returns ``{"ok": bool, "geo": dict | None, "error": str | None}``.
+    - Tries ``ipinfo.io/json`` first to get exit IP + timezone + country.
+    - Falls back to ``api.ipify.org`` / ``cloudflare.com/cdn-cgi/trace`` when ``ipinfo.io``
+      returns non-200 (e.g. HTTP 429 rate-limit) or fails, so a healthy residential IP is
+      never falsely discarded due to an upstream IP-info hiccup.
+    """
+    if not proxy_url:
+        return {"ok": True, "geo": None, "error": None}
+    proxies = normalize_proxy_for_curl(proxy_url)
+    if not proxies:
+        return {"ok": True, "geo": None, "error": None}
+
+    def _fetch() -> dict[str, Any]:
+        from curl_cffi import requests as curl_requests
+
+        last_err: str | None = None
+        imp = impersonate or "chrome152"
+        # 1. Primary: ipinfo.io (provides IP + timezone + country)
+        try:
+            resp = curl_requests.get(
+                "https://ipinfo.io/json",
+                proxies=proxies,
+                impersonate=imp,
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and data.get("ip"):
+                    return {"ok": True, "geo": data, "error": None}
+            elif resp.status_code in {407, 502, 503, 504}:
+                last_err = f"HTTP {resp.status_code}"
+            else:
+                # Non-proxy HTTP status (e.g. 429 rate-limit from ipinfo.io): tunnel works!
+                last_err = f"ipinfo HTTP {resp.status_code}"
+        except Exception as exc:
+            last_err = str(exc)
+
+        # 2. Fallback: cloudflare trace (fast, global, no rate-limit, confirms HTTPS CONNECT)
+        try:
+            resp2 = curl_requests.get(
+                "https://cloudflare.com/cdn-cgi/trace",
+                proxies=proxies,
+                impersonate=imp,
+                timeout=min(timeout, 10),
+            )
+            if resp2.status_code == 200:
+                kv: dict[str, str] = {}
+                for ln in (resp2.text or "").splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                geo_fallback: dict[str, Any] = {}
+                if kv.get("ip"):
+                    geo_fallback["ip"] = kv["ip"]
+                if kv.get("loc"):
+                    geo_fallback["country"] = kv["loc"]
+                return {"ok": True, "geo": geo_fallback or None, "error": None}
+            last_err = f"cloudflare trace HTTP {resp2.status_code}"
+        except Exception as exc:
+            last_err = str(exc)
+
+        # 3. Last fallback: api.ipify.org
+        try:
+            resp3 = curl_requests.get(
+                "https://api.ipify.org?format=json",
+                proxies=proxies,
+                impersonate=imp,
+                timeout=min(timeout, 10),
+            )
+            if resp3.status_code == 200:
+                d3 = resp3.json()
+                if isinstance(d3, dict) and d3.get("ip"):
+                    return {"ok": True, "geo": {"ip": d3["ip"]}, "error": None}
+            last_err = f"ipify HTTP {resp3.status_code}"
+        except Exception as exc:
+            last_err = str(exc)
+
+        return {"ok": False, "geo": None, "error": last_err or "代理出口连接失败"}
+
+    try:
+        return await asyncio.to_thread(_fetch)
+    except Exception as exc:
+        return {"ok": False, "geo": None, "error": str(exc)}
+
+
 async def probe_exit_geo(proxy_url: str | None, impersonate: str = "chrome152") -> dict[str, Any] | None:
     """Probe ipinfo through the exact exit proxy the browser will use.
 
     Used to keep the browser timezone/locale aligned with the real exit IP,
     which is one of the strongest anti-bot consistency signals.
     """
-    if not proxy_url:
-        return None
-    proxies = normalize_proxy_for_curl(proxy_url)
-    if not proxies:
-        return None
+    res = await probe_exit_health(proxy_url, impersonate=impersonate)
+    geo = res.get("geo")
+    return geo if isinstance(geo, dict) else None
 
-    def _fetch() -> dict[str, Any] | None:
-        try:
-            from curl_cffi import requests as curl_requests
 
-            resp = curl_requests.get(
-                "https://ipinfo.io/json",
-                proxies=proxies,
-                impersonate=impersonate or "chrome152",
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                return data if isinstance(data, dict) else None
-        except Exception:
-            return None
-        return None
-
-    try:
-        return await asyncio.to_thread(_fetch)
-    except Exception:
-        return None
+def rotate_profile_session_nonce(
+    db: Session,
+    account: Account,
+    *,
+    profile: BrowserProfile | None = None,
+    commit: bool = True,
+) -> BrowserProfile:
+    """Increment an account's proxy session nonce so {acct_session8} gets a fresh 711Proxy IP."""
+    prof = profile or get_or_create_profile(db, account, commit=False)
+    prof.proxy_session_nonce = int(getattr(prof, "proxy_session_nonce", 0) or 0) + 1
+    prof.last_exit_ip = None
+    prof.last_exit_location = None
+    prof.last_exit_timezone = None
+    prof.updated_at = utcnow()
+    if commit:
+        db.commit()
+        db.refresh(prof)
+    return prof
 
 
 def apply_geo_to_profile(profile: BrowserProfile, geo: dict[str, Any]) -> bool:
@@ -510,12 +601,13 @@ class InteractiveBrowserManager:
                 raise RuntimeError("服务器未检测到可用的 Chrome / Chromium 可执行文件")
 
         runtime = get_runtime_settings(db)
-        effective_override = (profile.proxy_override or "").strip() or account.proxy_url
+        effective_override, account_hint, exit_region = resolve_account_proxy_context(db, account, profile)
+        rotatable = can_rotate_account_proxy(runtime, effective_override)
         hops = await build_proxy_hops(
             runtime,
             account_proxy_url=effective_override,
-            account_hint=account.email.split("@")[0],
-            region_override=(profile.exit_region or "").strip() or None,
+            account_hint=account_hint,
+            region_override=exit_region,
         )
 
         async with self._lock:
@@ -531,13 +623,37 @@ class InteractiveBrowserManager:
                 chain_desc = " → ".join(h.masked_url for h in hops)
 
             # Keep the native Chrome window's timezone consistent with the real
-            # exit IP, otherwise the browser claims a timezone the IP is not in.
+            # exit IP, and automatically rotate dead 711Proxy sessions before launch.
             if proxy_arg:
-                geo = await probe_exit_geo(proxy_arg)
-                if geo:
-                    apply_geo_to_profile(profile, geo)
-                    profile.updated_at = utcnow()
-                    db.commit()
+                max_attempts = 3 if rotatable else 1
+                for attempt in range(1, max_attempts + 1):
+                    health = await probe_exit_health(proxy_arg, impersonate=runtime.default_impersonate)
+                    if health.get("ok"):
+                        geo = health.get("geo")
+                        if geo:
+                            apply_geo_to_profile(profile, geo)
+                            profile.updated_at = utcnow()
+                            db.commit()
+                        break
+                    if attempt < max_attempts and rotatable:
+                        rotate_profile_session_nonce(db, account, profile=profile, commit=True)
+                        new_hint = build_account_proxy_hint(account.email, profile.proxy_session_nonce)
+                        new_hops = await build_proxy_hops(
+                            runtime,
+                            account_proxy_url=effective_override,
+                            account_hint=new_hint,
+                            region_override=exit_region,
+                        )
+                        if relay is not None and new_hops:
+                            relay.hops = new_hops
+                            chain_desc = " → ".join(h.masked_url for h in new_hops)
+                        write_log(
+                            db,
+                            "system",
+                            f"打开环境前探测代理失败（{health.get('error')}），已自动切换 711 Session (#{profile.proxy_session_nonce})",
+                            level="warning",
+                            target=account.email,
+                        )
 
             profile_dir = get_profile_dir(account.id)
             profile_dir.mkdir(parents=True, exist_ok=True)

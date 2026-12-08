@@ -2219,6 +2219,267 @@ def test_account_trash_archive_restore_merge_recovery_codes_and_backup_api(test_
         tmp_check.unlink(missing_ok=True)
 
 
+def test_proxy_session_nonce_rotation_and_network_error_detection():
+    from backend.schemas import SettingsPayload
+    from backend.services.proxy_chain import (
+        ProxyChainError,
+        is_proxy_network_error,
+        is_rotatable_proxy_template,
+        render_dynamic_template,
+    )
+    from backend.services.settings_service import build_account_proxy_hint, can_rotate_account_proxy
+
+    # Nonce 0 matches exact legacy hint; incrementing produces distinct 8-digit {acct_session8}
+    assert build_account_proxy_hint("alice@example.com", 0) == "alice"
+    assert build_account_proxy_hint("alice@example.com", 1) == "alice#s1"
+    tpl = "http://USER-zone-custom-region-US-session-{acct_session8}-sessTime-60:PASS@gate.711proxy.com:10000"
+    u0 = render_dynamic_template(tpl, account_hint=build_account_proxy_hint("alice@example.com", 0))
+    u0_again = render_dynamic_template(tpl, account_hint=build_account_proxy_hint("alice@example.com", 0))
+    u1 = render_dynamic_template(tpl, account_hint=build_account_proxy_hint("alice@example.com", 1))
+    u2 = render_dynamic_template(tpl, account_hint=build_account_proxy_hint("alice@example.com", 2))
+    assert u0 == u0_again
+    assert len({u0, u1, u2}) == 3
+
+    # Literal -session-12345678 stays untouched at nonce=0, rotates cleanly when nonce>0
+    lit = "http://USER-zone-custom-region-US-session-12345678-sessTime-60:PASS@gate.711proxy.com:10000"
+    assert is_rotatable_proxy_template(lit) is True
+    assert render_dynamic_template(lit, account_hint="alice") == lit
+    lit_rot = render_dynamic_template(lit, account_hint="alice#s1")
+    assert lit_rot != lit and "-session-12345678-" not in lit_rot and "-sessTime-60:" in lit_rot
+
+    # Error classification
+    assert is_proxy_network_error("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://chatgpt.com/") is True
+    assert is_proxy_network_error("Page.goto: net::ERR_EMPTY_RESPONSE at https://chatgpt.com/") is True
+    assert is_proxy_network_error("Page.goto: Timeout 45000ms exceeded.") is True
+    assert is_proxy_network_error(ProxyChainError("CONNECT 502")) is True
+    assert is_proxy_network_error('Navigation to "https://chatgpt.com/" is interrupted by another navigation') is False
+    assert is_proxy_network_error("Wrong email or password") is False
+
+    rt_dyn = SettingsPayload(dynamic_proxy_enabled=True, dynamic_proxy_mode="template", dynamic_proxy_template=tpl)
+    rt_off = SettingsPayload(dynamic_proxy_enabled=False)
+    assert can_rotate_account_proxy(rt_dyn, None) is True
+    assert can_rotate_account_proxy(rt_dyn, "http://1.2.3.4:8080") is False
+    assert can_rotate_account_proxy(rt_off, tpl) is True
+    assert can_rotate_account_proxy(rt_off, None) is False
+
+
+def test_profile_rotate_session_endpoints_and_login_task_rotate_flag(test_client, monkeypatch):
+    from contextlib import asynccontextmanager
+    from backend.routers import profiles as profiles_router
+
+    # Enable 711Proxy dynamic template
+    r_set = test_client.put(
+        "/api/settings",
+        json={
+            "dynamic_proxy_enabled": True,
+            "dynamic_proxy_mode": "template",
+            "dynamic_proxy_template": "http://U-zone-custom-region-US-session-{acct_session8}-sessTime-60:P@gate.711proxy.com:10000",
+        },
+    )
+    assert r_set.status_code == 200, r_set.text
+
+    a1 = test_client.post("/api/accounts", json={"email": "rot1@example.com", "role": "owner"}).json()["id"]
+    a2 = test_client.post("/api/accounts", json={"email": "rot2@example.com", "role": "member"}).json()["id"]
+
+    seen_hints: list[str] = []
+
+    @asynccontextmanager
+    async def fake_open_proxy(runtime, *, account_proxy_url=None, account_hint="", force_relay=False, region_override=None):
+        seen_hints.append(account_hint)
+        yield f"http://mock-proxy/{account_hint}", f"mock://{account_hint}"
+
+    probe_calls = {"n": 0}
+
+    async def fake_probe_health(proxy_url, impersonate="chrome152", timeout=12):
+        probe_calls["n"] += 1
+        if probe_calls["n"] == 1:
+            return {"ok": False, "geo": None, "error": "ERR_TUNNEL_CONNECTION_FAILED"}
+        return {
+            "ok": True,
+            "geo": {"ip": "198.51.100.42", "country": "US", "region": "California", "city": "LA", "timezone": "America/Los_Angeles"},
+            "error": None,
+        }
+
+    monkeypatch.setattr(profiles_router, "open_runtime_proxy", fake_open_proxy)
+    monkeypatch.setattr(profiles_router, "probe_exit_health", fake_probe_health)
+
+    # Single rotate-session: attempt 1 (#1) dead -> auto-skips to #2 and aligns timezone!
+    r_rot = test_client.post(f"/api/profiles/{a1}/rotate-session", json={"probe": True, "align_timezone": True})
+    assert r_rot.status_code == 200, r_rot.text
+    d_rot = r_rot.json()
+    assert d_rot["ok"] is True
+    assert d_rot["attempts"] == 2
+    assert d_rot["proxy_session_nonce"] == 2
+    assert d_rot["exit_ip"] == "198.51.100.42"
+    assert d_rot["timezone"] == "America/Los_Angeles"
+    assert d_rot["aligned_timezone"] is True
+    assert seen_hints == ["rot1#s1", "rot1#s2"]
+
+    # Rotate-all-sessions increments every account's nonce (+1)
+    r_all = test_client.post("/api/profiles/rotate-all-sessions")
+    assert r_all.status_code == 200, r_all.text
+    assert r_all.json()["rotated_count"] == 2
+    profs = {p["account_id"]: p for p in test_client.get("/api/profiles").json()["profiles"]}
+    assert profs[a1]["proxy_session_nonce"] == 3
+    assert profs[a2]["proxy_session_nonce"] == 1
+
+    # Enqueue login with rotate_proxy_session=True increments target nonce before queuing
+    r_task = test_client.post(
+        "/api/login-tasks",
+        json={"account_ids": [a2], "mode": "session_only", "rotate_proxy_session": True},
+    )
+    assert r_task.status_code == 200, r_task.text
+    assert "切新 711 IP" in (r_task.json()[0]["message"] or "")
+    profs_after = {p["account_id"]: p for p in test_client.get("/api/profiles").json()["profiles"]}
+    assert profs_after[a2]["proxy_session_nonce"] == 2
+
+
+def test_login_worker_auto_rotates_711_session_on_dead_proxy_and_nav_error(test_client, monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from backend.database import SessionLocal
+    from backend.models import BrowserProfile, LoginTask, OperationLog
+    from backend.services import login_worker as lw_mod
+
+    r_set = test_client.put(
+        "/api/settings",
+        json={
+            "dynamic_proxy_enabled": True,
+            "dynamic_proxy_mode": "template",
+            "dynamic_proxy_template": "http://U-zone-custom-region-US-session-{acct_session8}-sessTime-60:P@gate.711proxy.com:10000",
+        },
+    )
+    assert r_set.status_code == 200
+
+    acc_id = test_client.post("/api/accounts", json={"email": "autofailover@example.com", "role": "owner"}).json()["id"]
+
+    db = SessionLocal()
+    try:
+        task = LoginTask(account_id=acc_id, mode="session_only", status="running", step="starting_browser")
+        db.add(task)
+        db.commit()
+        task_id = task.id
+    finally:
+        db.close()
+
+    attempt_log: list[tuple[int, int, str]] = []
+
+    async def fake_probe_health(proxy_url, impersonate="chrome152", timeout=12):
+        # Attempt 1 fails pre-launch proxy health check -> rotates BEFORE launching browser
+        if proxy_url.endswith("/autofailover"):
+            return {"ok": False, "geo": None, "error": "ERR_TUNNEL_CONNECTION_FAILED"}
+        return {"ok": True, "geo": {"ip": "203.0.113.9", "country": "US", "timezone": "America/Chicago"}, "error": None}
+
+    @asynccontextmanager
+    async def fake_open_proxy(runtime, *, account_proxy_url=None, account_hint="", force_relay=False, region_override=None):
+        yield f"http://mock-proxy/{account_hint}", f"mock://{account_hint}"
+
+    class _FakePage:
+        def __init__(self, hint: str):
+            self.hint = hint
+            self.url = "about:blank"
+
+        def on(self, *_a, **_k):
+            pass
+
+        async def goto(self, url, **_k):
+            # Attempt 2 fails inside Playwright navigation with ERR_EMPTY_RESPONSE -> rotates to #2!
+            if self.hint == "autofailover#s1":
+                raise RuntimeError("Page.goto: net::ERR_EMPTY_RESPONSE at https://chatgpt.com/")
+            self.url = "https://chatgpt.com/"
+
+        async def inner_text(self, *_a, **_k):
+            return ""
+
+    class _FakeContext:
+        def __init__(self, hint: str):
+            self.pages = [_FakePage(hint)]
+
+        async def new_page(self):
+            return self.pages[0]
+
+        async def close(self):
+            pass
+
+    class _FakePW:
+        def __init__(self, hint_box: list[str]):
+            self.hint_box = hint_box
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            pass
+
+        @property
+        def chromium(self):
+            box = self.hint_box
+
+            class _Chr:
+                async def launch_persistent_context(self, *_a, **_k):
+                    return _FakeContext(box[-1])
+
+                async def launch(self, *_a, **_k):
+                    raise AssertionError("expected persistent context")
+
+            return _Chr()
+
+    orig_run_attempt = lw_mod.LoginQueueManager._run_login_attempt
+    seen_hints: list[str] = []
+
+    async def spy_run_attempt(self, **kwargs):
+        hint = lw_mod.build_account_proxy_hint(kwargs["email"], kwargs["profile_session_nonce"])
+        seen_hints.append(hint)
+        attempt_log.append((kwargs["session_attempt"], kwargs["profile_session_nonce"], hint))
+        # On attempt 3 (nonce=2), simulate immediate clean login completion after passing proxy probe!
+        if kwargs["session_attempt"] == 3:
+            self._update_task(kwargs["task_id"], status="succeeded", step="completed", message="ok", account_status="active")
+            return None
+        return await orig_run_attempt(self, **kwargs)
+
+    monkeypatch.setattr(lw_mod, "probe_exit_health", fake_probe_health)
+    monkeypatch.setattr(lw_mod, "open_runtime_proxy", fake_open_proxy)
+    monkeypatch.setattr(lw_mod, "use_cloak_browser", lambda: False)
+    monkeypatch.setattr(lw_mod.LoginQueueManager, "_run_login_attempt", spy_run_attempt)
+
+    import types, sys
+    fake_pw_mod = types.SimpleNamespace(async_playwright=lambda: _FakePW(seen_hints))
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_pw_mod)
+    real_sleep = asyncio.sleep
+
+    async def _fast_sleep(_s):
+        await real_sleep(0)
+
+    monkeypatch.setattr(lw_mod.asyncio, "sleep", _fast_sleep)
+
+    mgr = lw_mod.LoginQueueManager()
+    asyncio.run(mgr._execute_task(task_id, asyncio.Event()))
+
+    # Verify attempt 1 (pre-launch dead) -> rotated to #1 -> attempt 2 (nav ERR_EMPTY_RESPONSE) -> rotated to #2 -> attempt 3 succeeded!
+    assert attempt_log == [
+        (1, 0, "autofailover"),
+        (2, 1, "autofailover#s1"),
+        (3, 2, "autofailover#s2"),
+    ]
+    db = SessionLocal()
+    try:
+        prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc_id).first()
+        assert prof is not None
+        assert prof.proxy_session_nonce == 2
+        assert prof.timezone_id == "America/Chicago"
+        t_after = db.get(LoginTask, task_id)
+        assert t_after is not None and t_after.status == "succeeded"
+        rot_logs = (
+            db.query(OperationLog)
+            .filter(OperationLog.target == "autofailover@example.com", OperationLog.message.like("%自动切换 711 Session%"))
+            .all()
+        )
+        assert len(rot_logs) == 2
+    finally:
+        db.close()
+
+
+
 
 
 

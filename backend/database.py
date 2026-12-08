@@ -63,9 +63,18 @@ def _ensure_schema_compat() -> None:
     tables = set(insp.get_table_names())
     if "browser_profiles" in tables:
         cols = {c["name"] for c in insp.get_columns("browser_profiles")}
-        if "exit_region" not in cols:
+        missing_bp_cols = [
+            (col, sql_def)
+            for col, sql_def in (
+                ("exit_region", "VARCHAR(8)"),
+                ("proxy_session_nonce", "INTEGER NOT NULL DEFAULT 0"),
+            )
+            if col not in cols
+        ]
+        if missing_bp_cols:
             with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE browser_profiles ADD COLUMN exit_region VARCHAR(8)"))
+                for col, sql_def in missing_bp_cols:
+                    conn.execute(text(f"ALTER TABLE browser_profiles ADD COLUMN {col} {sql_def}"))
     if "login_tasks" in tables:
         lt_cols = {c["name"] for c in insp.get_columns("login_tasks")}
         missing_lt_cols = [

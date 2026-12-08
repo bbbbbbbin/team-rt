@@ -128,6 +128,78 @@ def parse_proxy_endpoint(raw: str | None, default_scheme: str = "http") -> Proxy
 
 
 _REGION_TOKEN_RE = re.compile(r"(?i)(region-)[a-z]{2}\b")
+_LITERAL_SESSION_TOKEN_RE = re.compile(r"(?i)(-session-)([A-Za-z0-9]{4,32})(?=(?:-|$|:|@))")
+_SESSION_PLACEHOLDERS = (
+    "{acct_session8}",
+    "{session8}",
+    "{session}",
+    "{sid}",
+    "{rand}",
+    "{rand8}",
+    "{rand16}",
+    "{ts}",
+)
+_PROXY_NETWORK_ERROR_RE = re.compile(
+    r"(?i)("
+    r"ERR_TUNNEL_CONNECTION_FAILED|"
+    r"ERR_EMPTY_RESPONSE|"
+    r"ERR_PROXY_CONNECTION_FAILED|"
+    r"ERR_CONNECTION_CLOSED|"
+    r"ERR_CONNECTION_RESET|"
+    r"ERR_CONNECTION_ABORTED|"
+    r"ERR_CONNECTION_REFUSED|"
+    r"ERR_CONNECTION_FAILED|"
+    r"ERR_TIMED_OUT|"
+    r"ERR_SSL_PROTOCOL_ERROR|"
+    r"ERR_SSL_VERSION_OR_CIPHER_MISMATCH|"
+    r"ERR_SOCKS_CONNECTION_FAILED|"
+    r"ERR_HTTP2_PROTOCOL_ERROR|"
+    r"ERR_NAME_NOT_RESOLVED|"
+    r"ERR_INTERNET_DISCONNECTED|"
+    r"ERR_NETWORK_CHANGED|"
+    r"ERR_CERT_|"
+    r"502 Bad Gateway|"
+    r"503 Service Unavailable|"
+    r"504 Gateway Timeout|"
+    r"407 Proxy Authentication|"
+    r"CONNECT tunnel failed|"
+    r"ProxyChainError|"
+    r"ProxyError|"
+    r"SOCKS5|HTTP 代理 CONNECT|"
+    r"Connection reset by peer|"
+    r"Empty reply from server|"
+    r"Recv failure|"
+    r"Failed to connect|"
+    r"Could not resolve proxy|"
+    r"Timeout \d+ms exceeded|"
+    r"timed out|TimeoutError"
+    r")"
+)
+
+
+def is_rotatable_proxy_template(template: str | None) -> bool:
+    """Return True if a proxy URL/template supports switching 711/residential sessions."""
+    raw = (template or "").strip()
+    if not raw:
+        return False
+    if any(tok in raw for tok in _SESSION_PLACEHOLDERS):
+        return True
+    return bool(_LITERAL_SESSION_TOKEN_RE.search(raw))
+
+
+def is_proxy_network_error(err: str | BaseException | None) -> bool:
+    """Detect transport/proxy/tunnel failures that warrant switching to a fresh 711 session."""
+    if err is None:
+        return False
+    if isinstance(err, (ProxyChainError, TimeoutError, asyncio.TimeoutError, OSError)):
+        return True
+    msg = str(err)
+    if not msg:
+        return False
+    low = msg.lower()
+    if "is interrupted by another navigation" in low:
+        return False
+    return bool(_PROXY_NETWORK_ERROR_RE.search(msg))
 
 
 def apply_region_to_proxy(proxy_url: str | None, region: str | None) -> str | None:
@@ -174,9 +246,17 @@ def render_dynamic_template(template: str, account_hint: str = "") -> str:
         "{account}": safe_acc,
     }
     out = template.strip()
+    replaced_any_session = False
     for k, v in replacements.items():
         if k in out:
             out = out.replace(k, v)
+            if k in _SESSION_PLACEHOLDERS:
+                replaced_any_session = True
+    # If caller explicitly rotated session (account_hint carries "#s<N>") and the
+    # template used a literal 711Proxy "-session-12345678" token without braces,
+    # swap that literal token to the deterministic rotated 8-digit session ID.
+    if not replaced_any_session and "#s" in (account_hint or "") and _LITERAL_SESSION_TOKEN_RE.search(out):
+        out = _LITERAL_SESSION_TOKEN_RE.sub(lambda m: f"{m.group(1)}{acct_sid8}", out, count=1)
     return out
 
 

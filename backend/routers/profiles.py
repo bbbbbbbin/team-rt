@@ -19,26 +19,32 @@ from backend.schemas import (
     BrowserProfileOut,
     BrowserProfileProbeRequest,
     BrowserProfileRandomizeRequest,
+    BrowserProfileRotateSessionRequest,
     BrowserProfileUpdate,
     SettingsPayload,
 )
 from backend.services.profile_service import (
+    apply_geo_to_profile,
     detect_chrome_executable,
     detect_chromium_executable,
     get_or_create_profile,
     get_profile_dir,
     get_profile_disk_stats,
     infer_locale_for_region,
+    probe_exit_health,
     profile_browser_manager,
     prune_all_profiles,
     prune_profile_cache,
     randomize_profile,
+    rotate_profile_session_nonce,
     REGION_PROFILES,
 )
 from backend.services.settings_service import (
+    can_rotate_account_proxy,
     get_runtime_settings,
     normalize_proxy_for_curl,
     open_runtime_proxy,
+    resolve_account_proxy_context,
     resolve_effective_proxy,
     write_log,
 )
@@ -78,6 +84,7 @@ def _serialize_profile(
         locale=profile.locale,
         color_scheme=profile.color_scheme,
         proxy_override=profile.proxy_override,
+        proxy_session_nonce=int(getattr(profile, "proxy_session_nonce", 0) or 0),
         exit_region=profile.exit_region,
         effective_proxy=eff_proxy,
         last_exit_ip=profile.last_exit_ip,
@@ -177,6 +184,8 @@ def update_profile(
         profile.color_scheme = payload.color_scheme
     if payload.proxy_override is not None:
         profile.proxy_override = payload.proxy_override.strip() or None
+    if payload.proxy_session_nonce is not None:
+        profile.proxy_session_nonce = max(0, int(payload.proxy_session_nonce))
     if payload.exit_region is not None:
         reg = (payload.exit_region or "").strip().upper() or None
         profile.exit_region = reg
@@ -247,6 +256,148 @@ def batch_generate_profiles(
     return {"updated": len(accounts), "engine": use_engine}
 
 
+@router.post("/rotate-all-sessions")
+def rotate_all_profile_sessions(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Increment proxy_session_nonce across all accounts so every account gets a fresh 711Proxy IP."""
+    accounts = db.query(Account).order_by(Account.id.asc()).all()
+    if not accounts:
+        return {"ok": True, "rotated_count": 0}
+    existing_map = {
+        p.account_id: p
+        for p in db.query(BrowserProfile)
+        .filter(BrowserProfile.account_id.in_([a.id for a in accounts]))
+        .all()
+    }
+    now = utcnow()
+    for acc in accounts:
+        prof = existing_map.get(acc.id) or get_or_create_profile(db, acc, commit=False)
+        prof.proxy_session_nonce = int(getattr(prof, "proxy_session_nonce", 0) or 0) + 1
+        prof.last_exit_ip = None
+        prof.last_exit_location = None
+        prof.last_exit_timezone = None
+        prof.updated_at = now
+    db.commit()
+    write_log(
+        db,
+        "system",
+        f"全员切换 711Proxy 粘性 Session：已更新 {len(accounts)} 个账号的 Session 版本号",
+    )
+    return {"ok": True, "rotated_count": len(accounts)}
+
+
+@router.post("/{account_id}/rotate-session")
+async def rotate_single_profile_session(
+    account_id: int,
+    payload: BrowserProfileRotateSessionRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Manually switch an account to a fresh 711Proxy sticky session and optionally probe it."""
+    req = payload or BrowserProfileRotateSessionRequest()
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    profile = get_or_create_profile(db, acc, commit=True)
+    runtime = get_runtime_settings(db)
+    override_proxy, _old_hint, exit_region = resolve_account_proxy_context(db, acc, profile)
+    rotatable = can_rotate_account_proxy(runtime, override_proxy)
+
+    rotate_profile_session_nonce(db, acc, profile=profile, commit=True)
+    if not req.probe:
+        write_log(
+            db,
+            "system",
+            f"手动切换 711Proxy Session (#{profile.proxy_session_nonce})",
+            target=acc.email,
+        )
+        return {
+            "ok": True,
+            "rotatable": rotatable,
+            "proxy_session_nonce": profile.proxy_session_nonce,
+            "attempts": 1,
+            "profile": _serialize_profile(db, acc, profile, runtime).model_dump(),
+        }
+
+    t0 = time.perf_counter()
+    max_attempts = 3 if rotatable else 1
+    chain_desc = ""
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        override_proxy, current_hint, exit_region = resolve_account_proxy_context(db, acc, profile)
+        try:
+            async with open_runtime_proxy(
+                runtime,
+                account_proxy_url=override_proxy,
+                account_hint=current_hint,
+                region_override=exit_region,
+            ) as (proxy_url, desc):
+                chain_desc = desc
+                health = await probe_exit_health(proxy_url, impersonate=runtime.default_impersonate or "chrome152")
+                if health.get("ok"):
+                    geo = health.get("geo") if isinstance(health.get("geo"), dict) else {}
+                    exit_ip = geo.get("ip")
+                    country = geo.get("country")
+                    tz = geo.get("timezone")
+                    loc_parts = [p for p in (country, geo.get("region"), geo.get("city")) if p]
+                    location = " / ".join(loc_parts) if loc_parts else None
+                    aligned_tz = False
+                    if geo:
+                        if req.align_timezone:
+                            aligned_tz = apply_geo_to_profile(profile, geo)
+                        else:
+                            if exit_ip:
+                                profile.last_exit_ip = str(exit_ip)
+                            if location:
+                                profile.last_exit_location = location
+                            if tz:
+                                profile.last_exit_timezone = str(tz)
+                        profile.updated_at = utcnow()
+                        db.commit()
+                    write_log(
+                        db,
+                        "system",
+                        f"切换 711Proxy Session (#{profile.proxy_session_nonce}) 成功 · 出口 IP: {exit_ip or '已连通'}"
+                        f"{f' ({location})' if location else ''}",
+                        target=acc.email,
+                    )
+                    return {
+                        "ok": True,
+                        "rotatable": rotatable,
+                        "proxy_session_nonce": profile.proxy_session_nonce,
+                        "attempts": attempt,
+                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "chain": chain_desc,
+                        "exit_ip": exit_ip,
+                        "location": location,
+                        "timezone": tz,
+                        "aligned_timezone": aligned_tz,
+                        "profile": _serialize_profile(db, acc, profile, runtime).model_dump(),
+                    }
+                last_err = str(health.get("error") or "新 Session 出口不可达")
+        except Exception as exc:
+            last_err = str(exc)
+
+        if attempt < max_attempts and rotatable:
+            rotate_profile_session_nonce(db, acc, profile=profile, commit=True)
+
+    write_log(
+        db,
+        "system",
+        f"切换 711Proxy Session (#{profile.proxy_session_nonce}) 探测失败（共尝试 {max_attempts} 次）: {last_err}",
+        level="warning",
+        target=acc.email,
+    )
+    return {
+        "ok": False,
+        "rotatable": rotatable,
+        "proxy_session_nonce": profile.proxy_session_nonce,
+        "attempts": max_attempts,
+        "latency_ms": int((time.perf_counter() - t0) * 1000),
+        "chain": chain_desc or "解析失败",
+        "detail": last_err or "探测失败",
+        "profile": _serialize_profile(db, acc, profile, runtime).model_dump(),
+    }
+
+
 @router.post("/{account_id}/probe-proxy")
 async def probe_profile_proxy(
     account_id: int,
@@ -258,7 +409,7 @@ async def probe_profile_proxy(
         raise HTTPException(status_code=404, detail="账号不存在")
     profile = get_or_create_profile(db, acc, commit=True)
     runtime = get_runtime_settings(db)
-    override_proxy = (profile.proxy_override or "").strip() or acc.proxy_url
+    override_proxy, account_hint, exit_region = resolve_account_proxy_context(db, acc, profile)
 
     t0 = time.perf_counter()
     chain_desc = ""
@@ -266,8 +417,8 @@ async def probe_profile_proxy(
         async with open_runtime_proxy(
             runtime,
             account_proxy_url=override_proxy,
-            account_hint=acc.email.split("@")[0],
-            region_override=(profile.exit_region or "").strip() or None,
+            account_hint=account_hint,
+            region_override=exit_region,
         ) as (proxy_url, desc):
             chain_desc = desc
             proxies = normalize_proxy_for_curl(proxy_url)

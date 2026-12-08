@@ -8,13 +8,14 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.crypto import utcnow
-from backend.models import Account, AppSetting, OperationLog
+from backend.models import Account, AppSetting, BrowserProfile, OperationLog
 from backend.schemas import SettingsPayload
 from backend.services.proxy_chain import (
     ProxyChainError,
     ProxyEndpoint,
     apply_region_to_proxy,
     fetch_dynamic_proxy_from_api_sync,
+    is_rotatable_proxy_template,
     normalize_proxy_url,
     open_proxy_session,
     parse_proxy_endpoint,
@@ -136,6 +137,48 @@ def _pick_from_pool(pool_text: str) -> str:
     chosen = lines[_POOL_CURSOR % len(lines)]
     _POOL_CURSOR += 1
     return chosen
+
+
+def build_account_proxy_hint(email: str, session_nonce: int = 0) -> str:
+    """Build deterministic proxy session hint for an account.
+
+    When ``session_nonce == 0`` this returns the exact legacy ``email.split('@')[0]``
+    string so existing healthy accounts keep their sticky 711Proxy session untouched.
+    Incrementing ``session_nonce`` mixes a salt into ``{acct_session8}`` (and literal
+    ``-session-XXXX`` tokens) so the account immediately receives a fresh exit IP.
+    """
+    base = (email or "").split("@")[0].strip()
+    nonce = max(0, int(session_nonce or 0))
+    return f"{base}#s{nonce}" if nonce > 0 else base
+
+
+def resolve_account_proxy_context(
+    db: Session,
+    account: Account,
+    profile: BrowserProfile | None = None,
+) -> tuple[str | None, str, str | None]:
+    """Return ``(effective_proxy_override, account_hint, exit_region)`` for an account."""
+    prof = profile
+    if prof is None:
+        prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == account.id).first()
+    override = ((prof.proxy_override if prof else None) or "").strip() or (account.proxy_url or "").strip() or None
+    nonce = int(getattr(prof, "proxy_session_nonce", 0) or 0) if prof is not None else 0
+    exit_region = ((prof.exit_region if prof else None) or "").strip() or None
+    return override, build_account_proxy_hint(account.email, nonce), exit_region
+
+
+def can_rotate_account_proxy(
+    runtime: SettingsPayload,
+    account_proxy_url: str | None = None,
+) -> bool:
+    """Return True if rotating session nonce / rebuilding proxy hops can produce a new exit IP."""
+    if account_proxy_url and account_proxy_url.strip():
+        return is_rotatable_proxy_template(account_proxy_url)
+    if not runtime.dynamic_proxy_enabled:
+        return False
+    if runtime.dynamic_proxy_mode in {"api", "pool"}:
+        return True
+    return is_rotatable_proxy_template(runtime.dynamic_proxy_template)
 
 
 async def build_proxy_hops(

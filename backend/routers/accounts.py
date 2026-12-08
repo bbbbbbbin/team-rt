@@ -50,6 +50,7 @@ from backend.services.profile_service import profile_browser_manager
 from backend.services.settings_service import (
     get_runtime_settings,
     open_runtime_proxy,
+    resolve_account_proxy_context,
     resolve_effective_proxy,
     write_log,
 )
@@ -968,14 +969,12 @@ async def get_account_session(
         raise HTTPException(status_code=400, detail="该账号没有 Session Token，请先浏览器登录")
 
     runtime = get_runtime_settings(db)
-    profile = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc.id).first()
-    exit_region = ((profile.exit_region if profile else None) or "").strip() or None
-    account_proxy = ((profile.proxy_override or "").strip() or acc.proxy_url) if profile else acc.proxy_url
+    account_proxy, account_hint, exit_region = resolve_account_proxy_context(db, acc)
     try:
         async with open_runtime_proxy(
             runtime,
             account_proxy_url=account_proxy,
-            account_hint=acc.email.split("@")[0],
+            account_hint=account_hint,
             region_override=exit_region,
         ) as (proxy_url, _chain_desc):
             result = await asyncio.to_thread(
@@ -1151,13 +1150,12 @@ async def complete_manual_oauth(
         raise HTTPException(status_code=400, detail="回调 URL 的 state 与本次授权链接不匹配，请确认未粘错账号")
 
     runtime = get_runtime_settings(db)
-    profile = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc.id).first()
-    exit_region = ((profile.exit_region if profile else None) or "").strip() or None
+    account_proxy, account_hint, exit_region = resolve_account_proxy_context(db, acc)
     try:
         async with open_runtime_proxy(
             runtime,
-            account_proxy_url=acc.proxy_url,
-            account_hint=acc.email.split("@")[0],
+            account_proxy_url=account_proxy,
+            account_hint=account_hint,
             region_override=exit_region,
         ) as (proxy_url, chain_desc):
             token_data = await asyncio.to_thread(

@@ -16,6 +16,7 @@ from backend.services.ban_detection import (
 from backend.services.settings_service import (
     get_runtime_settings,
     open_runtime_proxy,
+    resolve_account_proxy_context,
     write_log,
 )
 from backend.services.team_client import ChatGPTTeamClient, TeamAPIError
@@ -40,18 +41,13 @@ async def run_with_team_client(
     """
     runtime = get_runtime_settings(db)
     token = await ensure_valid_access_token(db, owner_account.id)
-    # Same country as the browser environment so team sync never looks like a
-    # request from a different region than the one the session was created in.
-    profile = (
-        db.query(BrowserProfile)
-        .filter(BrowserProfile.account_id == owner_account.id)
-        .first()
-    )
-    exit_region = ((profile.exit_region if profile else None) or "").strip() or None
+    # Same country & rotated session as the browser environment so team sync never
+    # looks like a request from a different region or dead 711 session.
+    account_proxy, account_hint, exit_region = resolve_account_proxy_context(db, owner_account)
     async with open_runtime_proxy(
         runtime,
-        account_proxy_url=owner_account.proxy_url,
-        account_hint=owner_account.email.split("@")[0],
+        account_proxy_url=account_proxy,
+        account_hint=account_hint,
         region_override=exit_region,
     ) as (proxy_url, _chain_desc):
         client = ChatGPTTeamClient(
@@ -100,16 +96,11 @@ async def fetch_team_billing_preview(
         if not session_token:
             raise
         runtime = get_runtime_settings(db)
-        profile = (
-            db.query(BrowserProfile)
-            .filter(BrowserProfile.account_id == owner_account.id)
-            .first()
-        )
-        exit_region = ((profile.exit_region if profile else None) or "").strip() or None
+        account_proxy, account_hint, exit_region = resolve_account_proxy_context(db, owner_account)
         async with open_runtime_proxy(
             runtime,
-            account_proxy_url=owner_account.proxy_url,
-            account_hint=owner_account.email.split("@")[0],
+            account_proxy_url=account_proxy,
+            account_hint=account_hint,
             region_override=exit_region,
         ) as (proxy_url, _chain_desc):
             ws_token = await asyncio.to_thread(
