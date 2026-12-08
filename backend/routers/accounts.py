@@ -240,6 +240,8 @@ def list_accounts(
     team_status: str = Query(default="all"),
     expiry: str = Query(default="all"),
     sort_by: str = Query(default="default"),
+    page: int | None = Query(default=None, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=500),
     db: Session = Depends(get_db),
 ) -> list[AccountOut]:
     total_all = db.query(Account).count()
@@ -248,14 +250,6 @@ def list_accounts(
     q = db.query(Account)
     if role in {"owner", "member"}:
         q = q.filter(Account.role == role)
-    if search.strip():
-        like = f"%{search.strip().lower()}%"
-        q = q.filter(
-            (Account.email.ilike(like))
-            | (Account.label.ilike(like))
-            | (Account.notes.ilike(like))
-            | (Account.chatgpt_account_id.ilike(like))
-        )
 
     auth_norm = (auth_status or "all").strip().lower()
     if auth_norm in {"active", "unverified", "expired", "error", "banned", "logging_in", "needs_human"}:
@@ -324,6 +318,7 @@ def list_accounts(
 
     team_norm = (team_status or "all").strip().lower()
     exp_norm = (expiry or "all").strip().lower()
+    search_norm = (search or "").strip().lower()
     expiry_days_map = {"3d": 3, "7d": 7, "15d": 15, "30d": 30}
 
     enriched: list[tuple[Account, datetime | None, bool]] = []
@@ -332,6 +327,20 @@ def list_accounts(
         owned_list = owned_teams_raw.get(a.id, [])
         joined_list = member_teams_raw.get(em, [])
         invited_list = invite_teams_raw.get(em, [])
+        if search_norm:
+            hay_parts = [
+                a.email or "",
+                a.label or "",
+                a.notes or "",
+                a.chatgpt_account_id or "",
+            ]
+            for t in (*owned_list, *joined_list, *invited_list):
+                if t.name:
+                    hay_parts.append(t.name)
+                if t.account_id:
+                    hay_parts.append(t.account_id)
+            if search_norm not in " ".join(hay_parts).lower():
+                continue
         has_banned = any(
             (t.subscription_status or "").lower() in {"deactivated", "banned"}
             for t in (*owned_list, *joined_list)
@@ -382,6 +391,18 @@ def list_accounts(
                 -pair[0].id,
             )
         )
+
+    filtered_total = len(enriched)
+    response.headers["X-Filtered-Count"] = str(filtered_total)
+    if page is not None or page_size is not None:
+        eff_size = page_size or 30
+        total_pages = max(1, (filtered_total + eff_size - 1) // eff_size)
+        eff_page = min(max(1, page or 1), total_pages)
+        start = (eff_page - 1) * eff_size
+        enriched = enriched[start : start + eff_size]
+        response.headers["X-Page"] = str(eff_page)
+        response.headers["X-Page-Size"] = str(eff_size)
+        response.headers["X-Total-Pages"] = str(total_pages)
 
     return [
         _serialize_account(

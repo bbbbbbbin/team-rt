@@ -2479,6 +2479,98 @@ def test_login_worker_auto_rotates_711_session_on_dead_proxy_and_nav_error(test_
         db.close()
 
 
+def test_accounts_pagination_workspace_search_and_profiles_search_cache(test_client):
+    from backend.database import SessionLocal
+    from backend.models import BrowserProfile, Team
+    from backend.services.profile_service import (
+        get_profile_dir,
+        get_profile_disk_stats,
+        invalidate_profile_disk_stats,
+    )
+
+    ids = []
+    for idx in range(5):
+        r = test_client.post(
+            "/api/accounts",
+            json={"email": f"pg-user-{idx}@example.com", "role": "owner" if idx < 3 else "member"},
+        )
+        assert r.status_code == 200
+        ids.append(r.json()["id"])
+
+    # Attach a named workspace to pg-user-0 and custom profile_name/IP to pg-user-1
+    db = SessionLocal()
+    try:
+        db.add(
+            Team(
+                owner_account_id=ids[0],
+                account_id="acct_pg_ws_0",
+                name="Nebula Alpha Workspace",
+                subscription_status="active",
+                seats_entitled=5,
+                seats_in_use=1,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # Accounts pagination headers & slicing
+    r_p1 = test_client.get("/api/accounts?page=1&page_size=2")
+    assert r_p1.status_code == 200
+    assert len(r_p1.json()) == 2
+    assert r_p1.headers["X-Total-Count"] == "5"
+    assert r_p1.headers["X-Filtered-Count"] == "5"
+    assert r_p1.headers["X-Page"] == "1"
+    assert r_p1.headers["X-Total-Pages"] == "3"
+
+    r_p3 = test_client.get("/api/accounts?page=3&page_size=2")
+    assert r_p3.status_code == 200
+    assert len(r_p3.json()) == 1
+
+    # Accounts search matches associated Team workspace name
+    r_ws = test_client.get("/api/accounts?search=Nebula%20Alpha")
+    assert r_ws.status_code == 200
+    assert [a["email"] for a in r_ws.json()] == ["pg-user-0@example.com"]
+
+    # Profiles total_count + search by profile_name & last_exit_ip
+    assert test_client.patch(f"/api/profiles/{ids[1]}", json={"profile_name": "Tokyo-VIP-Box"}).status_code == 200
+    db = SessionLocal()
+    try:
+        prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == ids[1]).first()
+        assert prof is not None
+        prof.last_exit_ip = "203.0.113.77"
+        db.commit()
+    finally:
+        db.close()
+
+    r_pf_name = test_client.get("/api/profiles?search=Tokyo-VIP")
+    assert r_pf_name.status_code == 200
+    d_pf = r_pf_name.json()
+    assert d_pf["total_count"] == 5
+    assert [p["account_id"] for p in d_pf["profiles"]] == [ids[1]]
+
+    r_pf_ip = test_client.get("/api/profiles?search=203.0.113.77")
+    assert r_pf_ip.status_code == 200
+    assert [p["account_id"] for p in r_pf_ip.json()["profiles"]] == [ids[1]]
+
+    # Profile disk stats TTL cache & explicit invalidation
+    invalidate_profile_disk_stats(ids[0])
+    pdir = get_profile_dir(ids[0])
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "blob.bin").write_bytes(b"x" * 1024 * 64)
+    exists1, mb1 = get_profile_disk_stats(ids[0])
+    assert exists1 is True and mb1 > 0
+    # Removing file without invalidation still returns cached value
+    (pdir / "blob.bin").unlink()
+    exists_cached, mb_cached = get_profile_disk_stats(ids[0])
+    assert exists_cached is True and mb_cached == mb1
+    # After invalidation, recalculates immediately
+    invalidate_profile_disk_stats(ids[0])
+    exists2, mb2 = get_profile_disk_stats(ids[0])
+    assert exists2 is True and mb2 == 0.0
+
+
+
 
 
 

@@ -5,6 +5,7 @@ import glob
 import os
 import random
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -57,45 +58,76 @@ REGION_PROFILES: dict[str, tuple[list[str], str]] = {
 }
 
 
+_BIN_CACHE_TTL_SEC = 60.0
+_CHROME_BIN_CACHE: tuple[float, str | None] | None = None
+_CHROMIUM_BIN_CACHE: tuple[float, str | None] | None = None
+_DISK_STATS_TTL_SEC = 60.0
+_DISK_STATS_CACHE: dict[str, tuple[float, bool, float]] = {}
+
+
 def detect_chrome_executable() -> str | None:
     """Locate official Google Chrome Stable binary if installed on the host/container."""
+    global _CHROME_BIN_CACHE
+    now = time.monotonic()
+    if _CHROME_BIN_CACHE is not None and (now - _CHROME_BIN_CACHE[0]) < _BIN_CACHE_TTL_SEC:
+        return _CHROME_BIN_CACHE[1]
+
+    found_path: str | None = None
     for name in ("google-chrome", "google-chrome-stable"):
         found = shutil.which(name)
         if found:
-            return found
+            found_path = found
+            break
 
-    candidates = [
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/opt/google/chrome/chrome",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
+    if found_path is None:
+        candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/opt/google/chrome/chrome",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                found_path = path
+                break
+
+    _CHROME_BIN_CACHE = (now, found_path)
+    return found_path
 
 
 def detect_chromium_executable() -> str | None:
     """Locate Playwright-bundled Chromium or system Chromium binary."""
+    global _CHROMIUM_BIN_CACHE
+    now = time.monotonic()
+    if _CHROMIUM_BIN_CACHE is not None and (now - _CHROMIUM_BIN_CACHE[0]) < _BIN_CACHE_TTL_SEC:
+        return _CHROMIUM_BIN_CACHE[1]
+
+    found_path: str | None = None
     for name in ("chromium", "chromium-browser"):
         found = shutil.which(name)
         if found:
-            return found
+            found_path = found
+            break
 
-    pw_patterns = [
-        "/ms-playwright/chromium-*/chrome-linux/chrome",
-        str(Path.home() / ".cache" / "ms-playwright" / "chromium-*" / "chrome-linux" / "chrome"),
-        str(Path.home() / "AppData" / "Local" / "ms-playwright" / "chromium-*" / "chrome-win" / "chrome.exe"),
-    ]
-    for pattern in pw_patterns:
-        matches = sorted(glob.glob(pattern), reverse=True)
-        for m in matches:
-            if os.path.isfile(m):
-                return m
-    return None
+    if found_path is None:
+        pw_patterns = [
+            "/ms-playwright/chromium-*/chrome-linux/chrome",
+            str(Path.home() / ".cache" / "ms-playwright" / "chromium-*" / "chrome-linux" / "chrome"),
+            str(Path.home() / "AppData" / "Local" / "ms-playwright" / "chromium-*" / "chrome-win" / "chrome.exe"),
+        ]
+        for pattern in pw_patterns:
+            matches = sorted(glob.glob(pattern), reverse=True)
+            for m in matches:
+                if os.path.isfile(m):
+                    found_path = m
+                    break
+            if found_path is not None:
+                break
+
+    _CHROMIUM_BIN_CACHE = (now, found_path)
+    return found_path
 
 
 # Non-intrusive Chromium/Chrome launch flags that prevent multi-hundred-MB
@@ -260,6 +292,7 @@ def prune_profile_cache(profile_dir: Path) -> dict[str, Any]:
             _remove_target(default_dir / rel)
 
     after_bytes = _dir_size_bytes(profile_dir)
+    _DISK_STATS_CACHE[str(profile_dir)] = (time.monotonic(), profile_dir.exists(), round(after_bytes / (1024 * 1024), 2))
     freed_bytes = max(0, before_bytes - after_bytes)
     return {
         "before_mb": round(before_bytes / (1024 * 1024), 2),
@@ -311,12 +344,33 @@ def prune_all_profiles(*, skip_account_ids: set[int] | None = None) -> dict[str,
     }
 
 
-def get_profile_disk_stats(account_id: int) -> tuple[bool, float]:
-    """Return (dir_exists, size_in_mb) for an account's persistent browser profile directory."""
+def invalidate_profile_disk_stats(account_id: int | None = None) -> None:
+    """Clear cached disk size stats for one profile or all profiles."""
+    if account_id is None:
+        _DISK_STATS_CACHE.clear()
+        return
+    _DISK_STATS_CACHE.pop(str(get_profile_dir(account_id)), None)
+
+
+def get_profile_disk_stats(account_id: int, *, force_refresh: bool = False) -> tuple[bool, float]:
+    """Return (dir_exists, size_in_mb) for an account's persistent browser profile directory.
+
+    Cached for 60s per profile path so listing 200+ profiles does not synchronously
+    os.walk tens of thousands of Chromium files on every request.
+    """
     d = get_profile_dir(account_id)
+    key = str(d)
+    now = time.monotonic()
+    if not force_refresh:
+        cached = _DISK_STATS_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _DISK_STATS_TTL_SEC:
+            return cached[1], cached[2]
     if not d.exists():
+        _DISK_STATS_CACHE[key] = (now, False, 0.0)
         return False, 0.0
-    return True, round(_dir_size_bytes(d) / (1024 * 1024), 2)
+    size_mb = round(_dir_size_bytes(d) / (1024 * 1024), 2)
+    _DISK_STATS_CACHE[key] = (now, True, size_mb)
+    return True, size_mb
 
 
 def infer_locale_for_region(country_code: str | None) -> str | None:

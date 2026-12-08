@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Team-RT · ChatGPT Team 席位与 RT/AT 管理器</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <!-- Optional Admin Password Gate -->
@@ -209,6 +209,7 @@
         </div>
 
         <div id="teamsGrid" class="teams-grid"></div>
+        <div id="teamsPagination" class="pagination-bar hidden"></div>
       </section>
 
       <!-- VIEW 1.5: TEAM CALENDAR -->
@@ -375,7 +376,7 @@
           </div>
 
           <div class="toolbar accounts-filter-row accounts-filter-row-sub">
-            <input type="search" id="accountSearch" class="input-compact search-box" placeholder="搜索邮箱 / 标签 / 备注 / Account ID..." />
+            <input type="search" id="accountSearch" class="input-compact search-box" placeholder="搜索邮箱 / 空间名 / 标签 / 备注 / Account ID..." />
             <select id="accountSortSelect" class="input-compact" title="调整账号列表排序方式">
               <option value="default" selected>排序：默认（角色 + 最新）</option>
               <option value="team_exp_asc">排序：车队到期最早</option>
@@ -393,6 +394,7 @@
             <div class="toolbar-spacer"></div>
             <div id="accountBatchBar" class="batch-actions hidden">
               <span class="muted">已选 <strong id="selectedAccCount" class="mono">0</strong></span>
+              <button type="button" class="btn btn-ghost btn-xs hidden" id="btnSelectAllFilteredAccounts" title="勾选当前筛选结果中的全部账号（跨所有页）">全选筛选结果</button>
               <button class="btn btn-primary btn-sm" id="btnBatchLogin">▶ 批量登录</button>
               <button class="btn btn-secondary btn-sm" id="btnBatchForceRelogin" title="强制清空旧浏览器会话并仅 Web 重新登录，一次性接受所有待处理 Team 邀请并联动同步车队">🔄 批量重登接邀</button>
               <button class="btn btn-secondary btn-sm" id="btnBatchExportSelected">⇪ 导出选中</button>
@@ -418,6 +420,7 @@
             <tbody id="accountsTableBody"></tbody>
           </table>
         </div>
+        <div id="accountsPagination" class="pagination-bar hidden"></div>
       </section>
 
       <!-- VIEW 2.5: BROWSER PROFILES / ENVIRONMENTS -->
@@ -464,7 +467,12 @@
             <button class="seg-btn" data-role="owner">母号 (Owner)</button>
             <button class="seg-btn" data-role="member">自有子号 (Member)</button>
           </div>
-          <input type="search" id="profileSearch" class="input-compact search-box" placeholder="搜索邮箱 / 环境名..." />
+          <input type="search" id="profileSearch" class="input-compact search-box" placeholder="搜索邮箱 / 环境名 / 出口 IP..." />
+          <div class="toolbar-spacer"></div>
+          <div class="filter-status-cluster">
+            <span id="profileFilterCount" class="filter-count-pill mono">共 0 个环境</span>
+            <button type="button" class="btn btn-secondary btn-xs hidden" id="btnResetProfileFilters">↺ 重置筛选</button>
+          </div>
         </div>
 
         <div class="table-wrap">
@@ -481,6 +489,7 @@
             <tbody id="profilesTableBody"></tbody>
           </table>
         </div>
+        <div id="profilesPagination" class="pagination-bar hidden"></div>
       </section>
 
       <!-- VIEW 3: LOGIN QUEUE & NOVNC -->
@@ -1632,6 +1641,6 @@
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

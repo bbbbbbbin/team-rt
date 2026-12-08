@@ -31,6 +31,7 @@ from backend.services.profile_service import (
     get_profile_dir,
     get_profile_disk_stats,
     infer_locale_for_region,
+    invalidate_profile_disk_stats,
     probe_exit_health,
     profile_browser_manager,
     prune_all_profiles,
@@ -105,15 +106,18 @@ def list_profiles(
     search: str = Query(default=""),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    total_all = db.query(Account).count()
     q = db.query(Account)
     if role in {"owner", "member"}:
         q = q.filter(Account.role == role)
     if search.strip():
         like = f"%{search.strip().lower()}%"
-        q = q.filter(
+        q = q.outerjoin(BrowserProfile, BrowserProfile.account_id == Account.id).filter(
             (Account.email.ilike(like))
             | (Account.label.ilike(like))
             | (Account.notes.ilike(like))
+            | (BrowserProfile.profile_name.ilike(like))
+            | (BrowserProfile.last_exit_ip.ilike(like))
         )
     accounts = q.order_by(Account.role.desc(), Account.id.desc()).all()
     runtime = get_runtime_settings(db)
@@ -143,6 +147,7 @@ def list_profiles(
     total_cache_mb = round(sum(float(x.get("cache_size_mb") or 0.0) for x in items), 2)
     return {
         "profiles": items,
+        "total_count": total_all,
         "chrome_installed": bool(chrome_path),
         "chrome_path": chrome_path,
         "chromium_path": chromium_path,
@@ -586,5 +591,6 @@ async def clear_profile_cache(account_id: int, db: Session = Depends(get_db)) ->
     profile_dir = get_profile_dir(account_id)
     if profile_dir.exists():
         shutil.rmtree(profile_dir, ignore_errors=True)
+    invalidate_profile_disk_stats(account_id)
     write_log(db, "system", f"已清理浏览器环境缓存 ({acc.email})", target=acc.email)
     return {"ok": True}

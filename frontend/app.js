@@ -11,6 +11,9 @@
     teamSortBy: "default",
     teamSearch: "",
     teamCoOwnerFilter: "",
+    teamPage: 1,
+    teamPageSize: 24,
+    teamLoadSeq: 0,
     coOwnersCache: [],
     calDateMode: "expiry",
     calStatusFilter: "all",
@@ -30,15 +33,22 @@
     accountStFilter: "all",
     accountSortBy: "default",
     accountSearch: "",
+    accountPage: 1,
+    accountPageSize: 30,
+    accountCurrentPageIds: [],
     accountLoadSeq: 0,
     selectedAccountIds: new Set(),
     expandedAccountTeams: new Set(),
     exportMembersCache: [],
     exportSelectedTeamIds: new Set(),
     profiles: [],
+    profilesTotalCount: 0,
     profilesMeta: { chrome_installed: false, chrome_path: null, active_window: null },
     profileRoleFilter: "all",
     profileSearch: "",
+    profilePage: 1,
+    profilePageSize: 30,
+    profileLoadSeq: 0,
     activeTeamId: null,
     activeTeamDetail: null,
     drawerSelectedMembers: new Set(),
@@ -48,6 +58,8 @@
     vncLoaded: false,
     inviteTab: "owned",
     pollTimer: null,
+    pollInFlight: false,
+    pollTick: 0,
     authProtected: false,
     currentBuild: null,
     notifiedNewBuild: null,
@@ -79,6 +91,95 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function paginateItems(items, page, pageSize) {
+    const arr = Array.isArray(items) ? items : [];
+    const total = arr.length;
+    const size = Number(pageSize) || 0;
+    if (size <= 0 || total === 0) {
+      return {
+        page: 1,
+        pageSize: size,
+        totalPages: 1,
+        total,
+        start: total ? 1 : 0,
+        end: total,
+        slice: arr,
+      };
+    }
+    const totalPages = Math.max(1, Math.ceil(total / size));
+    const safePage = Math.min(Math.max(1, Number(page) || 1), totalPages);
+    const startIdx = (safePage - 1) * size;
+    const endIdx = Math.min(total, startIdx + size);
+    return {
+      page: safePage,
+      pageSize: size,
+      totalPages,
+      total,
+      start: startIdx + 1,
+      end: endIdx,
+      slice: arr.slice(startIdx, endIdx),
+    };
+  }
+
+  function buildPageNumbers(current, totalPages) {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const pages = [1];
+    const left = Math.max(2, current - 1);
+    const right = Math.min(totalPages - 1, current + 1);
+    if (left > 2) pages.push("...");
+    for (let p = left; p <= right; p += 1) pages.push(p);
+    if (right < totalPages - 1) pages.push("...");
+    pages.push(totalPages);
+    return pages;
+  }
+
+  function renderPaginationBar(containerId, { scope, pg, sizeOptions = [20, 30, 50, 100, 0], unit = "条" }) {
+    const el = $(containerId);
+    if (!el) return;
+    const minOpt = Math.min(...sizeOptions.filter((n) => n > 0));
+    if (!pg || pg.total === 0 || (pg.totalPages <= 1 && pg.pageSize > 0 && pg.total <= minOpt)) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.classList.remove("hidden");
+    const pageNums = buildPageNumbers(pg.page, pg.totalPages);
+    const numsHtml = pageNums.map((p) => {
+      if (p === "...") return `<span class="page-ellipsis">…</span>`;
+      return `<button type="button" class="page-btn ${p === pg.page ? "active" : ""}" data-pg-scope="${scope}" data-pg-go="${p}">${p}</button>`;
+    }).join("");
+    const optsHtml = sizeOptions.map((n) => (
+      `<option value="${n}" ${Number(pg.pageSize) === n ? "selected" : ""}>${n === 0 ? "全部" : `${n} / 页`}</option>`
+    )).join("");
+    const jumpHtml = pg.totalPages > 5
+      ? `<span class="page-jump-wrap">跳至<input type="number" class="input-compact mono page-jump-input" min="1" max="${pg.totalPages}" value="${pg.page}" data-pg-jump="${scope}" />页</span>`
+      : "";
+
+    el.innerHTML = `
+      <div class="pagination-info">
+        第 <strong class="mono">${pg.page} / ${pg.totalPages}</strong> 页 · 显示 <strong class="mono">${pg.start}–${pg.end}</strong> / 共 <strong class="mono">${pg.total}</strong> ${escapeHtml(unit)}
+      </div>
+      <div class="pagination-controls">
+        <button type="button" class="page-btn" data-pg-scope="${scope}" data-pg-go="${pg.page - 1}" ${pg.page <= 1 ? "disabled" : ""}>‹ 上一页</button>
+        ${numsHtml}
+        <button type="button" class="page-btn" data-pg-scope="${scope}" data-pg-go="${pg.page + 1}" ${pg.page >= pg.totalPages ? "disabled" : ""}>下一页 ›</button>
+        ${jumpHtml}
+        <select class="input-compact page-size-select" data-pg-size="${scope}" title="每页显示条数">${optsHtml}</select>
+      </div>
+    `;
+  }
+
+  function scrollViewTopIfNeeded(sectionId) {
+    const sec = $(sectionId);
+    if (!sec) return;
+    const rect = sec.getBoundingClientRect();
+    if (rect.top < 0) {
+      sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   }
 
   function extractWebmailUrl(notes) {
@@ -661,6 +762,9 @@
 
     $("navTeamCount").textContent = data.teams.total;
     $("navAccountCount").textContent = data.accounts.total;
+    if ($("navProfileCount") && !state.profilesTotalCount) {
+      $("navProfileCount").textContent = data.accounts.total;
+    }
     state.accountsTotalCount = data.accounts.total;
     updateAccountFilterSummary();
     $("navRtCount").textContent = data.accounts.with_rt;
@@ -765,6 +869,7 @@
     state.teamSortBy = "default";
     state.teamSearch = "";
     state.teamCoOwnerFilter = "";
+    state.teamPage = 1;
     $("teamStatusFilter")
       ?.querySelectorAll(".seg-btn")
       .forEach((b) => b.classList.toggle("active", b.dataset.teamStatus === "all"));
@@ -895,10 +1000,13 @@
   }
 
   async function loadTeams() {
-    state.teams = await api("/api/teams");
+    const seq = ++state.teamLoadSeq;
+    const data = await api("/api/teams");
+    if (seq !== state.teamLoadSeq) return;
+    state.teams = data || [];
     renderTeams();
     if (state.view === "calendar") renderCalendar();
-    populateExportTeams();
+    if (state.view === "export") populateExportTeams();
     loadCoOwners().catch(() => {});
   }
 
@@ -952,6 +1060,7 @@
     state.accountStFilter = "all";
     state.accountSortBy = "default";
     state.accountSearch = "";
+    state.accountPage = 1;
 
     $("accountRoleFilter")
       ?.querySelectorAll(".seg-btn")
@@ -967,8 +1076,13 @@
     if (reload) loadAccounts();
   }
 
-  async function loadAccounts() {
+  async function loadAccounts({ resetPage = false } = {}) {
+    if (resetPage) state.accountPage = 1;
     const seq = ++state.accountLoadSeq;
+    const countEl = $("accountFilterCount");
+    if (countEl && state.view === "accounts") {
+      countEl.textContent = "筛选加载中...";
+    }
     const params = new URLSearchParams();
     if (state.accountRoleFilter !== "all") params.set("role", state.accountRoleFilter);
     if (state.accountAuthStatusFilter !== "all") params.set("auth_status", state.accountAuthStatusFilter);
@@ -982,19 +1096,25 @@
     if (state.accountSortBy !== "default") params.set("sort_by", state.accountSortBy);
     if (state.accountSearch.trim()) params.set("search", state.accountSearch.trim());
 
-    const res = await api(`/api/accounts?${params.toString()}`, { includeMeta: true });
-    if (seq !== state.accountLoadSeq) return;
-    state.accounts = res.data || [];
-    const headerTotal = Number(res.headers.get("X-Total-Count"));
-    if (!Number.isNaN(headerTotal) && headerTotal >= 0) {
-      state.accountsTotalCount = headerTotal;
+    try {
+      const res = await api(`/api/accounts?${params.toString()}`, { includeMeta: true });
+      if (seq !== state.accountLoadSeq) return;
+      state.accounts = res.data || [];
+      const headerTotal = Number(res.headers.get("X-Total-Count"));
+      if (!Number.isNaN(headerTotal) && headerTotal >= 0) {
+        state.accountsTotalCount = headerTotal;
+      }
+      // Keep selections strictly scoped to currently visible filtered accounts
+      const visibleIds = new Set(state.accounts.map((a) => a.id));
+      for (const id of Array.from(state.selectedAccountIds)) {
+        if (!visibleIds.has(id)) state.selectedAccountIds.delete(id);
+      }
+      renderAccounts();
+    } catch (err) {
+      if (seq !== state.accountLoadSeq) return;
+      updateAccountFilterSummary();
+      toast(`加载账号列表失败: ${err.message}`, "error");
     }
-    // Keep selections strictly scoped to currently visible filtered accounts
-    const visibleIds = new Set(state.accounts.map((a) => a.id));
-    for (const id of Array.from(state.selectedAccountIds)) {
-      if (!visibleIds.has(id)) state.selectedAccountIds.delete(id);
-    }
-    renderAccounts();
   }
 
   async function loadLoginTasks() {
@@ -1023,38 +1143,107 @@
     }
   }
 
-  async function loadProfiles() {
+  function hasActiveProfileFilters() {
+    return state.profileRoleFilter !== "all" || state.profileSearch.trim() !== "";
+  }
+
+  function updateProfileFilterSummary() {
+    const active = hasActiveProfileFilters();
+    const shown = state.profiles.length;
+    const total = Math.max(shown, Number(state.profilesTotalCount) || 0);
+    const countEl = $("profileFilterCount");
+    if (countEl) {
+      countEl.textContent = active ? `显示 ${shown} / 共 ${total}` : `共 ${total} 个环境`;
+      countEl.classList.toggle("is-filtered", active);
+    }
+    const resetBtn = $("btnResetProfileFilters");
+    if (resetBtn) resetBtn.classList.toggle("hidden", !active);
+    const searchEl = $("profileSearch");
+    if (searchEl) searchEl.classList.toggle("is-filtered", state.profileSearch.trim() !== "");
+  }
+
+  function resetProfileFilters(reload = true) {
+    state.profileRoleFilter = "all";
+    state.profileSearch = "";
+    state.profilePage = 1;
+    $("profileRoleFilter")
+      ?.querySelectorAll(".seg-btn")
+      .forEach((b) => b.classList.toggle("active", b.dataset.role === "all"));
+    if ($("profileSearch")) $("profileSearch").value = "";
+    if (reload) loadProfiles({ resetPage: true });
+  }
+
+  async function loadProfiles({ resetPage = false } = {}) {
+    if (resetPage) state.profilePage = 1;
+    const seq = ++state.profileLoadSeq;
+    const countEl = $("profileFilterCount");
+    if (countEl && state.view === "profiles") {
+      countEl.textContent = "筛选加载中...";
+    }
     const params = new URLSearchParams();
     if (state.profileRoleFilter !== "all") params.set("role", state.profileRoleFilter);
     if (state.profileSearch.trim()) params.set("search", state.profileSearch.trim());
-    const data = await api(`/api/profiles?${params.toString()}`);
-    state.profiles = data.profiles || [];
-    state.profilesMeta = {
-      chrome_installed: !!data.chrome_installed,
-      chrome_path: data.chrome_path || null,
-      total_cache_mb: data.total_cache_mb,
-      active_window: data.active_window || null,
-    };
-    if ($("navProfileCount")) {
-      $("navProfileCount").textContent = state.profiles.length;
+    try {
+      const data = await api(`/api/profiles?${params.toString()}`);
+      if (seq !== state.profileLoadSeq) return;
+      state.profiles = data.profiles || [];
+      const totalCnt = Number(data.total_count);
+      state.profilesTotalCount = !Number.isNaN(totalCnt) && totalCnt >= 0 ? totalCnt : state.profiles.length;
+      state.profilesMeta = {
+        chrome_installed: !!data.chrome_installed,
+        chrome_path: data.chrome_path || null,
+        total_cache_mb: data.total_cache_mb,
+        active_window: data.active_window || null,
+      };
+      if ($("navProfileCount")) {
+        $("navProfileCount").textContent = state.profilesTotalCount;
+      }
+      renderProfiles();
+      renderActiveProfileWindowControls();
+    } catch (err) {
+      if (seq !== state.profileLoadSeq) return;
+      updateProfileFilterSummary();
+      toast(`加载浏览器环境失败: ${err.message}`, "error");
     }
-    renderProfiles();
-    renderActiveProfileWindowControls();
   }
 
   async function refreshAllData() {
-    await Promise.all([loadOverview(), loadTeams(), loadAccounts(), loadLoginTasks(), loadProfiles()]);
+    await Promise.all([loadOverview(), loadTeams(), loadAccounts(), loadLoginTasks()]);
+    if (state.view === "profiles") {
+      await loadProfiles();
+    }
+  }
+
+  async function runPollTick() {
+    if (state.pollInFlight) return;
+    if (document.hidden) return;
+    if (!$("adminGate").classList.contains("hidden")) return;
+    state.pollInFlight = true;
+    state.pollTick += 1;
+    try {
+      const hasActiveTask = !!(
+        state.loginTasksData.active_task ||
+        (state.loginTasksData.tasks || []).some((t) => t.status === "queued" || t.status === "running" || t.status === "needs_human")
+      );
+      const shouldPollTasks = state.view === "login" || hasActiveTask || state.pollTick % 3 === 0;
+      const shouldPollOverview = hasActiveTask ? (state.pollTick % 2 === 0) : (state.pollTick % 6 === 0);
+      const shouldPollProfiles = !!state.profilesMeta.active_window && (state.pollTick % 2 === 0);
+
+      const jobs = [];
+      if (shouldPollTasks) jobs.push(loadLoginTasks().catch(() => {}));
+      if (shouldPollOverview) jobs.push(loadOverview().catch(() => {}));
+      if (shouldPollProfiles) jobs.push(loadProfiles().catch(() => {}));
+      if (jobs.length) await Promise.all(jobs);
+    } finally {
+      state.pollInFlight = false;
+    }
   }
 
   function startPolling() {
     if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTick = 0;
     state.pollTimer = setInterval(() => {
-      if (!$("adminGate").classList.contains("hidden")) return;
-      loadLoginTasks().catch(() => {});
-      loadOverview().catch(() => {});
-      if (state.view === "profiles" || state.profilesMeta.active_window) {
-        loadProfiles().catch(() => {});
-      }
+      runPollTick().catch(() => {});
     }, 2500);
   }
 
@@ -1084,6 +1273,7 @@
     const grid = $("teamsGrid");
     if (!state.teams.length) {
       updateTeamFilterSummary(0);
+      renderPaginationBar("teamsPagination", { scope: "teams", pg: { total: 0 }, sizeOptions: [12, 24, 48, 96, 0], unit: "个车队" });
       grid.innerHTML = `
         <div class="empty-state">
           <h3>尚未同步任何 ChatGPT Team 车队</h3>
@@ -1097,6 +1287,7 @@
     updateTeamFilterSummary(filtered.length);
 
     if (!filtered.length) {
+      renderPaginationBar("teamsPagination", { scope: "teams", pg: { total: 0 }, sizeOptions: [12, 24, 48, 96, 0], unit: "个车队" });
       grid.innerHTML = `
         <div class="empty-state">
           <h3>当前筛选条件下暂无匹配车队</h3>
@@ -1109,8 +1300,12 @@
       return;
     }
 
+    const pg = paginateItems(filtered, state.teamPage, state.teamPageSize);
+    state.teamPage = pg.page;
+    renderPaginationBar("teamsPagination", { scope: "teams", pg, sizeOptions: [12, 24, 48, 96, 0], unit: "个车队" });
+
     const nowMs = Date.now();
-    grid.innerHTML = filtered.map((t) => {
+    grid.innerHTML = pg.slice.map((t) => {
       const total = Math.max(t.seats_entitled || 0, (t.seats_in_use || 0) + (t.pending_invites_count || 0), 1);
       const usedPct = Math.min(100, Math.round(((t.seats_in_use || 0) / total) * 100));
       const pendingPct = Math.min(100 - usedPct, Math.round(((t.pending_invites_count || 0) / total) * 100));
@@ -1229,10 +1424,12 @@
 
   function renderAccounts() {
     const body = $("accountsTableBody");
-    updateBatchBar();
     updateAccountFilterSummary();
 
     if (!state.accounts.length) {
+      state.accountCurrentPageIds = [];
+      updateBatchBar();
+      renderPaginationBar("accountsPagination", { scope: "accounts", pg: { total: 0 }, sizeOptions: [20, 30, 50, 100, 0], unit: "个账号" });
       if (hasActiveAccountFilters()) {
         body.innerHTML = `<tr><td colspan="7"><div class="empty-state">当前筛选条件下暂无匹配账号（总计 ${state.accountsTotalCount || 0} 个账号）。<div style="margin-top:10px"><button type="button" class="btn btn-secondary btn-xs" data-reset-acc-filters="1">↺ 重置筛选条件</button></div></div></td></tr>`;
       } else {
@@ -1241,7 +1438,13 @@
       return;
     }
 
-    body.innerHTML = state.accounts.map((a) => {
+    const pg = paginateItems(state.accounts, state.accountPage, state.accountPageSize);
+    state.accountPage = pg.page;
+    state.accountCurrentPageIds = pg.slice.map((a) => a.id);
+    updateBatchBar();
+    renderPaginationBar("accountsPagination", { scope: "accounts", pg, sizeOptions: [20, 30, 50, 100, 0], unit: "个账号" });
+
+    body.innerHTML = pg.slice.map((a) => {
       const checked = state.selectedAccountIds.has(a.id) ? "checked" : "";
       const rolePill = a.role === "owner"
         ? `<span class="pill pill-emerald">母号 Owner</span>`
@@ -1381,11 +1584,22 @@
     const count = state.selectedAccountIds.size;
     $("selectedAccCount").textContent = count;
     $("accountBatchBar").classList.toggle("hidden", count === 0);
+
+    const pageIds = state.accountCurrentPageIds || [];
+    const pageSelectedCount = pageIds.filter((id) => state.selectedAccountIds.has(id)).length;
     const selectAllEl = $("selectAllAccounts");
     if (selectAllEl) {
-      const total = state.accounts.length;
-      selectAllEl.checked = total > 0 && count === total;
-      selectAllEl.indeterminate = count > 0 && count < total;
+      selectAllEl.checked = pageIds.length > 0 && pageSelectedCount === pageIds.length;
+      selectAllEl.indeterminate = pageSelectedCount > 0 && pageSelectedCount < pageIds.length;
+    }
+
+    const selectAllFilteredBtn = $("btnSelectAllFilteredAccounts");
+    if (selectAllFilteredBtn) {
+      const showSelectAllFiltered = count > 0 && state.accounts.length > pageIds.length && count < state.accounts.length;
+      selectAllFilteredBtn.classList.toggle("hidden", !showSelectAllFiltered);
+      if (showSelectAllFiltered) {
+        selectAllFilteredBtn.textContent = `全选全部 ${state.accounts.length} 条`;
+      }
     }
   }
 
@@ -1431,13 +1645,23 @@
     }
 
     const body = $("profilesTableBody");
+    updateProfileFilterSummary();
     if (!body) return;
     if (!state.profiles.length) {
-      body.innerHTML = `<tr><td colspan="5"><div class="empty-state">暂无浏览器环境。先在「账号池」导入账号，系统会自动为每个账号创建独立隔离的浏览器环境。</div></td></tr>`;
+      renderPaginationBar("profilesPagination", { scope: "profiles", pg: { total: 0 }, sizeOptions: [20, 30, 50, 100, 0], unit: "个环境" });
+      if (hasActiveProfileFilters()) {
+        body.innerHTML = `<tr><td colspan="5"><div class="empty-state">当前筛选条件下暂无匹配浏览器环境（总计 ${state.profilesTotalCount || 0} 个环境）。<div style="margin-top:10px"><button type="button" class="btn btn-secondary btn-xs" data-reset-profile-filters="1">↺ 重置筛选条件</button></div></div></td></tr>`;
+      } else {
+        body.innerHTML = `<tr><td colspan="5"><div class="empty-state">暂无浏览器环境。先在「账号池」导入账号，系统会自动为每个账号创建独立隔离的浏览器环境。</div></td></tr>`;
+      }
       return;
     }
 
-    body.innerHTML = state.profiles.map((p) => {
+    const pg = paginateItems(state.profiles, state.profilePage, state.profilePageSize);
+    state.profilePage = pg.page;
+    renderPaginationBar("profilesPagination", { scope: "profiles", pg, sizeOptions: [20, 30, 50, 100, 0], unit: "个环境" });
+
+    body.innerHTML = pg.slice.map((p) => {
       const rolePill = p.account_role === "owner"
         ? `<span class="pill pill-emerald">母号</span>`
         : `<span class="pill pill-cyan">子号</span>`;
@@ -3501,33 +3725,49 @@
       const btn = e.target.closest(".seg-btn");
       if (!btn) return;
       state.teamStatusFilter = btn.dataset.teamStatus || "all";
+      state.teamPage = 1;
       $("teamStatusFilter").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
       renderTeams();
     });
     $("teamSeatsFilter")?.addEventListener("change", (e) => {
       state.teamSeatsFilter = e.target.value;
+      state.teamPage = 1;
       renderTeams();
     });
     $("teamDualOwnerFilter")?.addEventListener("change", (e) => {
       state.teamDualOwnerFilter = e.target.value;
+      state.teamPage = 1;
       renderTeams();
     });
     $("teamExpiryFilter")?.addEventListener("change", (e) => {
       state.teamExpiryFilter = e.target.value;
+      state.teamPage = 1;
       renderTeams();
     });
     $("teamSortSelect")?.addEventListener("change", (e) => {
       state.teamSortBy = e.target.value;
+      state.teamPage = 1;
       renderTeams();
     });
-    $("teamSearch")?.addEventListener("input", (e) => {
+    let teamSearchTimer = null;
+    const onTeamSearchChange = (e) => {
       state.teamSearch = e.target.value;
-      renderTeams();
-    });
-    $("teamCoOwnerFilter")?.addEventListener("input", (e) => {
+      state.teamPage = 1;
+      clearTimeout(teamSearchTimer);
+      teamSearchTimer = setTimeout(() => renderTeams(), 150);
+    };
+    $("teamSearch")?.addEventListener("input", onTeamSearchChange);
+    $("teamSearch")?.addEventListener("search", onTeamSearchChange);
+
+    let teamCoOwnerTimer = null;
+    const onTeamCoOwnerChange = (e) => {
       state.teamCoOwnerFilter = e.target.value;
-      renderTeams();
-    });
+      state.teamPage = 1;
+      clearTimeout(teamCoOwnerTimer);
+      teamCoOwnerTimer = setTimeout(() => renderTeams(), 150);
+    };
+    $("teamCoOwnerFilter")?.addEventListener("input", onTeamCoOwnerChange);
+    $("teamCoOwnerFilter")?.addEventListener("search", onTeamCoOwnerChange);
     $("btnExportFilteredTeams")?.addEventListener("click", () => {
       const matched = getFilteredTeams();
       if (!matched.length) {
@@ -3573,6 +3813,7 @@
         e.stopPropagation();
         const em = coChip.dataset.filterCoOwner || "";
         state.teamCoOwnerFilter = em;
+        state.teamPage = 1;
         if ($("teamCoOwnerFilter")) $("teamCoOwnerFilter").value = em;
         renderTeams();
         toast(`已按子所有者筛选：${em}`);
@@ -3641,63 +3882,72 @@
       if (!btn) return;
       state.accountRoleFilter = btn.dataset.role;
       $("accountRoleFilter").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
     $("accountAuthStatusFilter")?.addEventListener("change", (e) => {
       state.accountAuthStatusFilter = e.target.value;
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
     $("accountTeamFilter")?.addEventListener("change", (e) => {
       state.accountTeamFilter = e.target.value;
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
     $("accountExpiryFilter")?.addEventListener("change", (e) => {
       state.accountExpiryFilter = e.target.value;
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
     $("accountRtFilter").addEventListener("change", (e) => {
       state.accountRtFilter = e.target.value;
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
     $("accountAtFilter")?.addEventListener("change", (e) => {
       state.accountAtFilter = e.target.value;
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
     $("accountStFilter")?.addEventListener("change", (e) => {
       state.accountStFilter = e.target.value;
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
     $("accountSortSelect")?.addEventListener("change", (e) => {
       state.accountSortBy = e.target.value;
-      loadAccounts();
+      loadAccounts({ resetPage: true });
     });
 
-    $("btnResetAccountFilters")?.addEventListener("click", resetAccountFilters);
+    $("btnResetAccountFilters")?.addEventListener("click", () => resetAccountFilters(true));
 
     $("btnClearSelectedAccounts")?.addEventListener("click", () => {
       state.selectedAccountIds.clear();
       renderAccounts();
     });
 
-    let searchTimer = null;
-    $("accountSearch").addEventListener("input", (e) => {
-      state.accountSearch = e.target.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => loadAccounts(), 220);
+    $("btnSelectAllFilteredAccounts")?.addEventListener("click", () => {
+      state.accounts.forEach((a) => state.selectedAccountIds.add(a.id));
+      renderAccounts();
+      toast(`已勾选当前筛选结果中的全部 ${state.accounts.length} 个账号`);
     });
 
+    let searchTimer = null;
+    const onAccountSearchChange = (e) => {
+      state.accountSearch = e.target.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadAccounts({ resetPage: true }), 220);
+    };
+    $("accountSearch").addEventListener("input", onAccountSearchChange);
+    $("accountSearch").addEventListener("search", onAccountSearchChange);
+
     $("selectAllAccounts").addEventListener("change", (e) => {
+      const pageIds = state.accountCurrentPageIds || [];
       if (e.target.checked) {
-        state.accounts.forEach((a) => state.selectedAccountIds.add(a.id));
+        pageIds.forEach((id) => state.selectedAccountIds.add(id));
       } else {
-        state.selectedAccountIds.clear();
+        pageIds.forEach((id) => state.selectedAccountIds.delete(id));
       }
       renderAccounts();
     });
@@ -4869,14 +5119,68 @@
       if (!btn) return;
       state.profileRoleFilter = btn.dataset.role;
       $("profileRoleFilter").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      loadProfiles();
+      loadProfiles({ resetPage: true });
     });
 
     let pfSearchTimer = null;
-    $("profileSearch").addEventListener("input", (e) => {
+    const onProfileSearchChange = (e) => {
       state.profileSearch = e.target.value;
       clearTimeout(pfSearchTimer);
-      pfSearchTimer = setTimeout(() => loadProfiles(), 220);
+      pfSearchTimer = setTimeout(() => loadProfiles({ resetPage: true }), 220);
+    };
+    $("profileSearch").addEventListener("input", onProfileSearchChange);
+    $("profileSearch").addEventListener("search", onProfileSearchChange);
+
+    $("btnResetProfileFilters")?.addEventListener("click", () => resetProfileFilters(true));
+
+    // Shared Pagination Controls (Teams / Accounts / Profiles)
+    const applyPaginationAction = (scope, { page, pageSize }) => {
+      if (scope === "teams") {
+        if (pageSize !== undefined) { state.teamPageSize = pageSize; state.teamPage = 1; }
+        if (page !== undefined) state.teamPage = page;
+        renderTeams();
+        scrollViewTopIfNeeded("view-teams");
+      } else if (scope === "accounts") {
+        if (pageSize !== undefined) { state.accountPageSize = pageSize; state.accountPage = 1; }
+        if (page !== undefined) state.accountPage = page;
+        renderAccounts();
+        scrollViewTopIfNeeded("view-accounts");
+      } else if (scope === "profiles") {
+        if (pageSize !== undefined) { state.profilePageSize = pageSize; state.profilePage = 1; }
+        if (page !== undefined) state.profilePage = page;
+        renderProfiles();
+        scrollViewTopIfNeeded("view-profiles");
+      }
+    };
+
+    ["teamsPagination", "accountsPagination", "profilesPagination"].forEach((cid) => {
+      const el = $(cid);
+      if (!el) return;
+      el.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-pg-go]");
+        if (!btn || btn.disabled) return;
+        const page = Number(btn.dataset.pgGo);
+        if (!Number.isFinite(page) || page < 1) return;
+        applyPaginationAction(btn.dataset.pgScope, { page });
+      });
+      el.addEventListener("change", (e) => {
+        const sel = e.target.closest("[data-pg-size]");
+        if (sel) {
+          applyPaginationAction(sel.dataset.pgSize, { pageSize: Number(sel.value) || 0 });
+          return;
+        }
+        const jump = e.target.closest("[data-pg-jump]");
+        if (jump) {
+          const p = Math.max(1, Number(jump.value) || 1);
+          applyPaginationAction(jump.dataset.pgJump, { page: p });
+        }
+      });
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && $("adminGate").classList.contains("hidden")) {
+        runPollTick().catch(() => {});
+      }
     });
 
     $("btnRefreshProfiles").addEventListener("click", () => loadProfiles());
@@ -4945,6 +5249,10 @@
     $("btnVncCaptureProfile").addEventListener("click", captureActiveWindowSession);
 
     $("profilesTableBody").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-reset-profile-filters]")) {
+        resetProfileFilters(true);
+        return;
+      }
       const openBtn = e.target.closest("[data-open-profile]");
       if (openBtn) {
         const aid = Number(openBtn.dataset.openProfile);
