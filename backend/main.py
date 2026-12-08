@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 import re
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -48,6 +49,20 @@ def create_app() -> FastAPI:
         version="1.0.0",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def static_cache_headers(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/static/") and response.status_code == 200:
+            if request.query_params.get("v"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    # Compress JSON/JS/CSS/HTML >= 500B (~8-12x smaller on cross-border links);
+    # Starlette's GZipMiddleware skips WebSockets (noVNC /websockify) automatically.
+    app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:

@@ -2570,6 +2570,28 @@ def test_accounts_pagination_workspace_search_and_profiles_search_cache(test_cli
     assert exists2 is True and mb2 == 0.0
 
 
+def test_gzip_compression_and_versioned_static_cache_headers(test_client):
+    # Versioned static assets carry immutable 1-year Cache-Control and gzip compression
+    r_js = test_client.get("/static/app.js?v=abc1234", headers={"Accept-Encoding": "gzip"})
+    assert r_js.status_code == 200
+    assert r_js.headers.get("content-encoding") == "gzip"
+    assert "immutable" in (r_js.headers.get("cache-control") or "")
+
+    # Unversioned static asset stays no-cache
+    r_js_plain = test_client.get("/static/app.js", headers={"Accept-Encoding": "gzip"})
+    assert r_js_plain.status_code == 200
+    assert r_js_plain.headers.get("cache-control") == "no-cache"
+
+    # Large JSON API responses (>= 500B) are gzip-compressed automatically
+    for i in range(4):
+        test_client.post("/api/accounts", json={"email": f"gz-{i}@example.com", "role": "owner"})
+    r_acc = test_client.get("/api/accounts", headers={"Accept-Encoding": "gzip"})
+    assert r_acc.status_code == 200
+    assert r_acc.headers.get("content-encoding") == "gzip"
+    assert len(r_acc.json()) == 4
+
+
+
 
 
 

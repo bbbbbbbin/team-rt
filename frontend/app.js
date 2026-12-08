@@ -22,6 +22,8 @@
     calSelectedDate: null,
     calDaySearch: "",
     calInitialized: false,
+    allAccounts: [],
+    accountsLoaded: false,
     accounts: [],
     accountsTotalCount: 0,
     accountRoleFilter: "all",
@@ -41,6 +43,8 @@
     expandedAccountTeams: new Set(),
     exportMembersCache: [],
     exportSelectedTeamIds: new Set(),
+    allProfiles: [],
+    profilesLoaded: false,
     profiles: [],
     profilesTotalCount: 0,
     profilesMeta: { chrome_installed: false, chrome_path: null, active_window: null },
@@ -737,10 +741,17 @@
       populateExportMemberAccounts();
       loadCoOwners().catch(() => {});
     } else if (viewName === "profiles") {
-      loadProfiles();
+      if (state.profilesLoaded) {
+        applyProfileFilters({ resetPage: false });
+        loadProfiles({ silent: true }).catch(() => {});
+      } else {
+        loadProfiles();
+      }
     } else if (viewName === "login") {
       loadLoginTasks();
-      loadProfiles().catch(() => {});
+      if (!state.profilesLoaded || state.profilesMeta.active_window) {
+        loadProfiles({ silent: true }).catch(() => {});
+      }
     }
   }
 
@@ -1050,7 +1061,7 @@
     mark("accountSearch", state.accountSearch.trim() !== "");
   }
 
-  function resetAccountFilters(reload = true) {
+  function resetAccountFilters(rerender = true) {
     state.accountRoleFilter = "all";
     state.accountAuthStatusFilter = "all";
     state.accountTeamFilter = "all";
@@ -1073,43 +1084,149 @@
     if ($("accountStFilter")) $("accountStFilter").value = "all";
     if ($("accountSortSelect")) $("accountSortSelect").value = "default";
     if ($("accountSearch")) $("accountSearch").value = "";
-    if (reload) loadAccounts();
+    if (rerender) applyAccountFilters({ resetPage: true });
+  }
+
+  function getFilteredAccounts() {
+    const nowMs = Date.now();
+    const dayMs = 86400 * 1000;
+    const expDays = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 };
+    const roleF = state.accountRoleFilter;
+    const authF = state.accountAuthStatusFilter;
+    const teamF = state.accountTeamFilter;
+    const expF = state.accountExpiryFilter;
+    const rtF = state.accountRtFilter;
+    const atF = state.accountAtFilter;
+    const stF = state.accountStFilter;
+    const q = state.accountSearch.trim().toLowerCase();
+
+    const list = (state.allAccounts || []).filter((a) => {
+      if (roleF !== "all" && a.role !== roleF) return false;
+
+      if (authF !== "all") {
+        if (authF === "in_progress") {
+          if (a.auth_status !== "logging_in" && a.auth_status !== "needs_human") return false;
+        } else if (authF === "attention") {
+          if (!["unverified", "expired", "error", "banned"].includes(a.auth_status)) return false;
+        } else if (a.auth_status !== authF) {
+          return false;
+        }
+      }
+
+      if (rtF === "yes" && !a.has_rt) return false;
+      if (rtF === "no" && a.has_rt) return false;
+
+      if (atF === "valid" && (!a.has_at || a.at_is_expired)) return false;
+      if (atF === "expired" && (!a.has_at || !a.at_is_expired)) return false;
+      if (atF === "missing" && a.has_at) return false;
+
+      if (stF === "yes" && !a.has_st) return false;
+      if (stF === "no" && a.has_st) return false;
+
+      const ownedList = a.owned_teams || [];
+      const joinedList = a.member_of_teams || [];
+      const invitedList = a.pending_in_teams || [];
+      const hasAnyTeam = ownedList.length > 0 || joinedList.length > 0 || invitedList.length > 0;
+
+      if (teamF === "has_team" && !hasAnyTeam) return false;
+      if (teamF === "no_team" && hasAnyTeam) return false;
+      if (teamF === "owner_has_team" && !(a.role === "owner" && ownedList.length > 0)) return false;
+      if (teamF === "owner_no_team" && !(a.role === "owner" && ownedList.length === 0)) return false;
+      if (teamF === "has_banned_team" && !a.has_banned_team) return false;
+      if (teamF === "has_pending_invites" && invitedList.length === 0) return false;
+
+      const expMs = a.nearest_team_expiry ? Date.parse(a.nearest_team_expiry) : NaN;
+      if (expF === "expired") {
+        if (Number.isNaN(expMs) || expMs > nowMs) return false;
+      } else if (expDays[expF]) {
+        const cutoff = nowMs + expDays[expF] * dayMs;
+        if (Number.isNaN(expMs) || expMs > cutoff) return false;
+      } else if (expF === "none") {
+        if (!Number.isNaN(expMs)) return false;
+      }
+
+      if (q) {
+        const parts = [a.email || "", a.label || "", a.notes || "", a.chatgpt_account_id || ""];
+        for (const t of [...ownedList, ...joinedList, ...invitedList]) {
+          if (t.team_name) parts.push(t.team_name);
+          if (t.account_id) parts.push(t.account_id);
+        }
+        if (!parts.join(" ").toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
+
+    const sortBy = state.accountSortBy;
+    const parseIso = (iso) => (iso ? Date.parse(iso) : NaN);
+    if (sortBy === "team_exp_asc" || sortBy === "team_exp_desc") {
+      list.sort((a, b) => {
+        const ta = parseIso(a.nearest_team_expiry);
+        const tb = parseIso(b.nearest_team_expiry);
+        if (Number.isNaN(ta) && Number.isNaN(tb)) return b.id - a.id;
+        if (Number.isNaN(ta)) return 1;
+        if (Number.isNaN(tb)) return -1;
+        return sortBy === "team_exp_asc" ? (ta - tb || b.id - a.id) : (tb - ta || b.id - a.id);
+      });
+    } else if (sortBy === "created_desc") {
+      list.sort((a, b) => (parseIso(b.created_at) || 0) - (parseIso(a.created_at) || 0) || b.id - a.id);
+    } else if (sortBy === "refresh_desc") {
+      list.sort((a, b) => {
+        const ta = parseIso(a.last_refresh_at);
+        const tb = parseIso(b.last_refresh_at);
+        if (Number.isNaN(ta) && Number.isNaN(tb)) return b.id - a.id;
+        if (Number.isNaN(ta)) return 1;
+        if (Number.isNaN(tb)) return -1;
+        return tb - ta || b.id - a.id;
+      });
+    } else if (sortBy === "at_exp_asc") {
+      list.sort((a, b) => {
+        const ta = parseIso(a.at_expires_at);
+        const tb = parseIso(b.at_expires_at);
+        if (Number.isNaN(ta) && Number.isNaN(tb)) return b.id - a.id;
+        if (Number.isNaN(ta)) return 1;
+        if (Number.isNaN(tb)) return -1;
+        return ta - tb || b.id - a.id;
+      });
+    } else if (sortBy === "email_asc") {
+      list.sort((a, b) => (a.email || "").localeCompare(b.email || ""));
+    } else {
+      list.sort((a, b) => (b.role || "").localeCompare(a.role || "") || b.id - a.id);
+    }
+    return list;
+  }
+
+  function applyAccountFilters({ resetPage = false } = {}) {
+    if (!state.accountsLoaded) {
+      loadAccounts({ resetPage });
+      return;
+    }
+    if (resetPage) state.accountPage = 1;
+    state.accounts = getFilteredAccounts();
+    const visibleIds = new Set(state.accounts.map((a) => a.id));
+    for (const id of Array.from(state.selectedAccountIds)) {
+      if (!visibleIds.has(id)) state.selectedAccountIds.delete(id);
+    }
+    renderAccounts();
   }
 
   async function loadAccounts({ resetPage = false } = {}) {
     if (resetPage) state.accountPage = 1;
     const seq = ++state.accountLoadSeq;
     const countEl = $("accountFilterCount");
-    if (countEl && state.view === "accounts") {
-      countEl.textContent = "筛选加载中...";
+    if (countEl && state.view === "accounts" && !state.accountsLoaded) {
+      countEl.textContent = "加载中...";
     }
-    const params = new URLSearchParams();
-    if (state.accountRoleFilter !== "all") params.set("role", state.accountRoleFilter);
-    if (state.accountAuthStatusFilter !== "all") params.set("auth_status", state.accountAuthStatusFilter);
-    if (state.accountTeamFilter !== "all") params.set("team_status", state.accountTeamFilter);
-    if (state.accountExpiryFilter !== "all") params.set("expiry", state.accountExpiryFilter);
-    if (state.accountRtFilter === "yes") params.set("has_rt", "true");
-    if (state.accountRtFilter === "no") params.set("has_rt", "false");
-    if (state.accountAtFilter !== "all") params.set("at_status", state.accountAtFilter);
-    if (state.accountStFilter === "yes") params.set("has_st", "true");
-    if (state.accountStFilter === "no") params.set("has_st", "false");
-    if (state.accountSortBy !== "default") params.set("sort_by", state.accountSortBy);
-    if (state.accountSearch.trim()) params.set("search", state.accountSearch.trim());
 
     try {
-      const res = await api(`/api/accounts?${params.toString()}`, { includeMeta: true });
+      const res = await api("/api/accounts", { includeMeta: true });
       if (seq !== state.accountLoadSeq) return;
-      state.accounts = res.data || [];
+      state.allAccounts = res.data || [];
+      state.accountsLoaded = true;
       const headerTotal = Number(res.headers.get("X-Total-Count"));
-      if (!Number.isNaN(headerTotal) && headerTotal >= 0) {
-        state.accountsTotalCount = headerTotal;
-      }
-      // Keep selections strictly scoped to currently visible filtered accounts
-      const visibleIds = new Set(state.accounts.map((a) => a.id));
-      for (const id of Array.from(state.selectedAccountIds)) {
-        if (!visibleIds.has(id)) state.selectedAccountIds.delete(id);
-      }
-      renderAccounts();
+      state.accountsTotalCount = !Number.isNaN(headerTotal) && headerTotal >= 0
+        ? headerTotal
+        : state.allAccounts.length;
+      applyAccountFilters({ resetPage: false });
     } catch (err) {
       if (seq !== state.accountLoadSeq) return;
       updateAccountFilterSummary();
@@ -1162,7 +1279,7 @@
     if (searchEl) searchEl.classList.toggle("is-filtered", state.profileSearch.trim() !== "");
   }
 
-  function resetProfileFilters(reload = true) {
+  function resetProfileFilters(rerender = true) {
     state.profileRoleFilter = "all";
     state.profileSearch = "";
     state.profilePage = 1;
@@ -1170,25 +1287,46 @@
       ?.querySelectorAll(".seg-btn")
       .forEach((b) => b.classList.toggle("active", b.dataset.role === "all"));
     if ($("profileSearch")) $("profileSearch").value = "";
-    if (reload) loadProfiles({ resetPage: true });
+    if (rerender) applyProfileFilters({ resetPage: true });
   }
 
-  async function loadProfiles({ resetPage = false } = {}) {
+  function getFilteredProfiles() {
+    const roleF = state.profileRoleFilter;
+    const q = state.profileSearch.trim().toLowerCase();
+    return (state.allProfiles || []).filter((p) => {
+      if (roleF !== "all" && p.account_role !== roleF) return false;
+      if (q) {
+        const hay = `${p.email || ""} ${p.profile_name || ""} ${p.last_exit_ip || ""} ${p.notes || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function applyProfileFilters({ resetPage = false } = {}) {
+    if (!state.profilesLoaded) {
+      loadProfiles({ resetPage });
+      return;
+    }
+    if (resetPage) state.profilePage = 1;
+    state.profiles = getFilteredProfiles();
+    renderProfiles();
+  }
+
+  async function loadProfiles({ resetPage = false, silent = false } = {}) {
     if (resetPage) state.profilePage = 1;
     const seq = ++state.profileLoadSeq;
     const countEl = $("profileFilterCount");
-    if (countEl && state.view === "profiles") {
-      countEl.textContent = "筛选加载中...";
+    if (countEl && state.view === "profiles" && !silent && !state.profilesLoaded) {
+      countEl.textContent = "加载中...";
     }
-    const params = new URLSearchParams();
-    if (state.profileRoleFilter !== "all") params.set("role", state.profileRoleFilter);
-    if (state.profileSearch.trim()) params.set("search", state.profileSearch.trim());
     try {
-      const data = await api(`/api/profiles?${params.toString()}`);
+      const data = await api("/api/profiles");
       if (seq !== state.profileLoadSeq) return;
-      state.profiles = data.profiles || [];
+      state.allProfiles = data.profiles || [];
+      state.profilesLoaded = true;
       const totalCnt = Number(data.total_count);
-      state.profilesTotalCount = !Number.isNaN(totalCnt) && totalCnt >= 0 ? totalCnt : state.profiles.length;
+      state.profilesTotalCount = !Number.isNaN(totalCnt) && totalCnt >= 0 ? totalCnt : state.allProfiles.length;
       state.profilesMeta = {
         chrome_installed: !!data.chrome_installed,
         chrome_path: data.chrome_path || null,
@@ -1198,12 +1336,12 @@
       if ($("navProfileCount")) {
         $("navProfileCount").textContent = state.profilesTotalCount;
       }
-      renderProfiles();
+      applyProfileFilters({ resetPage: false });
       renderActiveProfileWindowControls();
     } catch (err) {
       if (seq !== state.profileLoadSeq) return;
       updateProfileFilterSummary();
-      toast(`加载浏览器环境失败: ${err.message}`, "error");
+      if (!silent) toast(`加载浏览器环境失败: ${err.message}`, "error");
     }
   }
 
@@ -1744,7 +1882,7 @@
   }
 
   function openProfileModal(accountId) {
-    const p = state.profiles.find((x) => x.account_id === accountId);
+    const p = (state.allProfiles.length ? state.allProfiles : state.profiles).find((x) => x.account_id === accountId);
     if (!p) return;
     $("pfAccountId").value = p.account_id;
     $("profileModalEmail").textContent = p.email;
@@ -3122,9 +3260,9 @@
     };
 
     const resolved = uniqIds.map((id) => {
-      const acc = state.accounts.find((a) => a.id === id);
+      const acc = (state.allAccounts.length ? state.allAccounts : state.accounts).find((a) => a.id === id);
       if (acc) return { id, email: acc.email, role: acc.role, has_totp: !!acc.has_totp, pending_cnt: (acc.pending_in_teams || []).length };
-      const pf = state.profiles.find((p) => p.account_id === id);
+      const pf = (state.allProfiles.length ? state.allProfiles : state.profiles).find((p) => p.account_id === id);
       if (pf) return { id, email: pf.email, role: pf.account_role, has_totp: null, pending_cnt: 0 };
       return { id, email: `账号 #${id}`, role: "", has_totp: null, pending_cnt: 0 };
     });
@@ -3201,8 +3339,7 @@
         rotateProxySession ? "已切换新 711 IP" : "",
       ].filter(Boolean).join(" · ");
       toast(`已加入登录队列（${tasks.length} 个账号${extras ? ` · ${extras}` : ""}），可前往「登录队列」查看进度与实时画面`);
-      await loadLoginTasks();
-      await loadOverview();
+      await Promise.all([loadLoginTasks(), loadOverview()]);
       return true;
     } catch (err) {
       toast(err.message, "error");
@@ -3572,7 +3709,7 @@
         state.accountAuthStatusFilter = "banned";
         if ($("accountAuthStatusFilter")) $("accountAuthStatusFilter").value = "banned";
         switchView("accounts");
-        loadAccounts();
+        applyAccountFilters({ resetPage: true });
       } else if (kind === "owners_no_team") {
         resetAccountFilters(false);
         state.accountRoleFilter = "owner";
@@ -3582,7 +3719,7 @@
           .forEach((b) => b.classList.toggle("active", b.dataset.role === "owner"));
         if ($("accountTeamFilter")) $("accountTeamFilter").value = "owner_no_team";
         switchView("accounts");
-        loadAccounts();
+        applyAccountFilters({ resetPage: true });
       } else if (kind === "banned_teams") {
         resetTeamFilters(false);
         state.teamStatusFilter = "deactivated";
@@ -3876,48 +4013,48 @@
       }
     });
 
-    // Accounts filters & batch buttons
+    // Accounts filters & batch buttons (0ms local filter on cached list)
     $("accountRoleFilter").addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
       if (!btn) return;
       state.accountRoleFilter = btn.dataset.role;
       $("accountRoleFilter").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("accountAuthStatusFilter")?.addEventListener("change", (e) => {
       state.accountAuthStatusFilter = e.target.value;
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("accountTeamFilter")?.addEventListener("change", (e) => {
       state.accountTeamFilter = e.target.value;
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("accountExpiryFilter")?.addEventListener("change", (e) => {
       state.accountExpiryFilter = e.target.value;
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("accountRtFilter").addEventListener("change", (e) => {
       state.accountRtFilter = e.target.value;
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("accountAtFilter")?.addEventListener("change", (e) => {
       state.accountAtFilter = e.target.value;
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("accountStFilter")?.addEventListener("change", (e) => {
       state.accountStFilter = e.target.value;
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("accountSortSelect")?.addEventListener("change", (e) => {
       state.accountSortBy = e.target.value;
-      loadAccounts({ resetPage: true });
+      applyAccountFilters({ resetPage: true });
     });
 
     $("btnResetAccountFilters")?.addEventListener("click", () => resetAccountFilters(true));
@@ -3937,7 +4074,7 @@
     const onAccountSearchChange = (e) => {
       state.accountSearch = e.target.value;
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => loadAccounts({ resetPage: true }), 220);
+      searchTimer = setTimeout(() => applyAccountFilters({ resetPage: true }), 120);
     };
     $("accountSearch").addEventListener("input", onAccountSearchChange);
     $("accountSearch").addEventListener("search", onAccountSearchChange);
@@ -5113,20 +5250,20 @@
       }
     });
 
-    // Browser Profiles Management events
+    // Browser Profiles Management events (0ms local filter on cached list)
     $("profileRoleFilter").addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
       if (!btn) return;
       state.profileRoleFilter = btn.dataset.role;
       $("profileRoleFilter").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      loadProfiles({ resetPage: true });
+      applyProfileFilters({ resetPage: true });
     });
 
     let pfSearchTimer = null;
     const onProfileSearchChange = (e) => {
       state.profileSearch = e.target.value;
       clearTimeout(pfSearchTimer);
-      pfSearchTimer = setTimeout(() => loadProfiles({ resetPage: true }), 220);
+      pfSearchTimer = setTimeout(() => applyProfileFilters({ resetPage: true }), 120);
     };
     $("profileSearch").addEventListener("input", onProfileSearchChange);
     $("profileSearch").addEventListener("search", onProfileSearchChange);
