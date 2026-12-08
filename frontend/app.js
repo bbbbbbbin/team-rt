@@ -630,6 +630,7 @@
     } else if (viewName === "settings") {
       loadSettings();
       loadLogs();
+      loadDbBackups().catch(() => {});
     } else if (viewName === "export") {
       populateExportTeams();
       populateExportMemberAccounts();
@@ -666,6 +667,13 @@
     $("sideFreeSeats").textContent = data.teams.seats_available;
     $("sideMemberRt").textContent = data.accounts.member_with_rt;
     $("sideActiveAt").textContent = data.accounts.active_at;
+
+    const trashBadge = $("trashCountBadge");
+    const trashCnt = Number(data.accounts?.trash || 0);
+    if (trashBadge) {
+      trashBadge.textContent = trashCnt;
+      trashBadge.classList.toggle("hidden", trashCnt <= 0);
+    }
 
     const qBadge = $("navQueueBadge");
     if (data.login_queue.active > 0) {
@@ -2746,6 +2754,79 @@
     syncDynamicProxyVisibility();
   }
 
+  async function loadDbBackups() {
+    const statusEl = $("dbBackupStatusText");
+    const listEl = $("dbBackupList");
+    if (!statusEl || !listEl) return;
+    try {
+      const data = await api("/api/settings/backups");
+      const items = data.backups || [];
+      if (!items.length) {
+        statusEl.textContent = "暂无应用内备份（可点左侧立即备份）";
+        listEl.innerHTML = "";
+        return;
+      }
+      statusEl.textContent = `共 ${items.length} 份 · 最新 ${formatTime(items[0].created_at)}`;
+      listEl.innerHTML = items.slice(0, 5).map((b) => (
+        `<div>• ${escapeHtml(b.filename)} <span class="muted">(${b.size_kb} KB · ${formatTime(b.created_at)})</span></div>`
+      )).join("");
+    } catch {
+      statusEl.textContent = "备份列表加载失败";
+    }
+  }
+
+  async function loadTrashModal() {
+    const body = $("trashListBody");
+    if (!body) return;
+    body.innerHTML = `<tr><td colspan="4" class="muted" style="text-align:center;padding:18px">加载中...</td></tr>`;
+    try {
+      const items = await api("/api/accounts/trash");
+      if ($("trashCountBadge")) {
+        $("trashCountBadge").textContent = items.length;
+        $("trashCountBadge").classList.toggle("hidden", items.length <= 0);
+      }
+      if (!items.length) {
+        body.innerHTML = `<tr><td colspan="4" class="muted" style="text-align:center;padding:24px">回收站为空（删除账号后会自动在此加密保留 30 天）</td></tr>`;
+        return;
+      }
+      body.innerHTML = items.map((t) => {
+        const rolePill = t.role === "owner"
+          ? `<span class="pill pill-emerald">母号</span>`
+          : `<span class="pill pill-cyan">子号</span>`;
+        const totpTag = t.has_totp
+          ? `<span class="pill ${t.totp_rotated ? "pill-emerald" : "pill-muted"} mono" title="2FA 指纹">${t.totp_rotated ? "🔒 已换 2FA" : "2FA"}${t.totp_preview ? ` (${escapeHtml(t.totp_preview)})` : ""}</span>`
+          : `<span class="pill pill-muted">无 2FA</span>`;
+        const recTag = t.has_recovery_codes ? `<span class="pill pill-cyan">恢复码</span>` : "";
+        const pwdTag = t.has_password ? `<span class="pill pill-muted">密码</span>` : "";
+        const tokTag = t.has_rt ? `<span class="pill pill-cyan">RT</span>` : (t.has_at ? `<span class="pill pill-emerald">AT</span>` : "");
+        return `
+          <tr>
+            <td>
+              <div class="mono text-xs" style="font-weight:600">${escapeHtml(t.email)}</div>
+              <div class="badge-row">${rolePill}${t.label ? `<span class="pill pill-muted">#${escapeHtml(t.label)}</span>` : ""}</div>
+            </td>
+            <td>
+              <div class="badge-row" style="margin-top:0">${totpTag}${recTag}${pwdTag}${tokTag}</div>
+            </td>
+            <td>
+              <div class="mono text-xs">${formatTime(t.deleted_at)}</div>
+              <div class="muted text-xs">过期清理 ${formatDateShort(t.expires_at)}</div>
+            </td>
+            <td>
+              <div class="row-actions">
+                <button class="btn btn-primary btn-xs" data-restore-trash="${t.id}" title="一键恢复该账号及加密 2FA/恢复码">↺ 一键还原</button>
+                ${t.has_totp ? `<button class="btn btn-secondary btn-xs" data-copy-trash-2fa="${t.id}" title="直接复制该条记录保存的 2FA 密钥">🔑 复制2FA</button>` : ""}
+                <button class="btn btn-danger btn-xs" data-purge-trash="${t.id}" title="彻底清除该回收站记录">彻底删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join("");
+    } catch (err) {
+      body.innerHTML = `<tr><td colspan="4" class="text-crimson" style="text-align:center;padding:18px">${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+
   async function loadLogs() {
     const cat = $("logCategoryFilter").value || "all";
     const logs = await api(`/api/logs?category=${encodeURIComponent(cat)}&limit=120`);
@@ -2920,6 +3001,9 @@
       if ($("secretTotpVal")) $("secretTotpVal").value = data.totp_secret || "";
       if ($("copySecretTotp")) $("copySecretTotp").disabled = !hasTotpSecret;
       if ($("copySecretTotpCode")) $("copySecretTotpCode").disabled = !hasTotpSecret;
+      const recCodes = Array.isArray(data.totp_recovery_codes) ? data.totp_recovery_codes.filter(Boolean) : [];
+      if ($("secretRecoveryBlock")) $("secretRecoveryBlock").classList.toggle("hidden", !recCodes.length);
+      if ($("secretRecoveryVal")) $("secretRecoveryVal").value = recCodes.join("\n");
       $("secretRtVal").value = data.refresh_token || "";
       $("secretAtVal").value = data.access_token || "";
       $("secretAtExp").textContent = data.at_expires_at ? `（截止 ${formatTime(data.at_expires_at)}）` : "";
@@ -3608,6 +3692,68 @@
       renderAccounts();
     });
 
+    $("btnOpenTrashModal")?.addEventListener("click", async () => {
+      openModal("trashModal");
+      await loadTrashModal();
+    });
+
+    $("btnEmptyTrash")?.addEventListener("click", async () => {
+      if (!confirm("确定彻底清空回收站吗？清空后已删账号的 2FA 将无法再从回收站恢复！")) return;
+      try {
+        const res = await api("/api/accounts/trash", { method: "DELETE" });
+        toast(`已清空回收站（共 ${res.deleted} 条）`);
+        await Promise.all([loadTrashModal(), loadOverview()]);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("trashListBody")?.addEventListener("click", async (e) => {
+      const restoreBtn = e.target.closest("[data-restore-trash]");
+      if (restoreBtn) {
+        const tid = Number(restoreBtn.dataset.restoreTrash);
+        restoreBtn.disabled = true;
+        try {
+          const restored = await api(`/api/accounts/trash/${tid}/restore`, { method: "POST" });
+          toast(`已恢复账号 ${restored.email}（含加密 2FA 与凭证）`);
+          await Promise.all([loadTrashModal(), refreshAllData()]);
+        } catch (err) {
+          toast(err.message, "error");
+          restoreBtn.disabled = false;
+        }
+        return;
+      }
+
+      const copyBtn = e.target.closest("[data-copy-trash-2fa]");
+      if (copyBtn) {
+        const tid = Number(copyBtn.dataset.copyTrash2fa);
+        try {
+          const sec = await api(`/api/accounts/trash/${tid}/secrets`);
+          if (sec.totp_secret) {
+            await copyText(sec.totp_secret, `${sec.email} 的 2FA 密钥`);
+          } else {
+            toast("该记录不含 2FA 密钥", "amber");
+          }
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const purgeBtn = e.target.closest("[data-purge-trash]");
+      if (purgeBtn) {
+        const tid = Number(purgeBtn.dataset.purgeTrash);
+        if (!confirm("确定从回收站彻底删除这条记录吗？删除后将无法恢复！")) return;
+        try {
+          await api(`/api/accounts/trash/${tid}`, { method: "DELETE" });
+          toast("已从回收站彻底删除");
+          await Promise.all([loadTrashModal(), loadOverview()]);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+
     $("btnBatchImport").addEventListener("click", () => {
       $("biRole").value = state.accountRoleFilter === "owner" ? "owner" : "member";
       $("biRawText").value = "";
@@ -3698,12 +3844,12 @@
     $("btnBatchDelete").addEventListener("click", async () => {
       const ids = Array.from(state.selectedAccountIds);
       if (!ids.length) return;
-      if (!confirm(`确定删除选中的 ${ids.length} 个账号及其关联缓存吗？`)) return;
+      if (!confirm(`确定删除选中的 ${ids.length} 个账号吗？（账密与 2FA 将自动加密归档至「回收站」保留 30 天，可随时一键还原）`)) return;
       try {
         await api("/api/accounts/batch-delete", { method: "POST", body: ids });
         state.selectedAccountIds.clear();
         $("selectAllAccounts").checked = false;
-        toast(`已删除 ${ids.length} 个账号`);
+        toast(`已删除 ${ids.length} 个账号（已归档至回收站保留 30 天）`);
         await refreshAllData();
       } catch (err) {
         toast(err.message, "error");
@@ -3874,10 +4020,10 @@
       if (delBtn) {
         const id = Number(delBtn.dataset.deleteAcc);
         const acc = state.accounts.find((x) => x.id === id);
-        if (!confirm(`确定删除账号 ${acc ? acc.email : id} 吗？`)) return;
+        if (!confirm(`确定删除账号 ${acc ? acc.email : id} 吗？（账密与 2FA 将自动归档至「回收站」保留 30 天，可随时还原）`)) return;
         try {
           await api(`/api/accounts/${id}`, { method: "DELETE" });
-          toast("账号已删除");
+          toast("账号已删除并归档至回收站（保留 30 天）");
           await refreshAllData();
         } catch (err) {
           toast(err.message, "error");
@@ -3993,6 +4139,9 @@
     // Secrets copy buttons
     if ($("copySecretTotp")) {
       $("copySecretTotp").addEventListener("click", () => copyText($("secretTotpVal").value, "2FA 密钥"));
+    }
+    if ($("copySecretRecovery")) {
+      $("copySecretRecovery").addEventListener("click", () => copyText($("secretRecoveryVal").value, "2FA 恢复码"));
     }
     if ($("copySecretTotpCode")) {
       $("copySecretTotpCode").addEventListener("click", async () => {
@@ -4648,6 +4797,23 @@
         await Promise.all([loadLoginTasks(), loadAccounts()]);
       } catch (err) {
         toast(err.message, "error");
+      }
+    });
+
+    $("btnRunDbBackupNow")?.addEventListener("click", async () => {
+      const btn = $("btnRunDbBackupNow");
+      btn.disabled = true;
+      const orig = btn.textContent;
+      btn.textContent = "备份中...";
+      try {
+        const res = await api("/api/settings/backups/run", { method: "POST" });
+        toast(`数据库热备份完成：${res.backup.filename} (${res.backup.size_kb} KB)`);
+        await Promise.all([loadDbBackups(), loadLogs()]);
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
       }
     });
 

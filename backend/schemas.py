@@ -108,6 +108,7 @@ class AccountSecretsOut(BaseModel):
     email: str
     role: str
     totp_secret: str | None = None
+    totp_recovery_codes: list[str] = Field(default_factory=list)
     access_token: str | None = None
     refresh_token: str | None = None
     session_token: str | None = None
@@ -117,6 +118,36 @@ class AccountSecretsOut(BaseModel):
     plan_type: str | None = None
     at_expires_at: str | None = None
     cpa_json: dict[str, Any]
+
+
+class DeletedAccountOut(BaseModel):
+    id: int
+    original_account_id: int | None = None
+    email: str
+    role: str
+    label: str | None = None
+    has_password: bool = False
+    has_totp: bool = False
+    totp_rotated: bool = False
+    totp_rotated_at: str | None = None
+    totp_preview: str | None = None
+    has_recovery_codes: bool = False
+    has_rt: bool = False
+    has_at: bool = False
+    deleted_reason: str | None = None
+    deleted_at: str
+    expires_at: str
+
+
+class DeletedAccountSecretsOut(BaseModel):
+    id: int
+    email: str
+    role: str
+    password: str | None = None
+    totp_secret: str | None = None
+    totp_recovery_codes: list[str] = Field(default_factory=list)
+    totp_rotated: bool = False
+    deleted_at: str
 
 
 class AccountInviteCheckOut(BaseModel):

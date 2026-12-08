@@ -25,7 +25,7 @@ from backend.crypto import (
     utcnow,
 )
 from backend.database import SessionLocal, get_db
-from backend.models import Account, BrowserProfile, Team, TeamInvite, TeamMember
+from backend.models import Account, BrowserProfile, DeletedAccount, Team, TeamInvite, TeamMember
 from backend.routers.auth import require_admin
 from backend.schemas import (
     AccountCreate,
@@ -37,6 +37,8 @@ from backend.schemas import (
     ActionItemResult,
     BatchImportRequest,
     BatchImportResponse,
+    DeletedAccountOut,
+    DeletedAccountSecretsOut,
     ManualOAuthCompleteRequest,
     ManualOAuthStartOut,
     TokenImportRequest,
@@ -558,6 +560,209 @@ def batch_import_accounts(payload: BatchImportRequest, db: Session = Depends(get
     )
 
 
+_TRASH_RETENTION_DAYS = 30
+
+
+def _decrypt_recovery_codes(enc_val: str | None) -> list[str]:
+    if not enc_val:
+        return []
+    plain = get_crypto().decrypt(enc_val)
+    if not plain:
+        return []
+    return [ln.strip() for ln in plain.splitlines() if ln.strip()]
+
+
+def _prune_expired_trash(db: Session) -> int:
+    cutoff = utcnow() - timedelta(days=_TRASH_RETENTION_DAYS)
+    purged = db.query(DeletedAccount).filter(DeletedAccount.deleted_at < cutoff).delete(synchronize_session=False)
+    if purged:
+        db.commit()
+    return int(purged)
+
+
+def _archive_deleted_account(db: Session, acc: Account, *, reason: str) -> DeletedAccount:
+    snap = DeletedAccount(
+        original_account_id=acc.id,
+        email=acc.email,
+        role=acc.role,
+        label=acc.label,
+        notes=acc.notes,
+        password_enc=acc.password_enc,
+        totp_secret_enc=acc.totp_secret_enc,
+        totp_rotated_at=acc.totp_rotated_at,
+        totp_recovery_codes_enc=acc.totp_recovery_codes_enc,
+        proxy_url=acc.proxy_url,
+        access_token_enc=acc.access_token_enc,
+        refresh_token_enc=acc.refresh_token_enc,
+        session_token_enc=acc.session_token_enc,
+        id_token_enc=acc.id_token_enc,
+        oai_device_id=acc.oai_device_id,
+        client_id=acc.client_id,
+        chatgpt_user_id=acc.chatgpt_user_id,
+        chatgpt_account_id=acc.chatgpt_account_id,
+        plan_type=acc.plan_type,
+        deleted_reason=reason,
+        deleted_at=utcnow(),
+    )
+    db.add(snap)
+    return snap
+
+
+def _serialize_deleted_account(item: DeletedAccount) -> DeletedAccountOut:
+    crypto = get_crypto()
+    totp_plain = crypto.decrypt(item.totp_secret_enc) if item.totp_secret_enc else None
+    expires_dt = item.deleted_at + timedelta(days=_TRASH_RETENTION_DAYS)
+    return DeletedAccountOut(
+        id=item.id,
+        original_account_id=item.original_account_id,
+        email=item.email,
+        role=item.role,
+        label=item.label,
+        has_password=bool(item.password_enc),
+        has_totp=bool(item.totp_secret_enc),
+        totp_rotated=bool(item.totp_rotated_at is not None and item.totp_secret_enc),
+        totp_rotated_at=dt_to_iso(item.totp_rotated_at),
+        totp_preview=mask_secret(totp_plain, head=4, tail=4) if totp_plain else None,
+        has_recovery_codes=bool(item.totp_recovery_codes_enc),
+        has_rt=bool(item.refresh_token_enc),
+        has_at=bool(item.access_token_enc),
+        deleted_reason=item.deleted_reason,
+        deleted_at=dt_to_iso(item.deleted_at) or "",
+        expires_at=dt_to_iso(expires_dt) or "",
+    )
+
+
+@router.get("/trash", response_model=list[DeletedAccountOut])
+def list_deleted_accounts(db: Session = Depends(get_db)) -> list[DeletedAccountOut]:
+    _prune_expired_trash(db)
+    rows = db.query(DeletedAccount).order_by(DeletedAccount.deleted_at.desc(), DeletedAccount.id.desc()).all()
+    return [_serialize_deleted_account(r) for r in rows]
+
+
+@router.get("/trash/{trash_id}/secrets", response_model=DeletedAccountSecretsOut)
+def get_deleted_account_secrets(trash_id: int, db: Session = Depends(get_db)) -> DeletedAccountSecretsOut:
+    item = db.get(DeletedAccount, trash_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="回收站记录不存在")
+    crypto = get_crypto()
+    return DeletedAccountSecretsOut(
+        id=item.id,
+        email=item.email,
+        role=item.role,
+        password=crypto.decrypt(item.password_enc),
+        totp_secret=crypto.decrypt(item.totp_secret_enc),
+        totp_recovery_codes=_decrypt_recovery_codes(item.totp_recovery_codes_enc),
+        totp_rotated=bool(item.totp_rotated_at is not None and item.totp_secret_enc),
+        deleted_at=dt_to_iso(item.deleted_at) or "",
+    )
+
+
+@router.post("/trash/{trash_id}/restore", response_model=AccountOut)
+def restore_deleted_account(trash_id: int, db: Session = Depends(get_db)) -> AccountOut:
+    item = db.get(DeletedAccount, trash_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="回收站记录不存在")
+    runtime = get_runtime_settings(db)
+    existing = db.query(Account).filter(Account.email == item.email.strip().lower()).first()
+    merged = False
+    if existing is not None:
+        # Even if user re-imported the email with stale 2FA after mis-delete, rescue archived 2FA & recovery codes!
+        acc = existing
+        merged = True
+        if item.totp_secret_enc and (item.totp_rotated_at is not None or not acc.totp_secret_enc):
+            acc.totp_secret_enc = item.totp_secret_enc
+            if item.totp_rotated_at is not None:
+                acc.totp_rotated_at = item.totp_rotated_at
+        if item.totp_recovery_codes_enc:
+            acc.totp_recovery_codes_enc = item.totp_recovery_codes_enc
+        if item.password_enc and not acc.password_enc:
+            acc.password_enc = item.password_enc
+        if item.refresh_token_enc and not acc.refresh_token_enc:
+            acc.refresh_token_enc = item.refresh_token_enc
+        if item.access_token_enc and not acc.access_token_enc:
+            acc.access_token_enc = item.access_token_enc
+        if item.session_token_enc and not acc.session_token_enc:
+            acc.session_token_enc = item.session_token_enc
+        if item.id_token_enc and not acc.id_token_enc:
+            acc.id_token_enc = item.id_token_enc
+        if item.oai_device_id and not acc.oai_device_id:
+            acc.oai_device_id = item.oai_device_id
+        if item.notes and not acc.notes:
+            acc.notes = item.notes
+        if item.label and not acc.label:
+            acc.label = item.label
+        acc.updated_at = utcnow()
+    else:
+        acc = Account(
+            email=item.email.strip().lower(),
+            role=item.role or "member",
+            label=item.label,
+            notes=item.notes,
+            password_enc=item.password_enc,
+            totp_secret_enc=item.totp_secret_enc,
+            totp_rotated_at=item.totp_rotated_at,
+            totp_recovery_codes_enc=item.totp_recovery_codes_enc,
+            proxy_url=item.proxy_url,
+            access_token_enc=item.access_token_enc,
+            refresh_token_enc=item.refresh_token_enc,
+            session_token_enc=item.session_token_enc,
+            id_token_enc=item.id_token_enc,
+            oai_device_id=item.oai_device_id,
+            client_id=item.client_id or runtime.oauth_client_id,
+            chatgpt_user_id=item.chatgpt_user_id,
+            chatgpt_account_id=item.chatgpt_account_id,
+            plan_type=item.plan_type,
+            auth_status="active" if (item.access_token_enc or item.refresh_token_enc or item.session_token_enc) else "unverified",
+        )
+        db.add(acc)
+        db.flush()
+
+    db.delete(item)
+    db.commit()
+    db.refresh(acc)
+    verb = "合并还原回收站 2FA/凭证到已有账号" if merged else "从回收站恢复账号"
+    write_log(db, "system", f"{verb}: {acc.email}", target=acc.email)
+    member_map, invite_map, owned_teams_map, owned_raw, member_raw, invite_raw = _build_team_lookup_maps(db)
+    return _serialize_account(
+        acc,
+        effective_proxy=resolve_effective_proxy(db, acc),
+        member_map=member_map,
+        invite_map=invite_map,
+        owned_teams_map=owned_teams_map,
+        nearest_expiry_dt=_account_nearest_expiry_dt(
+            acc,
+            owned_teams_raw=owned_raw,
+            member_teams_raw=member_raw,
+            invite_teams_raw=invite_raw,
+        ),
+        has_banned_team=any(
+            (t.subscription_status or "").lower() in {"deactivated", "banned"}
+            for t in (*owned_raw.get(acc.id, []), *member_raw.get(acc.email.lower(), []))
+        ),
+    )
+
+
+@router.delete("/trash/{trash_id}")
+def purge_deleted_account(trash_id: int, db: Session = Depends(get_db)) -> dict[str, bool]:
+    item = db.get(DeletedAccount, trash_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="回收站记录不存在")
+    em = item.email
+    db.delete(item)
+    db.commit()
+    write_log(db, "system", f"从回收站彻底删除账号记录: {em}", target=em)
+    return {"ok": True}
+
+
+@router.delete("/trash")
+def clear_trash(db: Session = Depends(get_db)) -> dict[str, int]:
+    deleted = db.query(DeletedAccount).delete(synchronize_session=False)
+    db.commit()
+    if deleted:
+        write_log(db, "system", f"清空账号回收站（共 {deleted} 条记录）")
+    return {"deleted": int(deleted)}
+
+
 @router.patch("/{account_id}", response_model=AccountOut)
 def update_account(account_id: int, payload: AccountUpdate, db: Session = Depends(get_db)) -> AccountOut:
     acc = db.get(Account, account_id)
@@ -627,10 +832,11 @@ async def delete_account(account_id: int, db: Session = Depends(get_db)) -> dict
     email = acc.email
     login_queue.cancel_tasks_for_account(acc.id)
     await profile_browser_manager.close_active(only_account_id=acc.id)
+    _archive_deleted_account(db, acc, reason="manual_delete")
     db.delete(acc)
     db.commit()
     _remove_account_profile_dir(account_id)
-    write_log(db, "system", f"删除账号: {email}", target=email)
+    write_log(db, "system", f"删除账号（已归档回收站保留 30 天）: {email}", target=email)
     return {"ok": True}
 
 
@@ -643,12 +849,13 @@ async def batch_delete_accounts(account_ids: list[int], db: Session = Depends(ge
     for acc in targets:
         login_queue.cancel_tasks_for_account(acc.id)
         await profile_browser_manager.close_active(only_account_id=acc.id)
+        _archive_deleted_account(db, acc, reason="batch_delete")
         deleted_ids.append(acc.id)
         db.delete(acc)
     db.commit()
     for aid in deleted_ids:
         _remove_account_profile_dir(aid)
-    write_log(db, "system", f"批量删除 {len(deleted_ids)} 个账号")
+    write_log(db, "system", f"批量删除 {len(deleted_ids)} 个账号（已归档回收站保留 30 天）")
     return {"deleted": len(deleted_ids)}
 
 
@@ -734,6 +941,7 @@ def get_account_secrets(account_id: int, db: Session = Depends(get_db)) -> Accou
         email=acc.email,
         role=acc.role,
         totp_secret=crypto.decrypt(acc.totp_secret_enc),
+        totp_recovery_codes=_decrypt_recovery_codes(acc.totp_recovery_codes_enc),
         access_token=crypto.decrypt(acc.access_token_enc),
         refresh_token=crypto.decrypt(acc.refresh_token_enc),
         session_token=crypto.decrypt(acc.session_token_enc),

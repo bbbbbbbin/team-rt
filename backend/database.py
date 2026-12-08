@@ -98,9 +98,18 @@ def _ensure_schema_compat() -> None:
                     conn.execute(text(f"ALTER TABLE teams ADD COLUMN {col} {sql_type}"))
     if "accounts" in tables:
         acc_cols = {c["name"] for c in insp.get_columns("accounts")}
-        if "totp_rotated_at" not in acc_cols:
+        missing_acc_cols = [
+            (col, sql_type)
+            for col, sql_type in (
+                ("totp_rotated_at", "DATETIME"),
+                ("totp_recovery_codes_enc", "TEXT"),
+            )
+            if col not in acc_cols
+        ]
+        if missing_acc_cols:
             with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE accounts ADD COLUMN totp_rotated_at DATETIME"))
+                for col, sql_type in missing_acc_cols:
+                    conn.execute(text(f"ALTER TABLE accounts ADD COLUMN {col} {sql_type}"))
         if "login_tasks" in tables or "operation_logs" in tables:
             with engine.begin() as conn:
                 if "login_tasks" in tables:

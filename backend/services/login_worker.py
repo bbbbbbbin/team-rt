@@ -1527,6 +1527,7 @@ class LoginQueueManager:
                                     rot_res.new_secret,
                                     fresh_session=rot_res.fresh_session,
                                     had_existing=(rot_res.status == "rotated"),
+                                    recovery_codes=rot_res.recovery_codes,
                                 )
                             finally:
                                 db.close()

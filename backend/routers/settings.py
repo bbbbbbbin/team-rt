@@ -12,9 +12,10 @@ from sqlalchemy.orm import Session
 
 from backend.crypto import dt_to_iso, utcnow
 from backend.database import get_db
-from backend.models import Account, LoginTask, OperationLog, Team, TeamMember
+from backend.models import Account, DeletedAccount, LoginTask, OperationLog, Team, TeamMember
 from backend.routers.auth import require_admin
 from backend.schemas import OperationLogOut, ProxyTestRequest, SettingsPayload
+from backend.services.backup_service import create_sqlite_backup, default_backup_dir, list_backups
 from backend.services.scheduler import refresh_scheduler
 from backend.services.settings_service import (
     get_runtime_settings,
@@ -76,6 +77,7 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 
     active_tasks = db.query(LoginTask).filter(LoginTask.status.in_(["queued", "running", "needs_human"])).count()
     needs_human = db.query(LoginTask).filter(LoginTask.status == "needs_human").count()
+    trash_count = db.query(DeletedAccount).count()
 
     return {
         "accounts": {
@@ -87,6 +89,7 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             "with_rt": with_rt,
             "member_with_rt": member_with_rt,
             "active_at": active_at,
+            "trash": trash_count,
         },
         "teams": {
             "total": len(teams),
@@ -118,6 +121,29 @@ def update_settings(payload: SettingsPayload, db: Session = Depends(get_db)) -> 
     refresh_scheduler.reconfigure()
     write_log(db, "system", "已更新系统代理与定时刷新设置")
     return saved
+
+
+@router.get("/settings/backups")
+def get_db_backups() -> dict[str, Any]:
+    return {
+        "backup_dir": str(default_backup_dir()),
+        "backups": list_backups(),
+    }
+
+
+@router.post("/settings/backups/run")
+async def run_db_backup_now(db: Session = Depends(get_db)) -> dict[str, Any]:
+    res = await asyncio.to_thread(create_sqlite_backup, keep=14, compress=True)
+    write_log(
+        db,
+        "system",
+        f"手动数据库热备份完成：{res['filename']} ({res['size_kb']} KB，保留 {res['retained_count']} 份)",
+    )
+    return {
+        "ok": True,
+        "backup": res,
+        "backups": list_backups(),
+    }
 
 
 @router.post("/settings/test-proxy")

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import re
@@ -33,6 +33,15 @@ class TotpRotationResult:
     remote_mfa_disabled: bool = False
     fresh_session: dict[str, Any] | None = None
     recovery_codes_count: int = 0
+    recovery_codes: list[str] = field(default_factory=list)
+
+
+def _extract_recovery_codes(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    return []
 
 
 _SAFE_TRACE_QUERY_KEYS = ("action", "factor", "factor_type", "reauth", "connection", "max_age")
@@ -145,6 +154,7 @@ def save_rotated_totp_secret(
     *,
     fresh_session: dict[str, Any] | None = None,
     had_existing: bool = True,
+    recovery_codes: list[str] | None = None,
 ) -> str:
     """
     Atomically validate and overwrite Account.totp_secret_enc AFTER remote activation succeeds.
@@ -166,6 +176,9 @@ def save_rotated_totp_secret(
     now = utcnow()
     acc.totp_secret_enc = crypto.encrypt(cleaned)
     acc.totp_rotated_at = now
+    cleaned_codes = _extract_recovery_codes(recovery_codes)
+    if cleaned_codes:
+        acc.totp_recovery_codes_enc = crypto.encrypt("\n".join(cleaned_codes))
     acc.updated_at = now
 
     if isinstance(fresh_session, dict) and (
@@ -211,6 +224,7 @@ def clear_stale_totp_secret_after_remote_disable(
         return
     acc.totp_secret_enc = None
     acc.totp_rotated_at = None
+    acc.totp_recovery_codes_enc = None
     acc.last_error = reason
     acc.updated_at = utcnow()
     db.commit()
@@ -1047,11 +1061,10 @@ async def rotate_account_2fa(
                 if isinstance(data, dict) and data.get("success") is not False:
                     if observed.get("enroll_secret"):
                         observed["activated_secret"] = observed["enroll_secret"]
-                    codes = data.get("recovery_codes") or data.get("recovery_code")
-                    if isinstance(codes, list):
+                    codes = _extract_recovery_codes(data.get("recovery_codes") or data.get("recovery_code"))
+                    if codes:
+                        observed["recovery_codes"] = codes
                         observed["recovery_codes_count"] = len(codes)
-                    elif isinstance(codes, str) and codes.strip():
-                        observed["recovery_codes_count"] = 1
         except Exception:
             pass
 
@@ -1404,6 +1417,7 @@ async def rotate_account_2fa(
                     message="已捕获新 2FA 激活并覆盖账号密钥",
                     fresh_session=session_bundle,
                     recovery_codes_count=int(observed.get("recovery_codes_count") or 0),
+                    recovery_codes=list(observed.get("recovery_codes") or []),
                 )
 
             if cancel_event.is_set():
@@ -1466,6 +1480,7 @@ async def rotate_account_2fa(
                     message="新 2FA 已激活并覆盖账号密钥",
                     fresh_session=session_bundle,
                     recovery_codes_count=int(observed.get("recovery_codes_count") or 0),
+                    recovery_codes=list(observed.get("recovery_codes") or []),
                 )
 
             enroll_res = await enroll_totp_api(page, access_token, device_id)
@@ -1487,8 +1502,8 @@ async def rotate_account_2fa(
                 act_res = await activate_totp_api(page, access_token, device_id, new_secret, session_id)
                 act_data = act_res.get("data") if isinstance(act_res.get("data"), dict) else {}
                 if act_res.get("status") == 200 and act_data.get("success") is not False:
-                    codes = act_data.get("recovery_codes") or act_data.get("recovery_code")
-                    rec_cnt = len(codes) if isinstance(codes, list) else (1 if isinstance(codes, str) and codes.strip() else 0)
+                    rec_list = _extract_recovery_codes(act_data.get("recovery_codes") or act_data.get("recovery_code"))
+                    rec_cnt = len(rec_list)
                     # Best-effort refresh session after activation
                     final_sess = await worker_cls._try_capture_web_session(page, context)
                     if final_sess and final_sess.get("access_token"):
@@ -1500,6 +1515,7 @@ async def rotate_account_2fa(
                         message="2FA 更换并验证激活成功" if had_existing_totp else "2FA 新绑定并验证激活成功",
                         fresh_session=session_bundle,
                         recovery_codes_count=rec_cnt,
+                        recovery_codes=rec_list,
                     )
 
                 last_enroll_err = f"激活新 2FA 失败（HTTP {act_res.get('status')}）：{str(act_res.get('text') or '')[:180]}"

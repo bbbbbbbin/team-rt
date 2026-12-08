@@ -309,6 +309,7 @@
             <p class="muted">统一托管邮箱、密码、2FA 密钥、独立代理及 AT/RT/ST，支持一键浏览器登录、静默续期与快捷复制。</p>
           </div>
           <div class="header-actions">
+            <button class="btn btn-ghost" id="btnOpenTrashModal" title="查看最近 30 天误删的账号与 2FA，支持一键还原">🗑 回收站 <span class="pill pill-amber mono hidden" id="trashCountBadge">0</span></button>
             <button class="btn btn-secondary" id="btnRefreshAllTokens">↻ 静默刷新全部 AT</button>
             <button class="btn btn-secondary" id="btnAddAccount">+ 新增单账号</button>
             <button class="btn btn-primary" id="btnBatchImport">+ 批量导入账号</button>
@@ -875,6 +876,17 @@
               <span>自定义 noVNC 地址（留空自动走同源加密代理 <code>/novnc/</code>，Linux 服务器只需开放 18765 端口）</span>
               <input type="text" id="setNovncUrl" placeholder="留空推荐：自动走 /novnc/ 同源鉴权代理" />
             </label>
+
+            <hr class="divider" />
+            <h3>数据库自动热备份（防误删兜底）</h3>
+            <p class="muted text-xs" style="margin:0">
+              系统每 24 小时自动执行 SQLite 在线热备份并压缩保留最近 14 份（同步保留加密密钥）；删除账号也会先加密归档到回收站保留 30 天。
+            </p>
+            <div class="proxy-test-row">
+              <button type="button" class="btn btn-secondary" id="btnRunDbBackupNow">💾 立即备份数据库</button>
+              <span class="muted text-xs mono" id="dbBackupStatusText">加载中...</span>
+            </div>
+            <div id="dbBackupList" class="muted text-xs mono" style="display:flex;flex-direction:column;gap:4px"></div>
           </form>
 
           <div class="panel logs-panel">
@@ -1201,6 +1213,13 @@
             </div>
           </div>
           <input type="text" id="secretTotpVal" class="mono input-readonly" readonly placeholder="未配置 2FA 密钥" />
+        </div>
+        <div class="secret-block hidden" id="secretRecoveryBlock">
+          <div class="secret-label-row">
+            <span>2FA 恢复码 (OpenAI Recovery Codes)</span>
+            <button class="btn btn-secondary btn-xs" id="copySecretRecovery">复制恢复码</button>
+          </div>
+          <textarea id="secretRecoveryVal" class="code-area" rows="2" readonly placeholder="线上更换 2FA 后自动加密存档"></textarea>
         </div>
         <div class="secret-block">
           <div class="secret-label-row">
@@ -1572,6 +1591,35 @@
           <button type="submit" class="btn btn-primary" id="btnConfirmLoginOpt">▶ 开始登录</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ACCOUNT TRASH (30-DAY RECOVERY ARCHIVE) -->
+  <div id="trashModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <div>
+          <h3>🗑 账号回收站（30 天加密归档）</h3>
+          <div class="muted text-xs" id="trashModalSub" style="margin-top:2px">误删的账号与 2FA 密钥会保留 30 天，支持一键还原（含自动救回已换 2FA）或直接复制 2FA。</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button type="button" class="btn btn-danger btn-xs" id="btnEmptyTrash">清空回收站</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="trashModal">✕</button>
+        </div>
+      </div>
+      <div class="table-wrap compact" style="max-height:460px;overflow-y:auto">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>邮箱 / 角色</th>
+              <th>保留凭证（2FA / 密码 / Token）</th>
+              <th>删除时间 / 过期清理</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="trashListBody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 

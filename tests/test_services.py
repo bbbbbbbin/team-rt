@@ -1365,6 +1365,52 @@ def test_schema_compat_backfills_totp_rotated_at(tmp_path):
     assert rows["unrotated@example.com"] is None
 
 
+def test_backup_service_online_backup_compression_and_pruning(tmp_path):
+    import gzip
+    import sqlite3
+    import time
+    from backend.services.backup_service import create_sqlite_backup, list_backups
+
+    src_dir = tmp_path / "data"
+    src_dir.mkdir()
+    src_db = src_dir / "team_rt.db"
+    (src_dir / ".secret_key").write_text("dummy-fernet-key-for-backup-test", encoding="utf-8")
+
+    conn = sqlite3.connect(src_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("CREATE TABLE demo (id INTEGER PRIMARY KEY, val TEXT)")
+        conn.execute("INSERT INTO demo VALUES (1, 'hello-backup')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    bak_dir = tmp_path / "backups"
+    b1 = create_sqlite_backup(backup_dir=bak_dir, db_path=src_db, keep=2, compress=True)
+    time.sleep(0.05)
+    b2 = create_sqlite_backup(backup_dir=bak_dir, db_path=src_db, keep=2, compress=True)
+    time.sleep(0.05)
+    b3 = create_sqlite_backup(backup_dir=bak_dir, db_path=src_db, keep=2, compress=True)
+
+    assert b1["secret_key_backed_up"] is True
+    assert (bak_dir / ".secret_key").read_text(encoding="utf-8") == "dummy-fernet-key-for-backup-test"
+    assert b3["retained_count"] == 2
+    assert b3["pruned_count"] == 1
+    listed = list_backups(bak_dir)
+    assert len(listed) == 2
+
+    # Verify latest compressed backup decompresses to a valid intact SQLite DB
+    restored_db = tmp_path / "restored.db"
+    with gzip.open(bak_dir / listed[0]["filename"], "rb") as gz:
+        restored_db.write_bytes(gz.read())
+    rconn = sqlite3.connect(restored_db)
+    try:
+        assert rconn.execute("SELECT val FROM demo WHERE id=1").fetchone() == ("hello-backup",)
+    finally:
+        rconn.close()
+
+
+
 
 
 

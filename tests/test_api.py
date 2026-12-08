@@ -2113,6 +2113,113 @@ def test_batch_import_protects_rotated_2fa_and_patch_requires_force(test_client)
     assert test_client.get(f"/api/accounts/{rot_id}/secrets").json()["totp_secret"] == other_secret
 
 
+def test_account_trash_archive_restore_merge_recovery_codes_and_backup_api(test_client):
+    import gzip
+    import sqlite3
+    from pathlib import Path
+    from backend.database import SessionLocal
+    from backend.services.totp_rotation import save_rotated_totp_secret
+
+    old_sec = "JBSWY3DPEHPK3PXP"
+    new_sec = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+
+    r_imp = test_client.post(
+        "/api/accounts/batch-import",
+        json={
+            "role": "owner",
+            "raw_text": (
+                f"trash-o1@example.com----PwdOne1----{old_sec}\n"
+                f"trash-o2@example.com----PwdTwo2----{old_sec}"
+            ),
+        },
+    )
+    assert r_imp.status_code == 200
+    id1, id2 = r_imp.json()["account_ids"]
+
+    # Rotate 2FA on id1 with recovery codes saved
+    db = SessionLocal()
+    try:
+        save_rotated_totp_secret(
+            db,
+            id1,
+            new_sec,
+            had_existing=True,
+            recovery_codes=["REC-AAA-111", "REC-BBB-222"],
+        )
+    finally:
+        db.close()
+
+    sec1 = test_client.get(f"/api/accounts/{id1}/secrets").json()
+    assert sec1["totp_secret"] == new_sec
+    assert sec1["totp_recovery_codes"] == ["REC-AAA-111", "REC-BBB-222"]
+
+    # Delete id1 (single) & id2 (batch) -> both archived in Trash
+    assert test_client.delete(f"/api/accounts/{id1}").status_code == 200
+    assert test_client.post("/api/accounts/batch-delete", json=[id2]).json()["deleted"] == 1
+    assert test_client.get("/api/accounts").json() == []
+    assert test_client.get("/api/overview").json()["accounts"]["trash"] == 2
+
+    trash_items = test_client.get("/api/accounts/trash").json()
+    assert len(trash_items) == 2
+    by_em = {x["email"]: x for x in trash_items}
+    assert by_em["trash-o1@example.com"]["totp_rotated"] is True
+    assert by_em["trash-o1@example.com"]["has_recovery_codes"] is True
+    assert by_em["trash-o1@example.com"]["totp_preview"] == "MFRG...E43U"
+
+    # Direct secrets lookup from Trash returns exact 2FA + recovery codes
+    t1_id = by_em["trash-o1@example.com"]["id"]
+    t2_id = by_em["trash-o2@example.com"]["id"]
+    t1_sec = test_client.get(f"/api/accounts/trash/{t1_id}/secrets").json()
+    assert t1_sec["totp_secret"] == new_sec
+    assert t1_sec["totp_recovery_codes"] == ["REC-AAA-111", "REC-BBB-222"]
+
+    # Scenario A: Direct restore of trash-o2
+    r_rest2 = test_client.post(f"/api/accounts/trash/{t2_id}/restore")
+    assert r_rest2.status_code == 200, r_rest2.text
+    assert r_rest2.json()["email"] == "trash-o2@example.com"
+    assert test_client.get(f"/api/accounts/{r_rest2.json()['id']}/secrets").json()["totp_secret"] == old_sec
+
+    # Scenario B: User re-imports trash-o1 with STALE old 2FA, then clicks Restore from Trash -> rescues NEW 2FA!
+    r_reimp = test_client.post(
+        "/api/accounts/batch-import",
+        json={"role": "owner", "raw_text": f"trash-o1@example.com----PwdOne1----{old_sec}"},
+    )
+    reimp_id = r_reimp.json()["account_ids"][0]
+    assert test_client.get(f"/api/accounts/{reimp_id}/secrets").json()["totp_secret"] == old_sec
+
+    r_rest1 = test_client.post(f"/api/accounts/trash/{t1_id}/restore")
+    assert r_rest1.status_code == 200, r_rest1.text
+    assert r_rest1.json()["id"] == reimp_id
+    assert r_rest1.json()["totp_rotated"] is True
+    rescued = test_client.get(f"/api/accounts/{reimp_id}/secrets").json()
+    assert rescued["totp_secret"] == new_sec
+    assert rescued["totp_recovery_codes"] == ["REC-AAA-111", "REC-BBB-222"]
+    assert test_client.get("/api/accounts/trash").json() == []
+
+    # Trigger manual DB hot backup via Settings API & verify gzip SQLite integrity
+    r_bak = test_client.post("/api/settings/backups/run")
+    assert r_bak.status_code == 200, r_bak.text
+    bak_info = r_bak.json()["backup"]
+    assert bak_info["filename"].endswith(".db.gz")
+    bak_path = Path(bak_info["path"])
+    assert bak_path.exists()
+    r_list = test_client.get("/api/settings/backups")
+    assert r_list.status_code == 200
+    assert any(b["filename"] == bak_info["filename"] for b in r_list.json()["backups"])
+
+    raw_db_bytes = gzip.decompress(bak_path.read_bytes())
+    tmp_check = bak_path.parent / "verify_restore.db"
+    tmp_check.write_bytes(raw_db_bytes)
+    conn = sqlite3.connect(tmp_check)
+    try:
+        emails_in_bak = {row[0] for row in conn.execute("SELECT email FROM accounts").fetchall()}
+        assert {"trash-o1@example.com", "trash-o2@example.com"}.issubset(emails_in_bak)
+    finally:
+        conn.close()
+        tmp_check.unlink(missing_ok=True)
+
+
+
 
 
 

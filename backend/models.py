@@ -24,6 +24,7 @@ class Account(Base):
     password_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    totp_recovery_codes_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Optional per-account proxy override (http:// or socks5://)
     proxy_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -211,3 +212,36 @@ class BrowserProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
     account: Mapped[Account] = relationship("Account", back_populates="browser_profile")
+
+
+class DeletedAccount(Base):
+    """Encrypted 30-day archive of deleted accounts so accidental deletion never loses 2FA or credentials."""
+
+    __tablename__ = "deleted_accounts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    original_account_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    email: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(16), default="member", nullable=False)
+    label: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    password_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    totp_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    totp_rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    totp_recovery_codes_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    proxy_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    access_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    refresh_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    session_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    id_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    oai_device_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    client_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chatgpt_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chatgpt_account_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    plan_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    deleted_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)

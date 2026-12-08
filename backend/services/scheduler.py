@@ -2,20 +2,25 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from backend.crypto import utcnow
 from backend.database import SessionLocal
-from backend.models import Account
-from backend.services.settings_service import get_runtime_settings
+from backend.models import Account, DeletedAccount
+from backend.services.backup_service import create_sqlite_backup
+from backend.services.settings_service import get_runtime_settings, write_log
 from backend.services.token_service import refresh_account_token
+
+logger = logging.getLogger(__name__)
 
 
 class RefreshScheduler:
     """Background pre-refresh scheduler that renews expiring ATs silently via RT/ST."""
 
     JOB_ID = "auto_refresh_tokens"
+    BACKUP_JOB_ID = "daily_db_backup"
 
     def __init__(self) -> None:
         self._scheduler: AsyncIOScheduler | None = None
@@ -26,6 +31,14 @@ class RefreshScheduler:
         self._scheduler = AsyncIOScheduler(timezone="UTC")
         self._scheduler.start()
         self.reconfigure()
+        self._scheduler.add_job(
+            self.run_daily_backup,
+            trigger="interval",
+            hours=24,
+            id=self.BACKUP_JOB_ID,
+            replace_existing=True,
+            max_instances=1,
+        )
 
     def stop(self) -> None:
         if self._scheduler is not None:
@@ -99,6 +112,32 @@ class RefreshScheduler:
         failed = len(outcomes) - refreshed
 
         return {"checked": len(due_ids), "refreshed": refreshed, "failed": failed}
+
+    async def run_daily_backup(self) -> dict[str, object]:
+        """Run daily safe online SQLite backup and prune 30-day expired trash records."""
+        try:
+            res = await asyncio.to_thread(create_sqlite_backup, keep=14, compress=True)
+            db = SessionLocal()
+            try:
+                cutoff = utcnow() - timedelta(days=30)
+                purged = (
+                    db.query(DeletedAccount)
+                    .filter(DeletedAccount.deleted_at < cutoff)
+                    .delete(synchronize_session=False)
+                )
+                db.commit()
+                purge_note = f"，清理过期回收站 {purged} 条" if purged else ""
+                write_log(
+                    db,
+                    "system",
+                    f"自动数据库热备份完成：{res['filename']} ({res['size_kb']} KB，保留 {res['retained_count']} 份){purge_note}",
+                )
+            finally:
+                db.close()
+            return res
+        except Exception as exc:
+            logger.warning("daily db backup failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
 
 
 refresh_scheduler = RefreshScheduler()
