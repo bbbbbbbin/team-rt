@@ -376,3 +376,1749 @@ def test_browser_profiles_crud_randomize_probe_and_cleanup(test_client, monkeypa
     assert test_client.delete(f"/api/accounts/{acc_id}").status_code == 200
     after = test_client.get("/api/profiles").json()["profiles"]
     assert all(p["account_id"] != acc_id for p in after)
+
+
+def test_team_member_role_change_and_owner_handoff(test_client, monkeypatch: pytest.MonkeyPatch):
+    # 1. Verify ChatGPTTeamClient.update_member_role wire contract directly
+    captured: list[tuple[str, str, str | None, dict | None]] = []
+
+    def _capture_req(self, method, path, *, account_id=None, params=None, json_body=None, timeout=30):
+        captured.append((method, path, account_id, json_body))
+        return {"ok": True}
+
+    monkeypatch.setattr(ChatGPTTeamClient, "_request", _capture_req)
+    cli = ChatGPTTeamClient("at_dummy")
+    cli.update_member_role("acct_xyz", "user-abc", "owner")
+    assert captured[-1] == ("PATCH", "/accounts/acct_xyz/users/user-abc", "acct_xyz", {"role": "account-owner"})
+    cli.update_member_role("acct_xyz", "user-abc", "standard-user")
+    assert captured[-1] == ("PATCH", "/accounts/acct_xyz/users/user-abc", "acct_xyz", {"role": "standard-user"})
+    with pytest.raises(ValueError):
+        cli.update_member_role("acct_xyz", "user-abc", "super-root")
+
+    # 2. Seed primary owner + sub-account + Team via sync
+    r_own = test_client.post(
+        "/api/accounts/batch-import",
+        json={"role": "owner", "raw_text": "boss1@example.com----Pass1----JBSWY3DPEHPK3PXP"},
+    )
+    owner_id = r_own.json()["account_ids"][0]
+    r_sub = test_client.post(
+        "/api/accounts/batch-import",
+        json={"role": "member", "raw_text": "sub1@example.com----Pass2----JBSWY3DPEHPK3PXP"},
+    )
+    sub_id = r_sub.json()["account_ids"][0]
+
+    assert test_client.post(
+        f"/api/accounts/{owner_id}/tokens",
+        json={"access_token": make_fake_jwt("boss1@example.com", account_id="acct_role_01"), "refresh_token": "rt_o1"},
+    ).status_code == 200
+    assert test_client.post(
+        f"/api/accounts/{sub_id}/tokens",
+        json={"access_token": make_fake_jwt("sub1@example.com", account_id="acct_role_01"), "refresh_token": "rt_s1"},
+    ).status_code == 200
+
+    remote_members = [
+        {"remote_user_id": "user-owner1", "email": "boss1@example.com", "name": "Boss1", "role": "account-owner"},
+        {"remote_user_id": "user-sub1", "email": "sub1@example.com", "name": "Sub1", "role": "standard-user"},
+    ]
+    role_calls: list[tuple[str, str, str]] = []
+
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "check_accounts",
+        lambda self: [
+            {
+                "account_id": "acct_role_01",
+                "name": "Role Team",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 5,
+                "seats_in_use": len(remote_members),
+                "active_until": None,
+            }
+        ],
+    )
+    monkeypatch.setattr(ChatGPTTeamClient, "list_members", lambda self, aid: list(remote_members))
+    monkeypatch.setattr(ChatGPTTeamClient, "list_invites", lambda self, aid: [])
+
+    def _mock_update_role(self, aid, uid, role):
+        role_calls.append((aid, uid, role))
+        for m in remote_members:
+            if m["remote_user_id"] == uid:
+                m["role"] = role
+        return {"role": role}
+
+    monkeypatch.setattr(ChatGPTTeamClient, "update_member_role", _mock_update_role)
+
+    assert test_client.post("/api/teams/sync-all").status_code == 200
+    team_id = test_client.get("/api/teams").json()[0]["id"]
+
+    # Guard 1: cannot demote currently-bound primary mother directly
+    r_guard = test_client.patch(
+        f"/api/teams/{team_id}/members/user-owner1/role",
+        json={"role": "standard-user"},
+    )
+    assert r_guard.status_code == 400
+    assert "主控母号" in r_guard.json()["detail"]
+
+    # Switch-owner rejected before sub1 is promoted to account-owner
+    r_sw_early = test_client.post(f"/api/teams/{team_id}/switch-owner", json={"account_id": sub_id})
+    assert r_sw_early.status_code == 400
+
+    # Promote sub1 -> account-owner
+    r_prom = test_client.patch(
+        f"/api/teams/{team_id}/members/user-sub1/role",
+        json={"role": "account-owner"},
+    )
+    assert r_prom.status_code == 200
+    assert r_prom.json()["role"] == "account-owner"
+    assert role_calls[-1] == ("acct_role_01", "user-sub1", "account-owner")
+
+    # Idempotent repeat returns already=True without extra upstream call
+    r_idem = test_client.patch(
+        f"/api/teams/{team_id}/members/user-sub1/role",
+        json={"role": "account-owner"},
+    )
+    assert r_idem.status_code == 200
+    assert r_idem.json()["already"] is True
+    assert len(role_calls) == 1
+
+    # Switch local managing primary owner to sub1 (now an account-owner with valid tokens)
+    r_sw = test_client.post(f"/api/teams/{team_id}/switch-owner", json={"account_id": sub_id})
+    assert r_sw.status_code == 200
+    sw_detail = r_sw.json()
+    assert sw_detail["owner_email"] == "sub1@example.com"
+    new_primary = next(m for m in sw_detail["members"] if m["email"] == "sub1@example.com")
+    assert new_primary["is_primary_owner"] is True
+
+    # Now old owner (boss1) is co-owner -> can safely be demoted to standard-user
+    r_dem = test_client.patch(
+        f"/api/teams/{team_id}/members/user-owner1/role",
+        json={"role": "standard-user"},
+    )
+    assert r_dem.status_code == 200
+    assert role_calls[-1] == ("acct_role_01", "user-owner1", "standard-user")
+
+    # Guard 2: last remaining owner cannot be demoted even if bypassed primary check
+    # Simulate an external sole owner by making sub1 non-owner remotely and checking live guard
+    remote_members[:] = [
+        {"remote_user_id": "user-owner1", "email": "boss1@example.com", "name": "Boss1", "role": "account-owner"},
+    ]
+    # Re-sync DB cache so boss1 is account-owner in DB (while team.owner_account_id is still sub1)
+    assert test_client.post(f"/api/teams/{team_id}/sync").status_code == 200
+    r_last = test_client.patch(
+        f"/api/teams/{team_id}/members/user-owner1/role",
+        json={"role": "standard-user"},
+    )
+    assert r_last.status_code == 400
+    assert "最后一个所有者" in r_last.json()["detail"]
+
+
+def test_multi_team_batch_invite_distribute_and_broadcast(test_client, monkeypatch: pytest.MonkeyPatch):
+    # Seed 2 owners -> 2 Teams: Team A (seats_available=2), Team B (seats_available=1)
+    r_o1 = test_client.post(
+        "/api/accounts/batch-import",
+        json={"role": "owner", "raw_text": "own-a@example.com----P1----JBSWY3DPEHPK3PXP"},
+    )
+    o1_id = r_o1.json()["account_ids"][0]
+    r_o2 = test_client.post(
+        "/api/accounts/batch-import",
+        json={"role": "owner", "raw_text": "own-b@example.com----P2----JBSWY3DPEHPK3PXP"},
+    )
+    o2_id = r_o2.json()["account_ids"][0]
+
+    assert test_client.post(
+        f"/api/accounts/{o1_id}/tokens",
+        json={"access_token": make_fake_jwt("own-a@example.com", account_id="acct_multi_a"), "refresh_token": "rt_oa"},
+    ).status_code == 200
+    assert test_client.post(
+        f"/api/accounts/{o2_id}/tokens",
+        json={"access_token": make_fake_jwt("own-b@example.com", account_id="acct_multi_b"), "refresh_token": "rt_ob"},
+    ).status_code == 200
+
+    members_map = {
+        "acct_multi_a": [
+            {"remote_user_id": "u_oa", "email": "own-a@example.com", "name": "OwnA", "role": "account-owner"},
+            {"remote_user_id": "u_old", "email": "already-in@example.com", "name": "Old", "role": "standard-user"},
+        ],
+        "acct_multi_b": [
+            {"remote_user_id": "u_ob", "email": "own-b@example.com", "name": "OwnB", "role": "account-owner"},
+        ],
+    }
+    invites_map: dict[str, list[dict]] = {"acct_multi_a": [], "acct_multi_b": []}
+    invite_calls: list[tuple[str, list[str], str]] = []
+
+    def _mock_check(self):
+        from backend.crypto import extract_openai_claims
+
+        claims = extract_openai_claims(self.access_token)
+        aid = claims.get("chatgpt_account_id")
+        if aid == "acct_multi_a":
+            return [{
+                "account_id": "acct_multi_a",
+                "name": "Team A",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 4,  # 4 - 2 members = 2 available
+                "seats_in_use": len(members_map["acct_multi_a"]),
+                "active_until": None,
+            }]
+        return [{
+            "account_id": "acct_multi_b",
+            "name": "Team B",
+            "plan_type": "team",
+            "subscription_status": "active",
+            "seats_entitled": 2,  # 2 - 1 member = 1 available
+            "seats_in_use": len(members_map["acct_multi_b"]),
+            "active_until": None,
+        }]
+
+    def _mock_invite(self, aid, emails, role="standard-user", resend_emails=True):
+        invite_calls.append((aid, list(emails), role))
+        for em in emails:
+            invites_map[aid].append({"remote_invite_id": f"inv_{aid}_{em}", "email": em, "role": role})
+        return {"account_invites": []}
+
+    monkeypatch.setattr(ChatGPTTeamClient, "check_accounts", _mock_check)
+    monkeypatch.setattr(ChatGPTTeamClient, "get_subscription", lambda self, aid: {})
+    monkeypatch.setattr(ChatGPTTeamClient, "list_members", lambda self, aid: list(members_map[aid]))
+    monkeypatch.setattr(ChatGPTTeamClient, "list_invites", lambda self, aid: list(invites_map[aid]))
+    monkeypatch.setattr(ChatGPTTeamClient, "invite_members", _mock_invite)
+
+    sync_res = test_client.post("/api/teams/sync-all")
+    assert sync_res.status_code == 200
+    assert sync_res.json()["succeeded"] == 2, sync_res.json()
+    teams = {t["name"]: t for t in test_client.get("/api/teams").json()}
+    tid_a, tid_b = teams["Team A"]["id"], teams["Team B"]["id"]
+
+    # 1. Dry-run distribute: 5 emails (1 already in Team A -> skipped, 2 -> Team A, 1 -> Team B, 1 -> unassigned)
+    r_dry = test_client.post(
+        "/api/teams/batch-invite",
+        json={
+            "team_ids": [tid_a, tid_b],
+            "mode": "distribute",
+            "emails": [
+                "already-in@example.com",
+                "s1@example.com",
+                "s2@example.com",
+                "s3@example.com",
+                "s4@example.com",
+            ],
+            "role": "standard-user",
+            "skip_already_in_any_team": True,
+            "dry_run": True,
+        },
+    )
+    assert r_dry.status_code == 200
+    dry = r_dry.json()
+    assert dry["dry_run"] is True
+    assert dry["total_planned"] == 3
+    assert dry["skipped_emails"] == ["already-in@example.com"]
+    assert dry["unassigned_emails"] == ["s4@example.com"]
+    assert dry["plan"][0]["emails"] == ["s1@example.com", "s2@example.com"]
+    assert dry["plan"][1]["emails"] == ["s3@example.com"]
+    assert invite_calls == []  # Dry-run MUST NOT call upstream!
+
+    # 2. Live broadcast with role=account-owner & max_per_team=1 -> invites backup@example.com into BOTH teams
+    r_bcast = test_client.post(
+        "/api/teams/batch-invite",
+        json={
+            "team_ids": [tid_a, tid_b],
+            "mode": "broadcast",
+            "emails": ["backup-owner@example.com", "already-in@example.com"],
+            "role": "account-owner",
+            "max_per_team": 1,
+            "dry_run": False,
+        },
+    )
+    assert r_bcast.status_code == 200
+    bcast = r_bcast.json()
+    assert bcast["succeeded"] == 2
+    assert bcast["failed"] == 0
+    assert sorted(invite_calls) == [
+        ("acct_multi_a", ["backup-owner@example.com"], "account-owner"),
+        ("acct_multi_b", ["backup-owner@example.com"], "account-owner"),
+    ]
+
+    # 3. After broadcast, Team B now has 0 seats left (1 member + 1 pending invite / 2), Team A has 1 seat left
+    r_live_dist = test_client.post(
+        "/api/teams/batch-invite",
+        json={
+            "team_ids": [tid_a, tid_b],
+            "mode": "distribute",
+            "emails": ["new-sub@example.com", "overflow-sub@example.com"],
+            "role": "standard-user",
+            "dry_run": False,
+        },
+    )
+    assert r_live_dist.status_code == 200
+    ld = r_live_dist.json()
+    assert ld["succeeded"] == 1
+    assert ld["unassigned_emails"] == ["overflow-sub@example.com"]
+    assert ld["plan"][0]["emails"] == ["new-sub@example.com"]
+    assert ld["plan"][1]["skipped_reason"] == "当前无剩余空位"
+
+
+def test_login_task_rotate_2fa_enqueue_and_secrets_totp(test_client, monkeypatch):
+    from backend.services.login_worker import login_queue
+
+    monkeypatch.setattr(login_queue, "_claim_next_task_id", lambda: None)
+    monkeypatch.setattr(login_queue, "notify", lambda: None)
+
+    r_acc = test_client.post(
+        "/api/accounts",
+        json={
+            "email": "rot2fa@example.com",
+            "role": "member",
+            "password": "secret-password",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+        },
+    )
+    assert r_acc.status_code == 200
+    acc_id = r_acc.json()["id"]
+
+    # Secrets endpoint exposes current decrypted TOTP secret
+    r_sec = test_client.get(f"/api/accounts/{acc_id}/secrets")
+    assert r_sec.status_code == 200
+    assert r_sec.json()["totp_secret"] == "JBSWY3DPEHPK3PXP"
+
+    # Default login task has rotate_2fa=False
+    r_q1 = test_client.post("/api/login-tasks", json={"account_ids": [acc_id], "mode": "auto"})
+    assert r_q1.status_code == 200
+    t1 = r_q1.json()[0]
+    assert t1["rotate_2fa"] is False
+
+    # Re-enqueuing same queued account with rotate_2fa=True upgrades the queued task
+    r_q2 = test_client.post(
+        "/api/login-tasks",
+        json={"account_ids": [acc_id], "mode": "auto", "rotate_2fa": True},
+    )
+    assert r_q2.status_code == 200
+    t2 = r_q2.json()[0]
+    assert t2["id"] == t1["id"]
+    assert t2["rotate_2fa"] is True
+
+    # Cancel and enqueue fresh task with rotate_2fa=True
+    assert test_client.post(f"/api/login-tasks/{t1['id']}/cancel").status_code == 200
+    r_q3 = test_client.post(
+        "/api/login-tasks",
+        json={"account_ids": [acc_id], "mode": "session_only", "rotate_2fa": True},
+    )
+    assert r_q3.status_code == 200
+    t3 = r_q3.json()[0]
+    assert t3["id"] != t1["id"]
+    assert t3["rotate_2fa"] is True
+    assert "2FA" in (t3["message"] or "")
+
+    r_list = test_client.get("/api/login-tasks")
+    assert r_list.status_code == 200
+    listed = {x["id"]: x for x in r_list.json()["tasks"]}
+    assert listed[t3["id"]]["rotate_2fa"] is True
+    assert test_client.post(f"/api/login-tasks/{t3['id']}/cancel").status_code == 200
+
+
+def test_accounts_advanced_filters_sorting_and_total_header(test_client):
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import Account
+
+    crypto = get_crypto()
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        rows = [
+            Account(
+                email="alpha@example.com",
+                role="owner",
+                auth_status="active",
+                access_token_enc=crypto.encrypt("eyJ.alpha.at"),
+                session_token_enc=crypto.encrypt("st_alpha"),
+                at_expires_at=now + timedelta(hours=4),
+                last_refresh_at=now - timedelta(minutes=10),
+                created_at=now - timedelta(days=3),
+            ),
+            Account(
+                email="bravo@example.com",
+                role="member",
+                auth_status="active",
+                access_token_enc=crypto.encrypt("eyJ.bravo.at"),
+                refresh_token_enc=crypto.encrypt("rt_bravo_1234567890"),
+                at_expires_at=now + timedelta(hours=1),
+                last_refresh_at=now - timedelta(minutes=2),
+                created_at=now - timedelta(days=2),
+            ),
+            Account(
+                email="charlie@example.com",
+                role="member",
+                auth_status="expired",
+                access_token_enc=crypto.encrypt("eyJ.charlie.at"),
+                refresh_token_enc=crypto.encrypt("rt_charlie_1234567890"),
+                session_token_enc=crypto.encrypt("st_charlie"),
+                at_expires_at=now - timedelta(hours=2),
+                last_refresh_at=now - timedelta(hours=5),
+                created_at=now - timedelta(days=1),
+            ),
+            Account(
+                email="delta@example.com",
+                role="member",
+                auth_status="unverified",
+                created_at=now - timedelta(minutes=30),
+            ),
+            Account(
+                email="echo@example.com",
+                role="member",
+                auth_status="needs_human",
+                created_at=now - timedelta(minutes=10),
+            ),
+            Account(
+                email="foxtrot@example.com",
+                role="member",
+                auth_status="error",
+                created_at=now - timedelta(minutes=5),
+            ),
+        ]
+        db.add_all(rows)
+        db.commit()
+    finally:
+        db.close()
+
+    # Auth status filters & X-Total-Count header
+    r_att = test_client.get("/api/accounts?auth_status=attention")
+    assert r_att.status_code == 200
+    assert r_att.headers.get("X-Total-Count") == "6"
+    assert {a["email"] for a in r_att.json()} == {"charlie@example.com", "delta@example.com", "foxtrot@example.com"}
+
+    r_prog = test_client.get("/api/accounts?auth_status=in_progress")
+    assert [a["email"] for a in r_prog.json()] == ["echo@example.com"]
+
+    # AT status breakdown
+    r_at_valid = test_client.get("/api/accounts?at_status=valid")
+    assert {a["email"] for a in r_at_valid.json()} == {"alpha@example.com", "bravo@example.com"}
+
+    r_at_exp = test_client.get("/api/accounts?at_status=expired")
+    assert [a["email"] for a in r_at_exp.json()] == ["charlie@example.com"]
+
+    r_at_miss = test_client.get("/api/accounts?at_status=missing")
+    assert {a["email"] for a in r_at_miss.json()} == {"delta@example.com", "echo@example.com", "foxtrot@example.com"}
+
+    # ST filter + combined RT/role/status
+    r_st_yes = test_client.get("/api/accounts?has_st=true")
+    assert {a["email"] for a in r_st_yes.json()} == {"alpha@example.com", "charlie@example.com"}
+
+    r_combo = test_client.get("/api/accounts?role=member&auth_status=attention&has_rt=false&has_st=false")
+    assert {a["email"] for a in r_combo.json()} == {"delta@example.com", "foxtrot@example.com"}
+
+    # Sorting: at_exp_asc puts soonest-expiring first and NULLs last
+    r_sort_exp = test_client.get("/api/accounts?sort_by=at_exp_asc")
+    emails_exp = [a["email"] for a in r_sort_exp.json()]
+    assert emails_exp[:3] == ["charlie@example.com", "bravo@example.com", "alpha@example.com"]
+
+    # Sorting: refresh_desc puts most recently refreshed first and NULLs last
+    r_sort_ref = test_client.get("/api/accounts?sort_by=refresh_desc")
+    emails_ref = [a["email"] for a in r_sort_ref.json()]
+    assert emails_ref[:3] == ["bravo@example.com", "alpha@example.com", "charlie@example.com"]
+
+    # Sorting: email_asc
+    r_sort_em = test_client.get("/api/accounts?sort_by=email_asc")
+    assert [a["email"] for a in r_sort_em.json()] == [
+        "alpha@example.com",
+        "bravo@example.com",
+        "charlie@example.com",
+        "delta@example.com",
+        "echo@example.com",
+        "foxtrot@example.com",
+    ]
+
+
+def test_team_billing_preview_endpoint_and_sync_persistence(test_client, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime
+    from backend.services.team_client import ChatGPTTeamClient, TeamAPIError
+
+    owner_at = make_fake_jwt("bill-owner@example.com", account_id="acct_bill_1")
+    r_own = test_client.post(
+        "/api/accounts",
+        json={"email": "bill-owner@example.com", "role": "owner", "password": "pwd"},
+    )
+    assert r_own.status_code == 200
+    owner_id = r_own.json()["id"]
+    assert (
+        test_client.post(
+            f"/api/accounts/{owner_id}/tokens",
+            json={"access_token": owner_at, "session_token": "st_bill_owner"},
+        ).status_code
+        == 200
+    )
+
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "check_accounts",
+        lambda self: [
+            {
+                "account_id": "acct_bill_1",
+                "name": "Billing Team",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 5,
+                "seats_in_use": 2,
+                "active_until": datetime(2027, 1, 7, 11, 45, 1),
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "list_members",
+        lambda self, aid: [
+            {"remote_user_id": "u_bill_1", "email": "bill-owner@example.com", "name": "Owner", "role": "account-owner"},
+        ],
+    )
+    monkeypatch.setattr(ChatGPTTeamClient, "list_invites", lambda self, aid: [])
+
+    state_box = {
+        "mode": "direct",
+        "renewal": datetime(2027, 1, 7, 5, 45, 1),
+        "raw": "2027-01-07T05:45:01Z",
+        "amount": "24.63",
+        "currency": "USD",
+        "formatted": "$24.63",
+        "card": "mastercard •••• 9013",
+    }
+
+    def _mock_billing(self, account_id: str, *, known_seats: int = 0):
+        if state_box["mode"] == "require_ws_token" and self.access_token == owner_at:
+            raise TeamAPIError("forbidden", status_code=403)
+        return {
+            "renewal_date": state_box["renewal"],
+            "renewal_date_raw": state_box["raw"],
+            "current_seats": 5,
+            "updated_seats": 6,
+            "seat_price_amount": state_box["amount"],
+            "seat_price_currency": state_box["currency"],
+            "seat_price_formatted": state_box["formatted"],
+            "payment_card": state_box["card"],
+        }
+
+    monkeypatch.setattr(ChatGPTTeamClient, "preview_single_seat_billing", _mock_billing)
+
+    # 1. Sync owner automatically captures renewal_date & seat_price
+    r_sync = test_client.post(f"/api/accounts/{owner_id}/sync-teams")
+    assert r_sync.status_code == 200
+    teams = test_client.get("/api/teams").json()
+    assert len(teams) == 1
+    t = teams[0]
+    assert t["renewal_date"] == "2027-01-07T05:45:01Z"
+    assert t["seat_price_amount"] == "24.63"
+    assert t["seat_price_currency"] == "USD"
+    assert t["seat_price_formatted"] == "$24.63"
+
+    # 2. On-demand billing-preview endpoint with 403 -> workspace session exchange fallback
+    state_box["mode"] = "require_ws_token"
+    state_box["renewal"] = datetime(2027, 2, 14, 8, 30, 0)
+    state_box["raw"] = "2027-02-14T08:30:00Z"
+    state_box["amount"] = "25.00"
+    state_box["currency"] = "EUR"
+    state_box["formatted"] = "€25.00"
+    state_box["card"] = "visa •••• 4242"
+
+    ws_at = make_fake_jwt("bill-owner@example.com", account_id="acct_bill_1") + "_ws"
+    assert ws_at != owner_at
+    monkeypatch.setattr(
+        "backend.services.sync_service.exchange_workspace_access_token_sync",
+        lambda st, ws_id, proxy, imp: ws_at,
+    )
+
+    r_bill = test_client.post(f"/api/teams/{t['id']}/billing-preview")
+    assert r_bill.status_code == 200, r_bill.text
+    b = r_bill.json()
+    assert b["renewal_date"] == "2027-02-14T08:30:00Z"
+    assert b["current_seats"] == 5
+    assert b["updated_seats"] == 6
+    assert b["seat_price_amount"] == "25.00"
+    assert b["seat_price_currency"] == "EUR"
+    assert b["seat_price_formatted"] == "€25.00"
+    assert b["payment_card"] == "visa •••• 4242"
+
+    # Persisted on GET /api/teams/{id}
+    detail = test_client.get(f"/api/teams/{t['id']}").json()
+    assert detail["renewal_date"] == "2027-02-14T08:30:00Z"
+    assert detail["seat_price_formatted"] == "€25.00"
+
+    # Audit log recorded under category=billing
+    logs = test_client.get("/api/logs?category=billing").json()
+    assert any("Billing Team" in row["message"] and "€25.00" in row["message"] for row in logs)
+
+
+def test_billing_preview_only_auto_fetched_on_first_sync(test_client, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime
+    from backend.services.team_client import ChatGPTTeamClient
+
+    owner_at = make_fake_jwt("once-owner@example.com", account_id="acct_once_1")
+    r_own = test_client.post(
+        "/api/accounts",
+        json={"email": "once-owner@example.com", "role": "owner", "password": "pwd"},
+    )
+    owner_id = r_own.json()["id"]
+    test_client.post(f"/api/accounts/{owner_id}/tokens", json={"access_token": owner_at})
+
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "check_accounts",
+        lambda self: [
+            {
+                "account_id": "acct_once_1",
+                "name": "Once Team",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 5,
+                "seats_in_use": 1,
+                "active_until": datetime(2027, 1, 7, 11, 45, 1),
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "list_members",
+        lambda self, aid: [
+            {"remote_user_id": "u_once_1", "email": "once-owner@example.com", "name": "Once", "role": "account-owner"}
+        ],
+    )
+    monkeypatch.setattr(ChatGPTTeamClient, "list_invites", lambda self, aid: [])
+
+    billing_calls = {"n": 0}
+
+    def _count_billing(self, account_id: str, *, known_seats: int = 0):
+        billing_calls["n"] += 1
+        return {
+            "renewal_date": datetime(2027, 1, 7, 5, 45, 1),
+            "renewal_date_raw": "2027-01-07T05:45:01Z",
+            "current_seats": 5,
+            "updated_seats": 6,
+            "seat_price_amount": "24.63",
+            "seat_price_currency": "USD",
+            "seat_price_formatted": "$24.63",
+            "payment_card": None,
+        }
+
+    monkeypatch.setattr(ChatGPTTeamClient, "preview_single_seat_billing", _count_billing)
+
+    # 1st sync fetches billing ONCE
+    assert test_client.post(f"/api/accounts/{owner_id}/sync-teams").status_code == 200
+    assert billing_calls["n"] == 1
+    tid = test_client.get("/api/teams").json()[0]["id"]
+
+    # 2nd owner sync & single-team sync MUST NOT re-fetch billing once renewal_date is cached
+    assert test_client.post(f"/api/accounts/{owner_id}/sync-teams").status_code == 200
+    assert test_client.post(f"/api/teams/{tid}/sync").status_code == 200
+    assert billing_calls["n"] == 1
+
+    # Explicit manual billing-preview button DOES query upstream on demand
+    assert test_client.post(f"/api/teams/{tid}/billing-preview").status_code == 200
+    assert billing_calls["n"] == 2
+
+
+def test_team_and_account_filters_dual_owner_expiry_and_ban_reporting(test_client, monkeypatch: pytest.MonkeyPatch):
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import Account, Team, TeamMember
+    from backend.services.team_client import ChatGPTTeamClient, TeamAPIError
+
+    crypto = get_crypto()
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        o1 = Account(email="o1@example.com", role="owner", auth_status="active", access_token_enc=crypto.encrypt("at1"))
+        o2 = Account(email="o2@example.com", role="owner", auth_status="active", access_token_enc=crypto.encrypt("at2"))
+        o3 = Account(email="o3-free@example.com", role="owner", auth_status="active", access_token_enc=crypto.encrypt("at3"))
+        o4 = Account(email="o4-ban@example.com", role="owner", auth_status="banned", last_error="account_deactivated")
+        m1 = Account(email="m1@example.com", role="member", auth_status="active")
+        db.add_all([o1, o2, o3, o4, m1])
+        db.flush()
+
+        t_single = Team(
+            owner_account_id=o1.id,
+            account_id="acct_single",
+            name="Single Owner Team",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=2,
+            renewal_date=now + timedelta(days=2),
+            seat_price_amount="24.50",
+            seat_price_currency="USD",
+        )
+        t_dual = Team(
+            owner_account_id=o2.id,
+            account_id="acct_dual",
+            name="Dual Owner Team",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=2,
+            renewal_date=now + timedelta(days=25),
+            seat_price_amount="29.00",
+            seat_price_currency="USD",
+        )
+        t_banned = Team(
+            owner_account_id=o4.id,
+            account_id="acct_banned",
+            name="Banned Team",
+            subscription_status="deactivated",
+            seats_entitled=5,
+            seats_in_use=1,
+            sync_error="空间已封禁/停用: deactivated_workspace",
+        )
+        db.add_all([t_single, t_dual, t_banned])
+        db.flush()
+
+        db.add_all([
+            TeamMember(team_id=t_single.id, remote_user_id="u1", email="o1@example.com", role="account-owner"),
+            TeamMember(team_id=t_single.id, remote_user_id="u2", email="m1@example.com", role="standard-user"),
+            TeamMember(team_id=t_dual.id, remote_user_id="u3", email="o2@example.com", role="account-owner"),
+            TeamMember(team_id=t_dual.id, remote_user_id="u4", email="co-owner@example.com", role="account-owner"),
+            TeamMember(team_id=t_banned.id, remote_user_id="u5", email="o4-ban@example.com", role="account-owner"),
+        ])
+        db.commit()
+        tid_single, tid_dual, tid_banned = t_single.id, t_dual.id, t_banned.id
+    finally:
+        db.close()
+
+    # 1. Team filters: dual_owner, status=deactivated, expiry=3d, sort_by=expiry_asc
+    r_no_dual = test_client.get("/api/teams?dual_owner=no&status=active")
+    assert [t["name"] for t in r_no_dual.json()] == ["Single Owner Team"]
+    assert r_no_dual.json()[0]["owners_count"] == 1
+    assert r_no_dual.json()[0]["has_dual_owner"] is False
+
+    r_dual = test_client.get("/api/teams?dual_owner=yes")
+    assert [t["name"] for t in r_dual.json()] == ["Dual Owner Team"]
+    assert r_dual.json()[0]["owners_count"] == 2
+    assert r_dual.json()[0]["has_dual_owner"] is True
+
+    r_ban_t = test_client.get("/api/teams?status=deactivated")
+    assert [t["name"] for t in r_ban_t.json()] == ["Banned Team"]
+
+    r_exp3 = test_client.get("/api/teams?expiry=3d")
+    assert [t["name"] for t in r_exp3.json()] == ["Single Owner Team"]
+
+    # 2. Batch invite with only_without_dual_owner=True skips dual-owner & banned teams
+    r_bti = test_client.post(
+        "/api/teams/batch-invite",
+        json={
+            "team_ids": [tid_single, tid_dual, tid_banned],
+            "mode": "broadcast",
+            "emails": ["backup-owner@example.com"],
+            "role": "account-owner",
+            "only_without_dual_owner": True,
+            "dry_run": True,
+        },
+    )
+    assert r_bti.status_code == 200
+    plan_by_tid = {p["team_id"]: p for p in r_bti.json()["plan"]}
+    assert plan_by_tid[tid_single]["emails"] == ["backup-owner@example.com"]
+    assert "双所有者" in (plan_by_tid[tid_dual]["skipped_reason"] or "")
+    assert "封禁" in (plan_by_tid[tid_banned]["skipped_reason"] or "")
+
+    # 3. Account filters: owner_no_team, owner_has_team, banned, has_banned_team, expiry=3d, sort_by=team_exp_asc
+    assert [a["email"] for a in test_client.get("/api/accounts?team_status=owner_no_team").json()] == ["o3-free@example.com"]
+    assert {a["email"] for a in test_client.get("/api/accounts?team_status=owner_has_team").json()} == {
+        "o1@example.com", "o2@example.com", "o4-ban@example.com"
+    }
+    assert [a["email"] for a in test_client.get("/api/accounts?auth_status=banned").json()] == ["o4-ban@example.com"]
+    assert [a["email"] for a in test_client.get("/api/accounts?team_status=has_banned_team").json()] == ["o4-ban@example.com"]
+    assert {a["email"] for a in test_client.get("/api/accounts?expiry=3d").json()} == {"o1@example.com", "m1@example.com"}
+
+    sorted_accs = [a["email"] for a in test_client.get("/api/accounts?sort_by=team_exp_asc").json()]
+    assert set(sorted_accs[:2]) == {"o1@example.com", "m1@example.com"}
+    assert sorted_accs[2] == "o2@example.com"
+
+    # 4. Overview exposes exact risk counters
+    ov = test_client.get("/api/overview").json()
+    assert ov["accounts"]["banned"] == 1
+    assert ov["accounts"]["owners_without_team"] == 1
+    assert ov["teams"]["deactivated"] == 1
+    assert ov["teams"]["without_dual_owner"] == 1
+    assert ov["teams"]["expiring_7d"] == 1
+
+    # 5. Live sync returning deactivated_workspace automatically marks Team as deactivated
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "check_accounts",
+        lambda self: [
+            {
+                "account_id": "acct_single",
+                "name": "Single Owner Team",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 5,
+                "seats_in_use": 2,
+                "active_until": None,
+            }
+        ],
+    )
+
+    def _raise_ws_ban(self, aid: str):
+        raise TeamAPIError("HTTP 403: account_deactivated", status_code=403)
+
+    monkeypatch.setattr(ChatGPTTeamClient, "list_members", _raise_ws_ban)
+    r_fail = test_client.post(f"/api/teams/{tid_single}/sync")
+    assert r_fail.status_code == 400
+    assert test_client.get(f"/api/teams/{tid_single}").json()["subscription_status"] == "deactivated"
+    # Workspace-stage account_deactivated MUST NOT falsely flag the living owner account as banned!
+    owners_after = {a["email"]: a for a in test_client.get("/api/accounts?role=owner").json()}
+    assert owners_after["o1@example.com"]["auth_status"] == "active"
+
+    # 6. Syncing a secondary owner on an already-owned active Team MUST NOT hijack primary owner_account_id
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "check_accounts",
+        lambda self: [
+            {
+                "account_id": "acct_dual",
+                "name": "Dual Owner Team",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 5,
+                "seats_in_use": 2,
+                "active_until": None,
+                "user_role": "account-owner",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "list_members",
+        lambda self, aid: [
+            {"remote_user_id": "u3", "email": "o2@example.com", "name": "O2", "role": "account-owner"},
+            {"remote_user_id": "u4", "email": "o3-free@example.com", "name": "O3", "role": "account-owner"},
+        ],
+    )
+    monkeypatch.setattr(ChatGPTTeamClient, "list_invites", lambda self, aid: [])
+    o3_id = owners_after["o3-free@example.com"]["id"]
+    assert test_client.post(f"/api/accounts/{o3_id}/sync-teams").status_code == 200
+    assert test_client.get(f"/api/teams/{tid_dual}").json()["owner_email"] == "o2@example.com"
+
+
+def test_team_workspace_created_at_from_remote_and_member_fallback(test_client, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime
+    from backend.crypto import get_crypto
+    from backend.database import SessionLocal
+    from backend.models import Account, Team, TeamMember
+    from backend.services.team_client import ChatGPTTeamClient
+
+    # Case 1: Synced team persists OpenAI account.created_time -> remote_created_at and entitlement.renews_at fallback
+    owner_at = make_fake_jwt("cal-owner@example.com", account_id="acct_cal_1")
+    r_own = test_client.post(
+        "/api/accounts",
+        json={"email": "cal-owner@example.com", "role": "owner", "password": "pwd"},
+    )
+    owner_id = r_own.json()["id"]
+    test_client.post(f"/api/accounts/{owner_id}/tokens", json={"access_token": owner_at})
+
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "check_accounts",
+        lambda self: [
+            {
+                "account_id": "acct_cal_1",
+                "name": "Calendar Remote Team",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 5,
+                "seats_in_use": 1,
+                "active_until": datetime(2027, 1, 7, 0, 19, 8),
+                "renews_at": datetime(2027, 1, 6, 18, 19, 8),
+                "remote_created_at": datetime(2026, 12, 6, 18, 19, 12),
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "list_members",
+        lambda self, aid: [
+            {
+                "remote_user_id": "u_cal_1",
+                "email": "cal-owner@example.com",
+                "name": "Owner",
+                "role": "account-owner",
+                "created_time": "2026-12-06T18:19:15Z",
+            }
+        ],
+    )
+    monkeypatch.setattr(ChatGPTTeamClient, "list_invites", lambda self, aid: [])
+    # Simulate billing preview failing so renews_at fallback populates renewal_date cleanly
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "preview_single_seat_billing",
+        lambda self, aid, *, known_seats=0: (_ for _ in ()).throw(RuntimeError("preview unavailable")),
+    )
+    assert test_client.post(f"/api/accounts/{owner_id}/sync-teams").status_code == 200
+
+    # Case 2: Legacy team with remote_created_at=None falls back to earliest TeamMember.created_time
+    db = SessionLocal()
+    try:
+        legacy_team = Team(
+            owner_account_id=owner_id,
+            account_id="acct_cal_legacy",
+            name="Calendar Legacy Team",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=2,
+            created_at=datetime(2026, 12, 8, 1, 0, 0),
+        )
+        db.add(legacy_team)
+        db.flush()
+        db.add_all([
+            TeamMember(
+                team_id=legacy_team.id,
+                remote_user_id="u_leg_2",
+                email="late@example.com",
+                role="standard-user",
+                created_time="2026-12-07T10:00:00Z",
+            ),
+            TeamMember(
+                team_id=legacy_team.id,
+                remote_user_id="u_leg_1",
+                email="cal-owner@example.com",
+                role="account-owner",
+                created_time="2026-12-05T09:15:30Z",
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    by_name = {t["name"]: t for t in test_client.get("/api/teams").json()}
+    assert by_name["Calendar Remote Team"]["workspace_created_at"] == "2026-12-06T18:19:12Z"
+    assert by_name["Calendar Remote Team"]["renewal_date"] == "2027-01-06T18:19:08Z"
+    assert by_name["Calendar Legacy Team"]["workspace_created_at"] == "2026-12-05T09:15:30Z"
+    assert by_name["Calendar Legacy Team"]["created_at"] == "2026-12-08T01:00:00Z"
+
+
+def test_login_task_force_relogin_defaults_to_session_only_and_upgrades_queued(
+    test_client, monkeypatch: pytest.MonkeyPatch
+):
+    # Prevent background worker from consuming queued tasks during API assertion
+    monkeypatch.setattr("backend.routers.login_tasks.login_queue.notify", lambda: None)
+
+    r1 = test_client.post(
+        "/api/accounts",
+        json={"email": "relogin-sub1@example.com", "role": "member", "password": "pwd"},
+    )
+    r2 = test_client.post(
+        "/api/accounts",
+        json={"email": "relogin-sub2@example.com", "role": "member", "password": "pwd"},
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    sub1_id = r1.json()["id"]
+    sub2_id = r2.json()["id"]
+
+    # 1. force_relogin=True with mode="auto" resolves to session_only even for member accounts
+    res_relogin = test_client.post(
+        "/api/login-tasks",
+        json={"account_ids": [sub1_id], "mode": "auto", "force_relogin": True},
+    )
+    assert res_relogin.status_code == 200, res_relogin.text
+    t1 = res_relogin.json()[0]
+    assert t1["mode"] == "session_only"
+    assert t1["force_relogin"] is True
+    assert "重登接邀" in (t1["message"] or "")
+
+    # 2. Normal queued task for member resolves to oauth_and_session, then upgrades in-place on force_relogin
+    res_norm = test_client.post(
+        "/api/login-tasks",
+        json={"account_ids": [sub2_id], "mode": "auto", "force_relogin": False},
+    )
+    assert res_norm.status_code == 200
+    t2_before = res_norm.json()[0]
+    assert t2_before["mode"] == "oauth_and_session"
+    assert t2_before["force_relogin"] is False
+
+    res_upgrade = test_client.post(
+        "/api/login-tasks",
+        json={"account_ids": [sub2_id], "mode": "auto", "force_relogin": True},
+    )
+    assert res_upgrade.status_code == 200
+    t2_after = res_upgrade.json()[0]
+    assert t2_after["id"] == t2_before["id"]
+    assert t2_after["mode"] == "session_only"
+    assert t2_after["force_relogin"] is True
+
+
+def test_batch_invite_balance_mode_respects_per_email_cap_and_existing_load(test_client):
+    from backend.crypto import get_crypto
+    from backend.database import SessionLocal
+    from backend.models import Account, Team, TeamInvite, TeamMember
+
+    crypto = get_crypto()
+    db = SessionLocal()
+    try:
+        owner = Account(
+            email="bal-owner@example.com",
+            role="owner",
+            auth_status="active",
+            access_token_enc=crypto.encrypt("at_bal_owner"),
+        )
+        b1 = Account(email="backup1@example.com", role="member", auth_status="active")
+        b2 = Account(email="backup2@example.com", role="member", auth_status="active")
+        b_full = Account(email="backup-full@example.com", role="member", auth_status="active")
+        b_banned = Account(email="backup-banned@example.com", role="member", auth_status="banned")
+        db.add_all([owner, b1, b2, b_full, b_banned])
+        db.flush()
+
+        # 4 pre-existing dual-owner teams to seed initial loads:
+        # backup-full has 4 teams (already at cap=4), backup1 has 2 active teams (1 member + 1 invite)
+        # PLUS 1 deactivated team (must NOT count against backup1's active cap!), backup2 has 0
+        seed_teams: list[Team] = []
+        for idx in range(4):
+            st = Team(
+                owner_account_id=owner.id,
+                account_id=f"acct_seed_{idx}",
+                name=f"Seed Team {idx}",
+                subscription_status="active",
+                seats_entitled=5,
+                seats_in_use=2,
+            )
+            db.add(st)
+            db.flush()
+            seed_teams.append(st)
+            db.add(TeamMember(team_id=st.id, remote_user_id=f"u_own_s{idx}", email=owner.email, role="account-owner"))
+            db.add(TeamMember(team_id=st.id, remote_user_id=f"u_full_s{idx}", email=b_full.email, role="account-owner"))
+
+        dead_team = Team(
+            owner_account_id=owner.id,
+            account_id="acct_dead_seed",
+            name="Deactivated Seed Team",
+            subscription_status="deactivated",
+            seats_entitled=5,
+            seats_in_use=2,
+        )
+        db.add(dead_team)
+        db.flush()
+        db.add(TeamMember(team_id=dead_team.id, remote_user_id="u_b1_dead", email=b1.email, role="account-owner"))
+
+        db.add(TeamMember(team_id=seed_teams[0].id, remote_user_id="u_b1_s0", email=b1.email, role="account-owner"))
+        db.add(TeamInvite(team_id=seed_teams[1].id, email=b1.email, role="account-owner"))
+
+        # 7 target single-owner teams (only 6 remaining slots across b1[+2] and b2[+4], so 7th must hit cap!)
+        target_tids: list[int] = []
+        for idx in range(7):
+            tt = Team(
+                owner_account_id=owner.id,
+                account_id=f"acct_target_{idx}",
+                name=f"Target Team {idx}",
+                subscription_status="active",
+                seats_entitled=5,
+                seats_in_use=1,
+            )
+            db.add(tt)
+            db.flush()
+            db.add(TeamMember(team_id=tt.id, remote_user_id=f"u_own_t{idx}", email=owner.email, role="account-owner"))
+            target_tids.append(tt.id)
+
+        db.commit()
+        dual_tid = seed_teams[0].id
+        b_ids = [b1.id, b2.id, b_full.id, b_banned.id]
+    finally:
+        db.close()
+
+    res = test_client.post(
+        "/api/teams/batch-invite",
+        json={
+            "team_ids": [*target_tids, dual_tid],
+            "mode": "balance",
+            "account_ids": b_ids,
+            "role": "account-owner",
+            "only_without_dual_owner": True,
+            "max_teams_per_email": 4,
+            "dry_run": True,
+        },
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["mode"] == "balance"
+    assert set(data["skipped_emails"]) == {"backup-full@example.com", "backup-banned@example.com"}
+    assert data["total_planned"] == 6
+
+    plan_by_tid = {p["team_id"]: p for p in data["plan"]}
+    assert "双所有者" in (plan_by_tid[dual_tid]["skipped_reason"] or "")
+
+    # First 2 single-owner teams must go to least-loaded backup2 (0->1->2)
+    assert plan_by_tid[target_tids[0]]["emails"] == ["backup2@example.com"]
+    assert plan_by_tid[target_tids[1]]["emails"] == ["backup2@example.com"]
+
+    # Total distribution across the 6 assigned teams: backup1 gets +2 (2->4), backup2 gets +4 (0->4)
+    counts: dict[str, int] = {}
+    for tid in target_tids[:6]:
+        assert len(plan_by_tid[tid]["emails"]) == 1
+        em = plan_by_tid[tid]["emails"][0]
+        counts[em] = counts.get(em, 0) + 1
+    assert counts == {"backup1@example.com": 2, "backup2@example.com": 4}
+
+    # 7th target team must be skipped because every candidate reached cap 4
+    assert plan_by_tid[target_tids[6]]["emails"] == []
+    assert "每号上限 (4 车)" in (plan_by_tid[target_tids[6]]["skipped_reason"] or "")
+
+
+def test_account_has_pending_invites_filter_and_check_invites_endpoint(
+    test_client, monkeypatch: pytest.MonkeyPatch
+):
+    from backend.crypto import get_crypto
+    from backend.database import SessionLocal
+    from backend.models import Account, Team, TeamInvite, TeamMember
+    from backend.services.team_client import ChatGPTTeamClient
+
+    crypto = get_crypto()
+    owner_at = make_fake_jwt("chk-owner@example.com", account_id="acct_chk_1")
+    sub_at = make_fake_jwt("chk-sub@example.com", account_id="acct_chk_1")
+
+    db = SessionLocal()
+    try:
+        owner = Account(
+            email="chk-owner@example.com",
+            role="owner",
+            auth_status="active",
+            access_token_enc=crypto.encrypt(owner_at),
+        )
+        sub_inv = Account(
+            email="chk-sub@example.com",
+            role="member",
+            auth_status="active",
+            access_token_enc=crypto.encrypt(sub_at),
+        )
+        sub_clean = Account(email="chk-clean@example.com", role="member", auth_status="active")
+        db.add_all([owner, sub_inv, sub_clean])
+        db.flush()
+
+        team = Team(
+            owner_account_id=owner.id,
+            account_id="acct_chk_1",
+            name="Check Invites Team",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=1,
+            pending_invites_count=1,
+            renewal_date=None,
+        )
+        db.add(team)
+        db.flush()
+        db.add(TeamMember(team_id=team.id, remote_user_id="u_chk_own", email=owner.email, role="account-owner"))
+        db.add(TeamInvite(team_id=team.id, email=sub_inv.email, role="account-owner"))
+        db.commit()
+        sub_inv_id = sub_inv.id
+        team_id = team.id
+    finally:
+        db.close()
+
+    # 1. team_status=has_pending_invites filters strictly to accounts with local pending invites
+    r_filt = test_client.get("/api/accounts?team_status=has_pending_invites")
+    assert r_filt.status_code == 200
+    assert [a["email"] for a in r_filt.json()] == ["chk-sub@example.com"]
+
+    # 2. Remote invite still pending -> returns count=1 without wasting sync_single_team calls
+    stage = {"accepted": False, "team_sync_calls": 0}
+
+    def _mock_pending(self):
+        if stage["accepted"]:
+            return []
+        return [
+            {
+                "id": "inv_1",
+                "role": "account-owner",
+                "seat_type": "standard",
+                "inviting_account_id": "acct_chk_1",
+                "inviting_account_name": "Check Invites Team",
+                "inviting_user_name": "Owner",
+                "inviting_user_email": "chk-owner@example.com",
+            }
+        ]
+
+    def _mock_check_accounts(self):
+        if not stage["accepted"] and self.access_token == sub_at:
+            return []
+        return [
+            {
+                "account_id": "acct_chk_1",
+                "name": "Check Invites Team",
+                "plan_type": "team",
+                "subscription_status": "active",
+                "seats_entitled": 5,
+                "seats_in_use": 2 if stage["accepted"] else 1,
+                "active_until": None,
+                "user_role": "account-owner",
+            }
+        ]
+
+    def _mock_list_members(self, aid):
+        stage["team_sync_calls"] += 1
+        rows = [{"remote_user_id": "u_chk_own", "email": "chk-owner@example.com", "name": "Own", "role": "account-owner"}]
+        if stage["accepted"]:
+            rows.append({"remote_user_id": "u_chk_sub", "email": "chk-sub@example.com", "name": "Sub", "role": "account-owner"})
+        return rows
+
+    def _mock_list_invites(self, aid):
+        return [] if stage["accepted"] else [{"remote_invite_id": "inv_1", "email": "chk-sub@example.com", "role": "account-owner"}]
+
+    monkeypatch.setattr(ChatGPTTeamClient, "list_my_pending_invites", _mock_pending)
+    monkeypatch.setattr(ChatGPTTeamClient, "check_accounts", _mock_check_accounts)
+    monkeypatch.setattr(ChatGPTTeamClient, "list_members", _mock_list_members)
+    monkeypatch.setattr(ChatGPTTeamClient, "list_invites", _mock_list_invites)
+    monkeypatch.setattr(
+        ChatGPTTeamClient,
+        "preview_single_seat_billing",
+        lambda self, aid, *, known_seats=0: (_ for _ in ()).throw(RuntimeError("skip")),
+    )
+
+    r_still = test_client.post(f"/api/accounts/{sub_inv_id}/check-invites")
+    assert r_still.status_code == 200, r_still.text
+    d_still = r_still.json()
+    assert d_still["remote_pending_count"] == 1
+    assert d_still["synced_team_ids"] == []
+    assert stage["team_sync_calls"] == 0
+    assert "重登接邀" in d_still["detail"]
+
+    # 3. Once invite is accepted remotely -> check-invites auto-syncs the Team to dual-owner and clears pending invite
+    stage["accepted"] = True
+    r_done = test_client.post(f"/api/accounts/{sub_inv_id}/check-invites")
+    assert r_done.status_code == 200, r_done.text
+    d_done = r_done.json()
+    assert d_done["remote_pending_count"] == 0
+    assert d_done["remote_workspaces_count"] == 1
+    assert d_done["synced_team_ids"] == [team_id]
+    assert stage["team_sync_calls"] == 1
+
+    team_after = test_client.get(f"/api/teams/{team_id}").json()
+    assert team_after["owners_count"] == 2
+    assert team_after["has_dual_owner"] is True
+    assert team_after["pending_invites_count"] == 0
+    assert test_client.get("/api/accounts?team_status=has_pending_invites").json() == []
+
+
+def test_export_space_filters_dual_owner_multi_space_and_member_group(test_client):
+    import json
+    from backend.crypto import get_crypto
+    from backend.database import SessionLocal
+    from backend.models import Account, Team, TeamMember
+
+    crypto = get_crypto()
+    db = SessionLocal()
+    try:
+        own_d1 = Account(email="exp-own-d1@example.com", role="owner", auth_status="active", refresh_token_enc=crypto.encrypt("rt_od1"))
+        own_d2 = Account(email="exp-own-d2@example.com", role="owner", auth_status="active", refresh_token_enc=crypto.encrypt("rt_od2"))
+        own_s1 = Account(email="exp-own-s1@example.com", role="owner", auth_status="active", refresh_token_enc=crypto.encrypt("rt_os1"))
+        sub_multi = Account(email="exp-sub-multi@example.com", role="member", auth_status="active", access_token_enc=crypto.encrypt("at_sm"))
+        sub_single = Account(email="exp-sub-single@example.com", role="member", auth_status="active", refresh_token_enc=crypto.encrypt("rt_ss"))
+        sub_free = Account(email="exp-sub-free@example.com", role="member", auth_status="active", refresh_token_enc=crypto.encrypt("rt_sf"))
+        sub_banned = Account(email="exp-sub-banned@example.com", role="member", auth_status="banned", refresh_token_enc=crypto.encrypt("rt_sb"))
+        db.add_all([own_d1, own_d2, own_s1, sub_multi, sub_single, sub_free, sub_banned])
+        db.flush()
+
+        t_d1 = Team(owner_account_id=own_d1.id, account_id="acct_exp_d1", name="Dual 1", subscription_status="active", seats_entitled=5, seats_in_use=3)
+        t_d2 = Team(owner_account_id=own_d2.id, account_id="acct_exp_d2", name="Dual 2", subscription_status="active", seats_entitled=5, seats_in_use=2)
+        t_s1 = Team(owner_account_id=own_s1.id, account_id="acct_exp_s1", name="Single 1", subscription_status="active", seats_entitled=5, seats_in_use=2)
+        t_dead = Team(owner_account_id=own_d1.id, account_id="acct_exp_dead", name="Dead 1", subscription_status="deactivated", seats_entitled=5, seats_in_use=2)
+        db.add_all([t_d1, t_d2, t_s1, t_dead])
+        db.flush()
+
+        db.add_all([
+            TeamMember(team_id=t_d1.id, remote_user_id="u_ed1", email=own_d1.email, role="account-owner"),
+            TeamMember(team_id=t_d1.id, remote_user_id="u_esm1", email=sub_multi.email, role="account-owner"),
+            TeamMember(team_id=t_d1.id, remote_user_id="u_esb1", email=sub_banned.email, role="standard-user"),
+            TeamMember(team_id=t_d2.id, remote_user_id="u_ed2", email=own_d2.email, role="account-owner"),
+            TeamMember(team_id=t_d2.id, remote_user_id="u_esm2", email=sub_multi.email, role="account-owner"),
+            TeamMember(team_id=t_s1.id, remote_user_id="u_es1", email=own_s1.email, role="account-owner"),
+            TeamMember(team_id=t_s1.id, remote_user_id="u_ess1", email=sub_single.email, role="standard-user"),
+            TeamMember(team_id=t_dead.id, remote_user_id="u_edead", email=sub_multi.email, role="account-owner"),
+        ])
+        db.commit()
+        sub_multi_id = sub_multi.id
+        sub_single_id = sub_single.id
+    finally:
+        db.close()
+
+    def _preview_emails(**kwargs) -> set[str]:
+        body = {"format": "json", "only_with_rt": False, **kwargs}
+        r = test_client.post("/api/exports/preview", json=body)
+        assert r.status_code == 200, r.text
+        items = json.loads(r.json()["preview"])
+        assert r.json()["count"] == len(items)
+        return {it["email"] for it in items}
+
+    # 1. Dual-owner vs single-owner team filters
+    assert _preview_emails(role="owner", dual_owner="yes") == {"exp-own-d1@example.com", "exp-own-d2@example.com"}
+    assert _preview_emails(role="owner", dual_owner="no") == {"exp-own-s1@example.com"}
+
+    # 2. Account active space-count filters (multi / single / none)
+    assert _preview_emails(role="member", space_count="multi") == {"exp-sub-multi@example.com"}
+    assert _preview_emails(role="member", space_count="single", exclude_banned=True) == {"exp-sub-single@example.com"}
+    assert _preview_emails(role="member", space_count="none") == {"exp-sub-free@example.com"}
+
+    # 3. Sub-account workspace role & membership filters
+    assert _preview_emails(role="member", workspace_role="account-owner") == {"exp-sub-multi@example.com"}
+    assert _preview_emails(role="member", workspace_role="standard-user", exclude_banned=True) == {"exp-sub-single@example.com"}
+    assert _preview_emails(role="member", workspace_role="in_space", exclude_banned=True) == {
+        "exp-sub-multi@example.com",
+        "exp-sub-single@example.com",
+    }
+    assert _preview_emails(role="member", workspace_role="not_in_space") == {"exp-sub-free@example.com"}
+
+    # 4. Filter by specific sub-account's associated spaces (group slice)
+    assert _preview_emails(role="owner", member_account_id=sub_multi_id) == {
+        "exp-own-d1@example.com",
+        "exp-own-d2@example.com",
+    }
+    assert _preview_emails(role="all", member_account_id=sub_multi_id, exclude_banned=True) == {
+        "exp-own-d1@example.com",
+        "exp-own-d2@example.com",
+        "exp-sub-multi@example.com",
+    }
+    assert _preview_emails(role="all", member_account_id=sub_multi_id, exclude_banned=False) == {
+        "exp-own-d1@example.com",
+        "exp-own-d2@example.com",
+        "exp-sub-multi@example.com",
+        "exp-sub-banned@example.com",
+    }
+    assert _preview_emails(role="owner", member_account_id=sub_single_id) == {"exp-own-s1@example.com"}
+
+    # 5. email_only format works for Web-only accounts (no RT) and JSON includes active teams metadata
+    r_em = test_client.post(
+        "/api/exports/preview",
+        json={"format": "email_only", "role": "member", "space_count": "multi", "only_with_rt": False},
+    )
+    assert r_em.status_code == 200
+    assert r_em.json()["count"] == 1
+    assert r_em.json()["preview"].strip() == "exp-sub-multi@example.com"
+
+    r_json = test_client.post(
+        "/api/exports/preview",
+        json={"format": "json", "role": "member", "space_count": "multi", "only_with_rt": False},
+    )
+    assert r_json.status_code == 200
+    parsed = json.loads(r_json.json()["preview"])
+    assert len(parsed) == 1
+    # Only the 2 active dual teams appear (deactivated Dead 1 is excluded)
+    assert {t["team_name"] for t in parsed[0]["teams"]} == {"Dual 1", "Dual 2"}
+
+
+def test_export_email_pass_2fa_and_multi_space_filters(test_client):
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import Account, OperationLog, Team, TeamMember
+
+    crypto = get_crypto()
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        o1 = Account(
+            email="cred-o1@example.com",
+            role="owner",
+            auth_status="active",
+            password_enc=crypto.encrypt("PassOne!123"),
+            totp_secret_enc=crypto.encrypt("JBSWY3DPEHPK3PXP"),
+        )
+        o2 = Account(
+            email="cred-o2@example.com",
+            role="owner",
+            auth_status="active",
+            password_enc=crypto.encrypt("PassTwo!456"),
+            totp_secret_enc=None,
+        )
+        o3 = Account(
+            email="cred-o3@example.com",
+            role="owner",
+            auth_status="active",
+            password_enc=None,
+            totp_secret_enc=None,
+        )
+        db.add_all([o1, o2, o3])
+        db.flush()
+
+        t1 = Team(
+            owner_account_id=o1.id,
+            account_id="acct_cred_1",
+            name="Alpha Soon Space",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=1,
+            renewal_date=now + timedelta(days=2),
+        )
+        t2 = Team(
+            owner_account_id=o2.id,
+            account_id="acct_cred_2",
+            name="Beta Later Space",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=1,
+            renewal_date=now + timedelta(days=25),
+        )
+        t3 = Team(
+            owner_account_id=o3.id,
+            account_id="acct_cred_3",
+            name="Gamma Banned Space",
+            subscription_status="deactivated",
+            seats_entitled=5,
+            seats_in_use=1,
+        )
+        db.add_all([t1, t2, t3])
+        db.flush()
+        db.add_all([
+            TeamMember(team_id=t1.id, remote_user_id="uc1", email=o1.email, role="account-owner"),
+            TeamMember(team_id=t2.id, remote_user_id="uc2", email=o2.email, role="account-owner"),
+            TeamMember(team_id=t3.id, remote_user_id="uc3", email=o3.email, role="account-owner"),
+        ])
+        db.commit()
+        t1_id, t2_id, t3_id = t1.id, t2.id, t3.id
+    finally:
+        db.close()
+
+    # 1. email_pass_2fa format outputs email----pass----2fa / email----pass / email cleanly
+    r_prev = test_client.post(
+        "/api/exports/preview",
+        json={"format": "email_pass_2fa", "role": "owner", "team_ids": [t1_id, t2_id, t3_id], "only_with_rt": False},
+    )
+    assert r_prev.status_code == 200, r_prev.text
+    assert r_prev.json()["filename"] == "team-rt-credentials.txt"
+    assert r_prev.json()["count"] == 3
+    lines = r_prev.json()["preview"].splitlines()
+    assert lines == [
+        "cred-o1@example.com----PassOne!123----JBSWY3DPEHPK3PXP",
+        "cred-o2@example.com----PassTwo!456",
+        "cred-o3@example.com",
+    ]
+
+    # 2. Download works and audit log MUST NOT leak passwords or TOTP secrets
+    r_dl = test_client.post(
+        "/api/exports/download",
+        json={"format": "email_pass_2fa", "role": "owner", "team_ids": [t1_id], "only_with_rt": False},
+    )
+    assert r_dl.status_code == 200
+    assert r_dl.text.strip() == "cred-o1@example.com----PassOne!123----JBSWY3DPEHPK3PXP"
+    db = SessionLocal()
+    try:
+        latest_log = db.query(OperationLog).order_by(OperationLog.id.desc()).first()
+        assert latest_log is not None
+        assert "PassOne!123" not in latest_log.message
+        assert "JBSWY3DPEHPK3PXP" not in latest_log.message
+    finally:
+        db.close()
+
+    # 3. Space filters: team_expiry=3d, team_status=deactivated, team_search="Beta Later"
+    r_exp = test_client.post(
+        "/api/exports/preview",
+        json={"format": "email_only", "role": "owner", "team_expiry": "3d", "only_with_rt": False},
+    )
+    assert r_exp.json()["preview"].splitlines() == ["cred-o1@example.com"]
+
+    r_ban = test_client.post(
+        "/api/exports/preview",
+        json={"format": "email_only", "role": "owner", "team_status": "deactivated", "only_with_rt": False},
+    )
+    assert r_ban.json()["preview"].splitlines() == ["cred-o3@example.com"]
+
+    r_srch = test_client.post(
+        "/api/exports/preview",
+        json={"format": "email_only", "role": "owner", "team_search": "Beta Later", "only_with_rt": False},
+    )
+    assert r_srch.json()["preview"].splitlines() == ["cred-o2@example.com"]
+
+
+def test_co_owner_search_filter_summary_and_export(test_client):
+    from backend.crypto import get_crypto
+    from backend.database import SessionLocal
+    from backend.models import Account, Team, TeamInvite, TeamMember
+
+    crypto = get_crypto()
+    db = SessionLocal()
+    try:
+        o1 = Account(
+            email="co-o1@example.com",
+            role="owner",
+            auth_status="active",
+            password_enc=crypto.encrypt("Pwd1!"),
+            totp_secret_enc=crypto.encrypt("JBSWY3DPEHPK3PXP"),
+        )
+        o2 = Account(
+            email="co-o2@example.com",
+            role="owner",
+            auth_status="active",
+            password_enc=crypto.encrypt("Pwd2!"),
+            totp_secret_enc=crypto.encrypt("MFRGGZDFMZTWQ2LK"),
+        )
+        o3 = Account(
+            email="co-o3@example.com",
+            role="owner",
+            auth_status="active",
+            password_enc=crypto.encrypt("Pwd3!"),
+        )
+        local_co = Account(
+            email="local-co@example.com",
+            role="member",
+            auth_status="active",
+            password_enc=crypto.encrypt("SubPwd!"),
+        )
+        db.add_all([o1, o2, o3, local_co])
+        db.flush()
+
+        t1 = Team(
+            owner_account_id=o1.id,
+            account_id="ws_co_1",
+            name="Alpha Pending Co",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=1,
+            pending_invites_count=1,
+        )
+        t2 = Team(
+            owner_account_id=o2.id,
+            account_id="ws_co_2",
+            name="Beta Joined Co",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=3,
+        )
+        t3 = Team(
+            owner_account_id=o3.id,
+            account_id="ws_co_3",
+            name="Gamma Banned Co",
+            subscription_status="deactivated",
+            seats_entitled=5,
+            seats_in_use=2,
+        )
+        db.add_all([t1, t2, t3])
+        db.flush()
+
+        db.add_all([
+            TeamMember(team_id=t1.id, remote_user_id="uo1", email=o1.email, role="account-owner"),
+            # External manually typed co-owner (NOT in Account table!) as pending invite on t1
+            TeamInvite(team_id=t1.id, remote_invite_id="inv_ext_1", email="ext-co@example.com", role="account-owner"),
+            # Joined external co-owner + joined local sub-account co-owner on t2
+            TeamMember(team_id=t2.id, remote_user_id="uo2", email=o2.email, role="account-owner"),
+            TeamMember(team_id=t2.id, remote_user_id="uext2", email="ext-co@example.com", role="account-owner"),
+            TeamMember(team_id=t2.id, remote_user_id="uloc2", email=local_co.email, role="account-owner"),
+            # Joined external co-owner on deactivated team t3
+            TeamMember(team_id=t3.id, remote_user_id="uo3", email=o3.email, role="account-owner"),
+            TeamMember(team_id=t3.id, remote_user_id="uext3", email="ext-co@example.com", role="account-owner"),
+        ])
+        db.commit()
+        t1_id, t2_id, t3_id = t1.id, t2.id, t3.id
+    finally:
+        db.close()
+
+    # 1. GET /api/teams exposes co_owner_emails & pending_owner_emails (excluding primary owner)
+    all_teams = {t["id"]: t for t in test_client.get("/api/teams").json()}
+    assert all_teams[t1_id]["co_owner_emails"] == []
+    assert all_teams[t1_id]["pending_owner_emails"] == ["ext-co@example.com"]
+    assert all_teams[t2_id]["co_owner_emails"] == ["ext-co@example.com", "local-co@example.com"]
+    assert all_teams[t2_id]["pending_owner_emails"] == []
+
+    # 2. Filter by co_owner query & generic search both find manual external co-owner
+    r_co = test_client.get("/api/teams?co_owner=ext-co")
+    assert r_co.status_code == 200
+    assert {t["id"] for t in r_co.json()} == {t1_id, t2_id, t3_id}
+
+    r_search = test_client.get("/api/teams?search=ext-co@example.com")
+    assert r_search.status_code == 200
+    assert {t["id"] for t in r_search.json()} == {t1_id, t2_id, t3_id}
+
+    # 3. GET /api/teams/co-owners summary distinguishes manual external vs local accounts
+    r_sum = test_client.get("/api/teams/co-owners")
+    assert r_sum.status_code == 200, r_sum.text
+    by_em = {row["email"]: row for row in r_sum.json()}
+    assert "ext-co@example.com" in by_em
+    ext_row = by_em["ext-co@example.com"]
+    assert ext_row["is_local_account"] is False
+    assert ext_row["joined_count"] == 2
+    assert ext_row["pending_count"] == 1
+    assert ext_row["active_team_count"] == 2
+    assert ext_row["total_count"] == 3
+
+    assert "local-co@example.com" in by_em
+    assert by_em["local-co@example.com"]["is_local_account"] is True
+    assert by_em["local-co@example.com"]["local_account_role"] == "member"
+
+    # 4. Route ordering check: GET /api/teams/{team_id} still works and includes co_owner_emails
+    r_det = test_client.get(f"/api/teams/{t2_id}")
+    assert r_det.status_code == 200
+    assert r_det.json()["co_owner_emails"] == ["ext-co@example.com", "local-co@example.com"]
+
+    # 5. Export by external manual co_owner_email (active teams only by default)
+    r_exp = test_client.post(
+        "/api/exports/preview",
+        json={
+            "format": "email_pass_2fa",
+            "role": "owner",
+            "co_owner_email": "ext-co@example.com",
+            "only_with_rt": False,
+        },
+    )
+    assert r_exp.status_code == 200, r_exp.text
+    assert r_exp.json()["count"] == 2
+    assert r_exp.json()["preview"].splitlines() == [
+        "co-o1@example.com----Pwd1!----JBSWY3DPEHPK3PXP",
+        "co-o2@example.com----Pwd2!----MFRGGZDFMZTWQ2LK",
+    ]
+
+    # 6. Export deactivated teams for same external co-owner when explicitly requested
+    r_exp_ban = test_client.post(
+        "/api/exports/preview",
+        json={
+            "format": "email_only",
+            "role": "owner",
+            "co_owner_email": "ext-co@example.com",
+            "team_status": "deactivated",
+            "only_with_rt": False,
+        },
+    )
+    assert r_exp_ban.status_code == 200
+    assert r_exp_ban.json()["preview"].splitlines() == ["co-o3@example.com"]
+
+    # 7. team_search in export also matches co-owner email
+    r_exp_srch = test_client.post(
+        "/api/exports/preview",
+        json={
+            "format": "email_only",
+            "role": "owner",
+            "team_search": "ext-co@example.com",
+            "only_with_rt": False,
+        },
+    )
+    assert r_exp_srch.status_code == 200
+    assert r_exp_srch.json()["preview"].splitlines() == [
+        "co-o1@example.com",
+        "co-o2@example.com",
+        "co-o3@example.com",
+    ]
+
+
+def test_batch_import_protects_rotated_2fa_and_patch_requires_force(test_client):
+    from backend.database import SessionLocal
+    from backend.models import OperationLog
+    from backend.services.totp_rotation import save_rotated_totp_secret
+
+    old_secret = "JBSWY3DPEHPK3PXP"
+    new_secret = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+    other_secret = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TF"
+
+    # 1. Initial batch import of two owners (neither rotated yet)
+    r_imp1 = test_client.post(
+        "/api/accounts/batch-import",
+        json={
+            "role": "owner",
+            "overwrite_existing": True,
+            "raw_text": (
+                f"rot-boss@example.com----OldPass1----{old_secret}\n"
+                f"plain-boss@example.com----OldPass2----{old_secret}"
+            ),
+        },
+    )
+    assert r_imp1.status_code == 200
+    rot_id, plain_id = r_imp1.json()["account_ids"]
+
+    # 2. Simulate online 2FA rotation on rot-boss ONLY
+    db = SessionLocal()
+    try:
+        save_rotated_totp_secret(db, rot_id, new_secret, had_existing=True)
+    finally:
+        db.close()
+
+    accs_by_id = {a["id"]: a for a in test_client.get("/api/accounts").json()}
+    assert accs_by_id[rot_id]["totp_rotated"] is True
+    assert accs_by_id[rot_id]["totp_rotated_at"] is not None
+    assert accs_by_id[plain_id]["totp_rotated"] is False
+
+    # 3. Re-paste old spreadsheet with overwrite_existing=True -> rot-boss 2FA MUST stay new_secret!
+    r_imp2 = test_client.post(
+        "/api/accounts/batch-import",
+        json={
+            "role": "owner",
+            "overwrite_existing": True,
+            "raw_text": (
+                f"rot-boss@example.com----UpdatedPass1----{old_secret}\n"
+                f"plain-boss@example.com----UpdatedPass2----{other_secret}"
+            ),
+        },
+    )
+    assert r_imp2.status_code == 200, r_imp2.text
+    body2 = r_imp2.json()
+    assert body2["updated"] == 2
+    assert body2["protected_2fa"] == 1
+    assert body2["protected_2fa_emails"] == ["rot-boss@example.com"]
+
+    # Rotated account kept NEW secret; unrotated account allowed typo fix to other_secret
+    assert test_client.get(f"/api/accounts/{rot_id}/secrets").json()["totp_secret"] == new_secret
+    assert test_client.get(f"/api/accounts/{plain_id}/secrets").json()["totp_secret"] == other_secret
+
+    # Password on rot-boss still updated cleanly without clobbering 2FA
+    r_prev = test_client.post(
+        "/api/exports/preview",
+        json={"format": "email_pass_2fa", "account_ids": [rot_id], "only_with_rt": False},
+    )
+    assert r_prev.json()["preview"] == f"rot-boss@example.com----UpdatedPass1----{new_secret}"
+
+    # Audit log mentions protection count without leaking secrets
+    db = SessionLocal()
+    try:
+        latest = db.query(OperationLog).order_by(OperationLog.id.desc()).first()
+        assert latest is not None
+        assert "保护线上已改 2FA 未覆盖 1 个" in latest.message
+        assert new_secret not in latest.message
+        assert old_secret not in latest.message
+    finally:
+        db.close()
+
+    # 4. PATCH /api/accounts/{rot_id} with different totp_secret rejects (409) without force_overwrite_totp
+    r_patch_block = test_client.patch(
+        f"/api/accounts/{rot_id}",
+        json={"totp_secret": old_secret},
+    )
+    assert r_patch_block.status_code == 409
+    assert test_client.get(f"/api/accounts/{rot_id}/secrets").json()["totp_secret"] == new_secret
+
+    # 5. PATCH without totp_secret (editing notes/label) succeeds cleanly
+    r_patch_meta = test_client.patch(
+        f"/api/accounts/{rot_id}",
+        json={"notes": "safe note update"},
+    )
+    assert r_patch_meta.status_code == 200
+    assert test_client.get(f"/api/accounts/{rot_id}/secrets").json()["totp_secret"] == new_secret
+
+    # 6. PATCH with explicit force_overwrite_totp=True succeeds and keeps account protected
+    r_patch_force = test_client.patch(
+        f"/api/accounts/{rot_id}",
+        json={"totp_secret": other_secret, "force_overwrite_totp": True},
+    )
+    assert r_patch_force.status_code == 200
+    assert r_patch_force.json()["totp_rotated"] is True
+    assert test_client.get(f"/api/accounts/{rot_id}/secrets").json()["totp_secret"] == other_secret
+
+    # 7. Batch importing an existing Team Owner under role='member' must NOT demote them
+    from backend.models import Team
+
+    db = SessionLocal()
+    try:
+        db.add(Team(owner_account_id=rot_id, account_id="ws_keep_owner", name="Keep Owner Team"))
+        db.commit()
+    finally:
+        db.close()
+
+    r_demote = test_client.post(
+        "/api/accounts/batch-import",
+        json={
+            "role": "member",
+            "overwrite_existing": True,
+            "raw_text": f"rot-boss@example.com----UpdatedPass1----{old_secret}",
+        },
+    )
+    assert r_demote.status_code == 200
+    assert r_demote.json()["protected_2fa"] == 1
+    refreshed = {a["id"]: a for a in test_client.get("/api/accounts").json()}[rot_id]
+    assert refreshed["role"] == "owner"
+    assert test_client.get(f"/api/accounts/{rot_id}/secrets").json()["totp_secret"] == other_secret
+
+
+
+
+
+
+
+
+
+
+

@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from backend.config import get_settings
 
@@ -19,16 +20,24 @@ def _configure_sqlite(dbapi_conn: Any, _connection_record: Any) -> None:
     try:
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("PRAGMA foreign_keys=ON;")
-        cursor.execute("PRAGMA busy_timeout=5000;")
+        cursor.execute("PRAGMA busy_timeout=15000;")
     finally:
         cursor.close()
 
 
 def build_engine(database_url: str | None = None) -> Engine:
     url = database_url or get_settings().resolved_database_url
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    eng = create_engine(url, connect_args=connect_args, future=True)
-    if url.startswith("sqlite"):
+    is_sqlite = url.startswith("sqlite")
+    connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
+    engine_kwargs: dict[str, Any] = {"connect_args": connect_args, "future": True}
+    # SQLAlchemy 2.0 defaults file-backed SQLite to QueuePool(5, 10), which exhausts
+    # when concurrent async tasks (sync-all / auto-refresh / login worker) hold sessions
+    # across slow network calls. NullPool opens/closes lightweight local file handles per
+    # SessionLocal() with WAL + busy_timeout, preventing pool starvation.
+    if is_sqlite and ":memory:" not in url:
+        engine_kwargs["poolclass"] = NullPool
+    eng = create_engine(url, **engine_kwargs)
+    if is_sqlite:
         event.listen(eng, "connect", _configure_sqlite)
     return eng
 
@@ -51,11 +60,103 @@ def _ensure_schema_compat() -> None:
     from sqlalchemy import inspect, text
 
     insp = inspect(engine)
-    if "browser_profiles" in insp.get_table_names():
+    tables = set(insp.get_table_names())
+    if "browser_profiles" in tables:
         cols = {c["name"] for c in insp.get_columns("browser_profiles")}
         if "exit_region" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE browser_profiles ADD COLUMN exit_region VARCHAR(8)"))
+    if "login_tasks" in tables:
+        lt_cols = {c["name"] for c in insp.get_columns("login_tasks")}
+        missing_lt_cols = [
+            (col, sql_def)
+            for col, sql_def in (
+                ("rotate_2fa", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("force_relogin", "BOOLEAN NOT NULL DEFAULT 0"),
+            )
+            if col not in lt_cols
+        ]
+        if missing_lt_cols:
+            with engine.begin() as conn:
+                for col, sql_def in missing_lt_cols:
+                    conn.execute(text(f"ALTER TABLE login_tasks ADD COLUMN {col} {sql_def}"))
+    if "teams" in tables:
+        team_cols = {c["name"] for c in insp.get_columns("teams")}
+        missing_team_cols = [
+            (col, sql_type)
+            for col, sql_type in (
+                ("renewal_date", "DATETIME"),
+                ("remote_created_at", "DATETIME"),
+                ("seat_price_amount", "VARCHAR(32)"),
+                ("seat_price_currency", "VARCHAR(16)"),
+            )
+            if col not in team_cols
+        ]
+        if missing_team_cols:
+            with engine.begin() as conn:
+                for col, sql_type in missing_team_cols:
+                    conn.execute(text(f"ALTER TABLE teams ADD COLUMN {col} {sql_type}"))
+    if "accounts" in tables:
+        acc_cols = {c["name"] for c in insp.get_columns("accounts")}
+        if "totp_rotated_at" not in acc_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE accounts ADD COLUMN totp_rotated_at DATETIME"))
+        if "login_tasks" in tables or "operation_logs" in tables:
+            with engine.begin() as conn:
+                if "login_tasks" in tables:
+                    lt_cols_now = {c["name"] for c in insp.get_columns("login_tasks")}
+                    if {"rotate_2fa", "status", "account_id", "created_at", "finished_at"}.issubset(lt_cols_now):
+                        conn.execute(
+                            text(
+                                """
+                                UPDATE accounts
+                                SET totp_rotated_at = COALESCE(
+                                    (
+                                        SELECT MAX(COALESCE(lt.finished_at, lt.created_at))
+                                        FROM login_tasks lt
+                                        WHERE lt.account_id = accounts.id
+                                          AND lt.rotate_2fa = 1
+                                          AND lt.status = 'succeeded'
+                                    ),
+                                    updated_at
+                                )
+                                WHERE totp_rotated_at IS NULL
+                                  AND totp_secret_enc IS NOT NULL
+                                  AND EXISTS (
+                                      SELECT 1 FROM login_tasks lt
+                                      WHERE lt.account_id = accounts.id
+                                        AND lt.rotate_2fa = 1
+                                        AND lt.status = 'succeeded'
+                                  )
+                                """
+                            )
+                        )
+                if "operation_logs" in tables:
+                    ol_cols_now = {c["name"] for c in insp.get_columns("operation_logs")}
+                    if {"target", "message", "created_at"}.issubset(ol_cols_now):
+                        conn.execute(
+                            text(
+                                """
+                                UPDATE accounts
+                                SET totp_rotated_at = COALESCE(
+                                    (
+                                        SELECT MAX(ol.created_at)
+                                        FROM operation_logs ol
+                                        WHERE lower(ol.target) = lower(accounts.email)
+                                          AND ol.message LIKE '%2FA 已%'
+                                    ),
+                                    updated_at
+                                )
+                                WHERE totp_rotated_at IS NULL
+                                  AND totp_secret_enc IS NOT NULL
+                                  AND EXISTS (
+                                      SELECT 1 FROM operation_logs ol
+                                      WHERE lower(ol.target) = lower(accounts.email)
+                                        AND ol.message LIKE '%2FA 已%'
+                                  )
+                                """
+                            )
+                        )
 
 
 def init_db() -> None:

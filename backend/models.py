@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.crypto import utcnow
@@ -23,6 +23,7 @@ class Account(Base):
     # Encrypted login credentials
     password_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    totp_rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # Optional per-account proxy override (http:// or socks5://)
     proxy_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -80,6 +81,10 @@ class Team(Base):
     pending_invites_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     active_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    renewal_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    remote_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    seat_price_amount: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    seat_price_currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -136,6 +141,8 @@ class LoginTask(Base):
     )
     mode: Mapped[str] = mapped_column(String(32), default="oauth_and_session", nullable=False)
     target_workspace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    rotate_2fa: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    force_relogin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False, index=True)
     # queued | running | needs_human | succeeded | failed | cancelled
     step: Mapped[str] = mapped_column(String(128), default="queued", nullable=False)

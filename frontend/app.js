@@ -4,11 +4,37 @@
   const state = {
     view: "teams",
     teams: [],
+    teamStatusFilter: "all",
+    teamSeatsFilter: "all",
+    teamDualOwnerFilter: "all",
+    teamExpiryFilter: "all",
+    teamSortBy: "default",
+    teamSearch: "",
+    teamCoOwnerFilter: "",
+    coOwnersCache: [],
+    calDateMode: "expiry",
+    calStatusFilter: "all",
+    calYear: new Date().getFullYear(),
+    calMonth: new Date().getMonth() + 1,
+    calSelectedDate: null,
+    calDaySearch: "",
+    calInitialized: false,
     accounts: [],
+    accountsTotalCount: 0,
     accountRoleFilter: "all",
+    accountAuthStatusFilter: "all",
+    accountTeamFilter: "all",
+    accountExpiryFilter: "all",
     accountRtFilter: "all",
+    accountAtFilter: "all",
+    accountStFilter: "all",
+    accountSortBy: "default",
     accountSearch: "",
+    accountLoadSeq: 0,
     selectedAccountIds: new Set(),
+    expandedAccountTeams: new Set(),
+    exportMembersCache: [],
+    exportSelectedTeamIds: new Set(),
     profiles: [],
     profilesMeta: { chrome_installed: false, chrome_path: null, active_window: null },
     profileRoleFilter: "all",
@@ -83,6 +109,394 @@
     }
   }
 
+  function formatDateTimeFull(iso) {
+    if (!iso) return "—";
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    } catch {
+      return iso;
+    }
+  }
+
+  function toLocalDateKey(iso) {
+    if (!iso) return "";
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function toLocalTimeOnly(iso) {
+    if (!iso) return "";
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function calMonthKey(year, month) {
+    return `${year}-${String(month).padStart(2, "0")}`;
+  }
+
+  function getCalendarScopedTeams() {
+    const f = state.calStatusFilter;
+    return (state.teams || []).filter((t) => {
+      const st = (t.subscription_status || "").toLowerCase();
+      if (f === "active") return st === "active";
+      if (f === "no_dual") return st === "active" && Number(t.owners_count || 0) < 2;
+      if (f === "deactivated") return st === "deactivated" || st === "banned";
+      return true;
+    });
+  }
+
+  function buildCalendarIndex(teams) {
+    const mode = state.calDateMode;
+    const byDate = new Map(); // YYYY-MM-DD -> { created: [{team, iso}], expiry: [{team, iso}] }
+    const monthSets = new Map(); // YYYY-MM -> { allIds: Set, created: number, expiry: number }
+    const missing = [];
+
+    const ensureDay = (key) => {
+      if (!byDate.has(key)) byDate.set(key, { created: [], expiry: [] });
+      return byDate.get(key);
+    };
+    const ensureMonth = (mkey) => {
+      if (!monthSets.has(mkey)) monthSets.set(mkey, { allIds: new Set(), created: 0, expiry: 0 });
+      return monthSets.get(mkey);
+    };
+
+    for (const t of teams) {
+      const createdIso = t.workspace_created_at || t.created_at || "";
+      const expiryIso = t.renewal_date || t.active_until || "";
+      const createdKey = toLocalDateKey(createdIso);
+      const expiryKey = toLocalDateKey(expiryIso);
+
+      let placed = false;
+      if ((mode === "created" || mode === "both") && createdKey) {
+        ensureDay(createdKey).created.push({ team: t, iso: createdIso, kind: "created" });
+        const m = ensureMonth(createdKey.slice(0, 7));
+        m.allIds.add(t.id);
+        m.created += 1;
+        placed = true;
+      }
+      if ((mode === "expiry" || mode === "both") && expiryKey) {
+        ensureDay(expiryKey).expiry.push({ team: t, iso: expiryIso, kind: "expiry" });
+        const m = ensureMonth(expiryKey.slice(0, 7));
+        m.allIds.add(t.id);
+        m.expiry += 1;
+        placed = true;
+      }
+      if (!placed) {
+        missing.push(t);
+      }
+    }
+
+    const activeMonths = Array.from(monthSets.keys()).sort();
+    return { byDate, monthSets, activeMonths, missing };
+  }
+
+  let lastCalendarIndex = null;
+
+  function renderCalendar(opts = {}) {
+    const gridEl = $("calGrid");
+    if (!gridEl) return;
+    const scoped = getCalendarScopedTeams();
+    const index = buildCalendarIndex(scoped);
+    lastCalendarIndex = index;
+
+    const mode = state.calDateMode;
+    const now = new Date();
+    const todayKey = toLocalDateKey(now.toISOString());
+    const todayMonthKey = calMonthKey(now.getFullYear(), now.getMonth() + 1);
+
+    let curMKey = calMonthKey(state.calYear, state.calMonth);
+    if (opts.autoJump && !index.monthSets.has(curMKey) && index.activeMonths.length) {
+      let targetMKey = index.activeMonths[0];
+      if (mode === "expiry") {
+        targetMKey = index.activeMonths.find((mk) => mk >= todayMonthKey) || index.activeMonths[index.activeMonths.length - 1];
+      } else {
+        const past = index.activeMonths.filter((mk) => mk <= todayMonthKey);
+        targetMKey = past.length ? past[past.length - 1] : index.activeMonths[0];
+      }
+      const [yy, mm] = targetMKey.split("-").map(Number);
+      state.calYear = yy;
+      state.calMonth = mm;
+      curMKey = targetMKey;
+    }
+
+    if ($("calMonthPicker")) $("calMonthPicker").value = curMKey;
+
+    // Active months quick-jump chips
+    const chipsEl = $("calMonthChips");
+    if (chipsEl) {
+      if (!index.activeMonths.length) {
+        chipsEl.innerHTML = `<span class="muted text-xs">当前筛选下暂无带日期的空间</span>`;
+      } else {
+        chipsEl.innerHTML = index.activeMonths.map((mk) => {
+          const info = index.monthSets.get(mk);
+          const countLabel = mode === "both"
+            ? `创${info.created} / 满${info.expiry}`
+            : `${info.allIds.size}车`;
+          return `<button type="button" class="cal-month-chip ${mk === curMKey ? "active" : ""}" data-cal-jump-month="${mk}">${mk} · ${countLabel}</button>`;
+        }).join("");
+      }
+    }
+
+    // Gather month stats
+    const monthUniqueMap = new Map();
+    let monthCreatedTotal = 0;
+    let monthExpiryTotal = 0;
+    let peakKey = "";
+    let peakCount = 0;
+    let maxDayHeat = 0;
+
+    for (const [dkey, bucket] of index.byDate.entries()) {
+      if (!dkey.startsWith(`${curMKey}-`)) continue;
+      const dayItems = mode === "created"
+        ? bucket.created
+        : (mode === "expiry" ? bucket.expiry : [...bucket.created, ...bucket.expiry]);
+      const cnt = mode === "both" ? (bucket.created.length + bucket.expiry.length) : dayItems.length;
+      if (cnt > maxDayHeat) maxDayHeat = cnt;
+      if (cnt > peakCount) {
+        peakCount = cnt;
+        peakKey = dkey;
+      }
+      monthCreatedTotal += bucket.created.length;
+      monthExpiryTotal += bucket.expiry.length;
+      for (const it of dayItems) {
+        monthUniqueMap.set(it.team.id, it.team);
+      }
+    }
+
+    const monthTeams = Array.from(monthUniqueMap.values());
+    const sumEntitled = monthTeams.reduce((s, t) => s + Number(t.seats_entitled || 0), 0);
+    const sumAvail = monthTeams.reduce((s, t) => s + Number(t.seats_available || 0), 0);
+    const singleOwnerCnt = monthTeams.filter((t) => (t.subscription_status || "").toLowerCase() === "active" && Number(t.owners_count || 0) < 2).length;
+    const bannedCnt = monthTeams.filter((t) => ["deactivated", "banned"].includes((t.subscription_status || "").toLowerCase())).length;
+
+    if ($("calStatMonthLabel")) {
+      $("calStatMonthLabel").textContent = mode === "created"
+        ? "本月创建空间数"
+        : (mode === "expiry" ? "本月到期空间数" : "本月创建 / 到期空间数");
+    }
+    if ($("calStatMonthTeams")) {
+      $("calStatMonthTeams").textContent = mode === "both"
+        ? `创 ${monthCreatedTotal} / 到期 ${monthExpiryTotal}`
+        : String(monthTeams.length);
+    }
+    if ($("calStatPeakDay")) {
+      $("calStatPeakDay").textContent = peakKey ? `${peakKey.slice(5)} · ${peakCount} 个` : "—";
+    }
+    if ($("calStatSeats")) {
+      $("calStatSeats").textContent = `${sumEntitled} / 余 ${sumAvail}`;
+    }
+    if ($("calStatRisk")) {
+      $("calStatRisk").textContent = `${singleOwnerCnt} / ${bannedCnt}`;
+    }
+
+    // Keep selected day valid inside displayed month (or auto-select peak day)
+    if (state.calSelectedDate !== "__missing__") {
+      if (!state.calSelectedDate || !state.calSelectedDate.startsWith(`${curMKey}-`)) {
+        if (todayKey.startsWith(`${curMKey}-`) && index.byDate.has(todayKey)) {
+          state.calSelectedDate = todayKey;
+        } else if (peakKey) {
+          state.calSelectedDate = peakKey;
+        } else {
+          state.calSelectedDate = null;
+        }
+      }
+    }
+
+    // Build Monday-first grid cells for (state.calYear, state.calMonth)
+    const firstDay = new Date(state.calYear, state.calMonth - 1, 1);
+    const daysInMonth = new Date(state.calYear, state.calMonth, 0).getDate();
+    const startWeekdayMon = (firstDay.getDay() + 6) % 7; // Mon=0..Sun=6
+    const totalCells = Math.ceil((startWeekdayMon + daysInMonth) / 7) * 7;
+
+    const cellsHtml = [];
+    for (let i = 0; i < totalCells; i += 1) {
+      const cellDate = new Date(state.calYear, state.calMonth - 1, 1 - startWeekdayMon + i);
+      const pad = (n) => String(n).padStart(2, "0");
+      const dkey = `${cellDate.getFullYear()}-${pad(cellDate.getMonth() + 1)}-${pad(cellDate.getDate())}`;
+      const isOtherMonth = cellDate.getMonth() !== (state.calMonth - 1);
+      const isToday = dkey === todayKey;
+      const isSelected = dkey === state.calSelectedDate;
+      const bucket = index.byDate.get(dkey);
+      const cList = bucket ? bucket.created : [];
+      const eList = bucket ? bucket.expiry : [];
+      const totalDay = mode === "created" ? cList.length : (mode === "expiry" ? eList.length : (cList.length + eList.length));
+
+      let heatClass = "";
+      if (!isOtherMonth && totalDay > 0 && maxDayHeat > 0) {
+        const ratio = totalDay / maxDayHeat;
+        if (ratio >= 0.75) heatClass = "cal-heat-4";
+        else if (ratio >= 0.45) heatClass = "cal-heat-3";
+        else if (ratio >= 0.2) heatClass = "cal-heat-2";
+        else heatClass = "cal-heat-1";
+      }
+
+      let bodyHtml = "";
+      if (totalDay > 0) {
+        if (mode === "both") {
+          bodyHtml = `
+            <div class="cal-dual-badges">
+              ${cList.length ? `<span class="cal-dual-pill is-created"><span>创</span><span>${cList.length}</span></span>` : ""}
+              ${eList.length ? `<span class="cal-dual-pill is-expiry"><span>期</span><span>${eList.length}</span></span>` : ""}
+            </div>
+          `;
+        } else {
+          const items = mode === "created" ? cList : eList;
+          const dayBanned = items.filter((x) => ["deactivated", "banned"].includes((x.team.subscription_status || "").toLowerCase())).length;
+          const dayAvail = items.reduce((s, x) => s + Number(x.team.seats_available || 0), 0);
+          const metaParts = [];
+          if (dayBanned > 0) metaParts.push(`⛔${dayBanned}`);
+          metaParts.push(`余${dayAvail}位`);
+          bodyHtml = `
+            <div class="cal-cell-body">
+              <div class="cal-count-main">${totalDay}<span class="cal-count-unit">空间</span></div>
+              <div class="cal-cell-meta">${metaParts.join(" · ")}</div>
+            </div>
+          `;
+        }
+      }
+
+      const cls = [
+        "cal-cell",
+        mode === "expiry" ? "mode-expiry" : "",
+        isOtherMonth ? "is-other-month" : "",
+        isToday ? "is-today" : "",
+        heatClass,
+        isSelected ? "is-selected" : "",
+      ].filter(Boolean).join(" ");
+
+      cellsHtml.push(`
+        <button type="button" class="${cls}" data-cal-date="${dkey}">
+          <div class="cal-cell-head">
+            <span class="cal-day-num">${cellDate.getDate()}</span>
+            ${isToday ? `<span class="cal-today-tag">今</span>` : ""}
+          </div>
+          ${bodyHtml}
+        </button>
+      `);
+    }
+    gridEl.innerHTML = cellsHtml.join("");
+
+    // Missing date footer
+    const missEl = $("calMissingDateNote");
+    if (missEl) {
+      if (index.missing.length > 0) {
+        missEl.innerHTML = `
+          <span>另有 <strong class="mono">${index.missing.length}</strong> 个空间缺少该维度的日期字段</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnCalShowMissing">查看列表</button>
+        `;
+        missEl.classList.remove("hidden");
+      } else {
+        missEl.classList.add("hidden");
+        missEl.innerHTML = "";
+      }
+    }
+
+    renderCalendarDayPanel(index);
+  }
+
+  function renderCalendarDayPanel(indexArg) {
+    const index = indexArg || lastCalendarIndex;
+    const listEl = $("calDayList");
+    if (!listEl || !index) return;
+
+    const mode = state.calDateMode;
+    const sel = state.calSelectedDate;
+    const q = (state.calDaySearch || "").trim().toLowerCase();
+
+    let entries = [];
+    if (sel === "__missing__") {
+      if ($("calDetailTitle")) $("calDetailTitle").textContent = "缺少日期的空间";
+      if ($("calDetailSub")) $("calDetailSub").textContent = mode === "created" ? "无创建日期" : "无到期日期";
+      entries = index.missing.map((team) => ({ team, iso: "", kind: mode }));
+    } else if (sel) {
+      const bucket = index.byDate.get(sel) || { created: [], expiry: [] };
+      const modeText = mode === "created" ? "创建日期" : (mode === "expiry" ? "到期 / 账单日期" : "创建 + 到期");
+      if ($("calDetailTitle")) $("calDetailTitle").textContent = sel;
+      if ($("calDetailSub")) $("calDetailSub").textContent = modeText;
+      if (mode === "created") entries = [...bucket.created];
+      else if (mode === "expiry") entries = [...bucket.expiry];
+      else entries = [...bucket.created, ...bucket.expiry];
+      entries.sort((a, b) => (a.iso || "").localeCompare(b.iso || ""));
+    } else {
+      if ($("calDetailTitle")) $("calDetailTitle").textContent = "当日空间明细";
+      if ($("calDetailSub")) $("calDetailSub").textContent = "点击左侧任意日期查看";
+    }
+
+    const filtered = q
+      ? entries.filter((x) => {
+        const coPart = [...(x.team.co_owner_emails || []), ...(x.team.pending_owner_emails || [])].join(" ");
+        const hay = `${x.team.name || ""} ${x.team.owner_email || ""} ${x.team.account_id || ""} ${coPart}`.toLowerCase();
+        return hay.includes(q);
+      })
+      : entries;
+
+    if ($("calDetailBadge")) {
+      $("calDetailBadge").textContent = `${filtered.length} 空间`;
+    }
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="empty-state" style="padding:26px 14px">${sel ? "该日期下暂无匹配空间" : "请点击左侧日历中的任意日期"}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered.map(({ team: t, iso, kind }) => {
+      const st = (t.subscription_status || "").toLowerCase();
+      const isBan = st === "deactivated" || st === "banned";
+      const timeStr = toLocalTimeOnly(iso) || "—";
+      const oc = Number(t.owners_count || 0);
+      const kindTag = mode === "both"
+        ? (kind === "created" ? `<span class="pill pill-emerald">创</span>` : `<span class="pill pill-amber">期</span>`)
+        : "";
+      const statusTag = isBan
+        ? `<span class="pill pill-crimson">⛔ 空间已封禁</span>`
+        : (st === "expired" ? `<span class="pill pill-amber">已过期</span>` : `<span class="pill pill-emerald">active</span>`);
+      const ownerTag = oc >= 2
+        ? `<span class="pill pill-emerald">👑 ${oc}所有者</span>`
+        : `<span class="pill pill-amber">👑 ${oc}所有者</span>`;
+      const priceTag = t.seat_price_formatted
+        ? `<span class="pill pill-cyan">+1席 ${escapeHtml(t.seat_price_formatted)}</span>`
+        : "";
+      const coOwnerLineParts = [
+        ...(t.co_owner_emails || []).map((em) => `👑 ${em}`),
+        ...(t.pending_owner_emails || []).map((em) => `⏳ ${em}`),
+      ];
+      const coOwnerSub = coOwnerLineParts.length
+        ? `<div class="mono text-xs text-cyan" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="子所有者: ${escapeHtml(coOwnerLineParts.join(", "))}">子所有者: ${escapeHtml(coOwnerLineParts.join(" · "))}</div>`
+        : "";
+      return `
+        <div class="cal-day-item ${isBan ? "is-banned" : ""}" data-cal-open-team="${t.id}">
+          <div class="cal-day-item-top">
+            <span class="cal-day-item-name">${escapeHtml(t.name)}</span>
+            <span class="mono text-xs muted" style="flex-shrink:0">${kindTag} ${escapeHtml(timeStr)}</span>
+          </div>
+          <div class="mono text-xs muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.owner_email)}</div>
+          ${coOwnerSub}
+          <div class="badge-row" style="margin-top:2px">
+            ${statusTag}
+            ${ownerTag}
+            <span class="pill pill-muted mono">${t.seats_in_use}/${t.seats_entitled || "?"} · 余${t.seats_available}</span>
+            ${priceTag}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
   function toast(message, type = "ok") {
     const el = document.createElement("div");
     el.className = `toast ${type === "error" ? "error" : type === "amber" ? "amber" : ""}`;
@@ -111,11 +525,13 @@
   }
 
   async function api(path, options = {}) {
+    const includeMeta = !!options.includeMeta;
     const opts = {
       credentials: "same-origin",
       headers: { ...(options.headers || {}) },
       ...options,
     };
+    delete opts.includeMeta;
     if (opts.body && typeof opts.body !== "string" && !(opts.body instanceof FormData)) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
@@ -137,7 +553,8 @@
     }
     const ct = resp.headers.get("content-type") || "";
     if (ct.includes("application/json")) {
-      return resp.json();
+      const data = await resp.json();
+      return includeMeta ? { data, headers: resp.headers } : data;
     }
     return resp;
   }
@@ -206,11 +623,17 @@
     document.querySelectorAll(".view-section").forEach((sec) => {
       sec.classList.toggle("active", sec.id === `view-${viewName}`);
     });
-    if (viewName === "settings") {
+    if (viewName === "calendar") {
+      const firstOpen = !state.calInitialized;
+      state.calInitialized = true;
+      renderCalendar({ autoJump: firstOpen });
+    } else if (viewName === "settings") {
       loadSettings();
       loadLogs();
     } else if (viewName === "export") {
       populateExportTeams();
+      populateExportMemberAccounts();
+      loadCoOwners().catch(() => {});
     } else if (viewName === "profiles") {
       loadProfiles();
     } else if (viewName === "login") {
@@ -237,6 +660,8 @@
 
     $("navTeamCount").textContent = data.teams.total;
     $("navAccountCount").textContent = data.accounts.total;
+    state.accountsTotalCount = data.accounts.total;
+    updateAccountFilterSummary();
     $("navRtCount").textContent = data.accounts.with_rt;
     $("sideFreeSeats").textContent = data.teams.seats_available;
     $("sideMemberRt").textContent = data.accounts.member_with_rt;
@@ -249,21 +674,318 @@
     } else {
       qBadge.classList.add("hidden");
     }
+    renderRiskSummary(data);
+  }
+
+  function renderRiskSummary(data) {
+    const bar = $("riskSummaryBar");
+    if (!bar || !data) return;
+    const chips = [];
+    const accBanned = Number(data.accounts?.banned || 0);
+    const teamBanned = Number(data.teams?.deactivated || 0);
+    const exp7d = Number(data.teams?.expiring_7d || 0);
+    const noDual = Number(data.teams?.without_dual_owner || 0);
+    const ownersNoTeam = Number(data.accounts?.owners_without_team || 0);
+
+    if (accBanned > 0) {
+      chips.push(`<button type="button" class="risk-chip risk-chip-crimson" data-risk-jump="banned_accounts">⛔ ${accBanned} 个账号已封禁</button>`);
+    }
+    if (teamBanned > 0) {
+      chips.push(`<button type="button" class="risk-chip risk-chip-crimson" data-risk-jump="banned_teams">🚫 ${teamBanned} 个空间已封禁</button>`);
+    }
+    if (exp7d > 0) {
+      chips.push(`<button type="button" class="risk-chip risk-chip-amber" data-risk-jump="expiring_teams">⏰ ${exp7d} 个空间 7 天内到期</button>`);
+    }
+    if (noDual > 0) {
+      chips.push(`<button type="button" class="risk-chip risk-chip-amber" data-risk-jump="single_owner_teams">👑 ${noDual} 个空间无双所有者</button>`);
+    }
+    if (ownersNoTeam > 0) {
+      chips.push(`<button type="button" class="risk-chip risk-chip-cyan" data-risk-jump="owners_no_team">👤 ${ownersNoTeam} 个母号无车队</button>`);
+    }
+
+    if (!chips.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.innerHTML = `<span class="risk-summary-label">快捷巡检</span>${chips.join("")}`;
+    bar.classList.remove("hidden");
+  }
+
+  function hasActiveTeamFilters() {
+    return (
+      state.teamStatusFilter !== "all" ||
+      state.teamSeatsFilter !== "all" ||
+      state.teamDualOwnerFilter !== "all" ||
+      state.teamExpiryFilter !== "all" ||
+      state.teamSortBy !== "default" ||
+      state.teamSearch.trim() !== "" ||
+      state.teamCoOwnerFilter.trim() !== ""
+    );
+  }
+
+  function updateTeamFilterSummary(shownCount) {
+    const active = hasActiveTeamFilters();
+    const total = state.teams.length;
+    const countEl = $("teamFilterCount");
+    if (countEl) {
+      countEl.textContent = active ? `显示 ${shownCount} / 共 ${total}` : `共 ${total} 个车队`;
+      countEl.classList.toggle("is-filtered", active);
+    }
+    const resetBtn = $("btnResetTeamFilters");
+    if (resetBtn) resetBtn.classList.toggle("hidden", !active);
+    const expBtn = $("btnExportFilteredTeams");
+    if (expBtn) expBtn.classList.toggle("hidden", !(active && shownCount > 0));
+
+    const mark = (id, isOn) => {
+      const el = $(id);
+      if (el) el.classList.toggle("is-filtered", !!isOn);
+    };
+    mark("teamSeatsFilter", state.teamSeatsFilter !== "all");
+    mark("teamDualOwnerFilter", state.teamDualOwnerFilter !== "all");
+    mark("teamExpiryFilter", state.teamExpiryFilter !== "all");
+    mark("teamSortSelect", state.teamSortBy !== "default");
+    mark("teamSearch", state.teamSearch.trim() !== "");
+    mark("teamCoOwnerFilter", state.teamCoOwnerFilter.trim() !== "");
+  }
+
+  function resetTeamFilters(rerender = true) {
+    state.teamStatusFilter = "all";
+    state.teamSeatsFilter = "all";
+    state.teamDualOwnerFilter = "all";
+    state.teamExpiryFilter = "all";
+    state.teamSortBy = "default";
+    state.teamSearch = "";
+    state.teamCoOwnerFilter = "";
+    $("teamStatusFilter")
+      ?.querySelectorAll(".seg-btn")
+      .forEach((b) => b.classList.toggle("active", b.dataset.teamStatus === "all"));
+    if ($("teamSeatsFilter")) $("teamSeatsFilter").value = "all";
+    if ($("teamDualOwnerFilter")) $("teamDualOwnerFilter").value = "all";
+    if ($("teamExpiryFilter")) $("teamExpiryFilter").value = "all";
+    if ($("teamSortSelect")) $("teamSortSelect").value = "default";
+    if ($("teamSearch")) $("teamSearch").value = "";
+    if ($("teamCoOwnerFilter")) $("teamCoOwnerFilter").value = "";
+    if (rerender) renderTeams();
+  }
+
+  function getFilteredTeams() {
+    const nowMs = Date.now();
+    const q = state.teamSearch.trim().toLowerCase();
+    const coQ = state.teamCoOwnerFilter.trim().toLowerCase();
+    const dayMs = 86400 * 1000;
+    const expDays = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 };
+
+    const list = state.teams.filter((t) => {
+      const subSt = (t.subscription_status || "").toLowerCase();
+      const coAll = [...(t.co_owner_emails || []), ...(t.pending_owner_emails || [])];
+      if (coQ) {
+        if (!coAll.some((em) => String(em).toLowerCase().includes(coQ))) return false;
+      }
+      if (q) {
+        const hay = `${t.name || ""} ${t.owner_email || ""} ${t.account_id || ""} ${coAll.join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (state.teamStatusFilter === "active" && subSt !== "active") return false;
+      if (state.teamStatusFilter === "deactivated" && subSt !== "deactivated" && subSt !== "banned") return false;
+      if (state.teamStatusFilter === "attention") {
+        const hasIssue = subSt !== "active" || !!t.sync_error || t.owner_auth_status === "banned";
+        if (!hasIssue) return false;
+      }
+
+      const avail = Number(t.seats_available || 0);
+      if (state.teamSeatsFilter === "avail" && avail <= 0) return false;
+      if (state.teamSeatsFilter === "full" && avail > 0) return false;
+
+      const oc = Number(t.owners_count || 0);
+      const poc = Number(t.pending_owner_invites_count || 0);
+      if (state.teamDualOwnerFilter === "no" && oc >= 2) return false;
+      if (state.teamDualOwnerFilter === "no_incl_pending" && (oc + poc) >= 2) return false;
+      if (state.teamDualOwnerFilter === "yes" && oc < 2) return false;
+
+      const effIso = t.renewal_date || t.active_until;
+      const effMs = effIso ? Date.parse(effIso) : NaN;
+      if (state.teamExpiryFilter === "expired") {
+        if (Number.isNaN(effMs) || effMs > nowMs) return false;
+      } else if (expDays[state.teamExpiryFilter]) {
+        const cutoff = nowMs + expDays[state.teamExpiryFilter] * dayMs;
+        if (Number.isNaN(effMs) || effMs > cutoff) return false;
+      } else if (state.teamExpiryFilter === "missing") {
+        if (t.renewal_date) return false;
+      }
+      return true;
+    });
+
+    const sortBy = state.teamSortBy;
+    if (sortBy === "expiry_asc" || sortBy === "expiry_desc") {
+      list.sort((a, b) => {
+        const ta = (a.renewal_date || a.active_until) ? Date.parse(a.renewal_date || a.active_until) : NaN;
+        const tb = (b.renewal_date || b.active_until) ? Date.parse(b.renewal_date || b.active_until) : NaN;
+        if (Number.isNaN(ta) && Number.isNaN(tb)) return b.id - a.id;
+        if (Number.isNaN(ta)) return 1;
+        if (Number.isNaN(tb)) return -1;
+        return sortBy === "expiry_asc" ? ta - tb : tb - ta;
+      });
+    } else if (sortBy === "avail_desc") {
+      list.sort((a, b) => (b.seats_available || 0) - (a.seats_available || 0) || b.id - a.id);
+    } else if (sortBy === "owners_asc") {
+      list.sort((a, b) => (a.owners_count || 0) - (b.owners_count || 0) || (a.pending_owner_invites_count || 0) - (b.pending_owner_invites_count || 0) || b.id - a.id);
+    } else if (sortBy === "price_asc" || sortBy === "price_desc") {
+      list.sort((a, b) => {
+        const pa = a.seat_price_amount !== null && a.seat_price_amount !== undefined ? Number(a.seat_price_amount) : NaN;
+        const pb = b.seat_price_amount !== null && b.seat_price_amount !== undefined ? Number(b.seat_price_amount) : NaN;
+        if (Number.isNaN(pa) && Number.isNaN(pb)) return b.id - a.id;
+        if (Number.isNaN(pa)) return 1;
+        if (Number.isNaN(pb)) return -1;
+        return sortBy === "price_asc" ? pa - pb : pb - pa;
+      });
+    } else if (sortBy === "name_asc") {
+      list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+    }
+    return list;
+  }
+
+  function renderExpiryCountdownPill(iso) {
+    if (!iso) return "";
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) return "";
+    const diffMs = ms - Date.now();
+    if (diffMs <= 0) {
+      return `<span class="pill pill-crimson">已过期</span>`;
+    }
+    const days = Math.ceil(diffMs / (86400 * 1000));
+    if (days <= 3) {
+      return `<span class="pill pill-crimson">剩 ${days} 天</span>`;
+    }
+    if (days <= 7) {
+      return `<span class="pill pill-amber">剩 ${days} 天</span>`;
+    }
+    return `<span class="muted text-xs">剩${days}天</span>`;
+  }
+
+  function populateCoOwnerDatalists() {
+    const items = state.coOwnersCache || [];
+    const optionsHtml = items.map((item) => {
+      const kind = item.is_local_account ? "本地账号" : "外部手填";
+      const countParts = [];
+      if (item.joined_count) countParts.push(`${item.joined_count}已入`);
+      if (item.pending_count) countParts.push(`${item.pending_count}待邀`);
+      const label = `${kind} · ${countParts.join("/") || `${item.total_count}车`}`;
+      return `<option value="${escapeHtml(item.email)}" label="${escapeHtml(label)}"></option>`;
+    }).join("");
+    if ($("teamCoOwnerList")) $("teamCoOwnerList").innerHTML = optionsHtml;
+    if ($("exportCoOwnerList")) $("exportCoOwnerList").innerHTML = optionsHtml;
+  }
+
+  async function loadCoOwners() {
+    try {
+      state.coOwnersCache = await api("/api/teams/co-owners");
+      populateCoOwnerDatalists();
+    } catch {
+      // Non-fatal: keep existing datalist options
+    }
   }
 
   async function loadTeams() {
     state.teams = await api("/api/teams");
     renderTeams();
+    if (state.view === "calendar") renderCalendar();
     populateExportTeams();
+    loadCoOwners().catch(() => {});
+  }
+
+  function hasActiveAccountFilters() {
+    return (
+      state.accountRoleFilter !== "all" ||
+      state.accountAuthStatusFilter !== "all" ||
+      state.accountTeamFilter !== "all" ||
+      state.accountExpiryFilter !== "all" ||
+      state.accountRtFilter !== "all" ||
+      state.accountAtFilter !== "all" ||
+      state.accountStFilter !== "all" ||
+      state.accountSortBy !== "default" ||
+      state.accountSearch.trim() !== ""
+    );
+  }
+
+  function updateAccountFilterSummary() {
+    const active = hasActiveAccountFilters();
+    const shown = state.accounts.length;
+    const total = Math.max(shown, Number(state.accountsTotalCount) || 0);
+    const countEl = $("accountFilterCount");
+    if (countEl) {
+      countEl.textContent = active ? `显示 ${shown} / 共 ${total}` : `共 ${total} 个账号`;
+      countEl.classList.toggle("is-filtered", active);
+    }
+    const resetBtn = $("btnResetAccountFilters");
+    if (resetBtn) resetBtn.classList.toggle("hidden", !active);
+
+    const mark = (id, isOn) => {
+      const el = $(id);
+      if (el) el.classList.toggle("is-filtered", !!isOn);
+    };
+    mark("accountAuthStatusFilter", state.accountAuthStatusFilter !== "all");
+    mark("accountTeamFilter", state.accountTeamFilter !== "all");
+    mark("accountExpiryFilter", state.accountExpiryFilter !== "all");
+    mark("accountRtFilter", state.accountRtFilter !== "all");
+    mark("accountAtFilter", state.accountAtFilter !== "all");
+    mark("accountStFilter", state.accountStFilter !== "all");
+    mark("accountSortSelect", state.accountSortBy !== "default");
+    mark("accountSearch", state.accountSearch.trim() !== "");
+  }
+
+  function resetAccountFilters(reload = true) {
+    state.accountRoleFilter = "all";
+    state.accountAuthStatusFilter = "all";
+    state.accountTeamFilter = "all";
+    state.accountExpiryFilter = "all";
+    state.accountRtFilter = "all";
+    state.accountAtFilter = "all";
+    state.accountStFilter = "all";
+    state.accountSortBy = "default";
+    state.accountSearch = "";
+
+    $("accountRoleFilter")
+      ?.querySelectorAll(".seg-btn")
+      .forEach((b) => b.classList.toggle("active", b.dataset.role === "all"));
+    if ($("accountAuthStatusFilter")) $("accountAuthStatusFilter").value = "all";
+    if ($("accountTeamFilter")) $("accountTeamFilter").value = "all";
+    if ($("accountExpiryFilter")) $("accountExpiryFilter").value = "all";
+    if ($("accountRtFilter")) $("accountRtFilter").value = "all";
+    if ($("accountAtFilter")) $("accountAtFilter").value = "all";
+    if ($("accountStFilter")) $("accountStFilter").value = "all";
+    if ($("accountSortSelect")) $("accountSortSelect").value = "default";
+    if ($("accountSearch")) $("accountSearch").value = "";
+    if (reload) loadAccounts();
   }
 
   async function loadAccounts() {
+    const seq = ++state.accountLoadSeq;
     const params = new URLSearchParams();
     if (state.accountRoleFilter !== "all") params.set("role", state.accountRoleFilter);
+    if (state.accountAuthStatusFilter !== "all") params.set("auth_status", state.accountAuthStatusFilter);
+    if (state.accountTeamFilter !== "all") params.set("team_status", state.accountTeamFilter);
+    if (state.accountExpiryFilter !== "all") params.set("expiry", state.accountExpiryFilter);
     if (state.accountRtFilter === "yes") params.set("has_rt", "true");
     if (state.accountRtFilter === "no") params.set("has_rt", "false");
+    if (state.accountAtFilter !== "all") params.set("at_status", state.accountAtFilter);
+    if (state.accountStFilter === "yes") params.set("has_st", "true");
+    if (state.accountStFilter === "no") params.set("has_st", "false");
+    if (state.accountSortBy !== "default") params.set("sort_by", state.accountSortBy);
     if (state.accountSearch.trim()) params.set("search", state.accountSearch.trim());
-    state.accounts = await api(`/api/accounts?${params.toString()}`);
+
+    const res = await api(`/api/accounts?${params.toString()}`, { includeMeta: true });
+    if (seq !== state.accountLoadSeq) return;
+    state.accounts = res.data || [];
+    const headerTotal = Number(res.headers.get("X-Total-Count"));
+    if (!Number.isNaN(headerTotal) && headerTotal >= 0) {
+      state.accountsTotalCount = headerTotal;
+    }
+    // Keep selections strictly scoped to currently visible filtered accounts
+    const visibleIds = new Set(state.accounts.map((a) => a.id));
+    for (const id of Array.from(state.selectedAccountIds)) {
+      if (!visibleIds.has(id)) state.selectedAccountIds.delete(id);
+    }
     renderAccounts();
   }
 
@@ -353,6 +1075,7 @@
   function renderTeams() {
     const grid = $("teamsGrid");
     if (!state.teams.length) {
+      updateTeamFilterSummary(0);
       grid.innerHTML = `
         <div class="empty-state">
           <h3>尚未同步任何 ChatGPT Team 车队</h3>
@@ -362,22 +1085,88 @@
       return;
     }
 
-    grid.innerHTML = state.teams.map((t) => {
+    const filtered = getFilteredTeams();
+    updateTeamFilterSummary(filtered.length);
+
+    if (!filtered.length) {
+      grid.innerHTML = `
+        <div class="empty-state">
+          <h3>当前筛选条件下暂无匹配车队</h3>
+          <p class="muted">共 ${state.teams.length} 个 Team 车队，可调整筛选条件或一键重置。</p>
+          <div style="margin-top:10px">
+            <button type="button" class="btn btn-secondary btn-sm" data-reset-team-filters="1">↺ 重置车队筛选</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const nowMs = Date.now();
+    grid.innerHTML = filtered.map((t) => {
       const total = Math.max(t.seats_entitled || 0, (t.seats_in_use || 0) + (t.pending_invites_count || 0), 1);
       const usedPct = Math.min(100, Math.round(((t.seats_in_use || 0) / total) * 100));
       const pendingPct = Math.min(100 - usedPct, Math.round(((t.pending_invites_count || 0) / total) * 100));
-      const statusPill = t.subscription_status === "active"
-        ? `<span class="pill pill-emerald">active</span>`
-        : `<span class="pill pill-crimson">${escapeHtml(t.subscription_status)}</span>`;
+      const subSt = (t.subscription_status || "").toLowerCase();
+      const isDeactivated = subSt === "deactivated" || subSt === "banned";
+      const isExpired = subSt === "expired";
+      const isOwnerBanned = t.owner_auth_status === "banned";
+      const statusPill = isDeactivated
+        ? `<span class="pill pill-crimson">⛔ 空间已封禁</span>`
+        : (isExpired
+          ? `<span class="pill pill-amber">已过期</span>`
+          : (subSt === "active"
+            ? `<span class="pill pill-emerald">active</span>`
+            : `<span class="pill pill-crimson">${escapeHtml(t.subscription_status)}</span>`));
+
+      const oc = Number(t.owners_count || 0);
+      const poc = Number(t.pending_owner_invites_count || 0);
+      const ownerCountPill = oc >= 2
+        ? `<span class="pill pill-emerald" title="该空间已配置双所有者/多所有者（现役 ${oc} 位）">👑 ${oc}所有者</span>`
+        : `<span class="pill pill-amber" title="当前仅 ${oc} 位现役所有者${poc ? `（另有 ${poc} 位待接受所有者邀请）` : ""}，建议补充备用所有者">👑 ${oc}所有者${poc ? ` +${poc}待邀` : ""}</span>`;
+
+      const effIso = t.renewal_date || t.active_until;
+      const effMs = effIso ? Date.parse(effIso) : NaN;
+      const isExpiringSoon = !Number.isNaN(effMs) && effMs <= nowMs + 7 * 86400 * 1000;
+      const cardClasses = [
+        "team-card",
+        isDeactivated ? "is-banned" : (isOwnerBanned ? "is-owner-banned" : (isExpiringSoon ? "is-expiring" : "")),
+      ].filter(Boolean).join(" ");
+
+      const billingLabel = t.renewal_date ? "账单" : "到期";
+      const billingTimeText = formatDateTimeFull(effIso);
+      const billingCountdown = renderExpiryCountdownPill(effIso);
+      const billingTip = t.renewal_date
+        ? `精确续费账单时间 (UTC: ${t.renewal_date})${t.active_until ? ` · 宽限截止: ${formatDateTimeFull(t.active_until)}` : ""}`
+        : `订阅宽限截止时间${t.active_until ? ` (UTC: ${t.active_until})` : ""} · 点击「💳 账单」可手动获取精确账单时间与单席费用`;
+      const seatPriceBadge = t.seat_price_formatted
+        ? `<span class="pill pill-cyan" title="只读预览：新增 1 席费用 (${escapeHtml(t.seat_price_currency || "")})">+1席 ${escapeHtml(t.seat_price_formatted)}</span>`
+        : `<span class="muted text-xs">未查单席费</span>`;
+
+      const coChips = [
+        ...(t.co_owner_emails || []).map((em) => (
+          `<button type="button" class="co-owner-chip" data-filter-co-owner="${escapeHtml(em)}" title="已加入子所有者 · 点击筛选此子所有者的全部空间">👑 ${escapeHtml(em)}</button>`
+        )),
+        ...(t.pending_owner_emails || []).map((em) => (
+          `<button type="button" class="co-owner-chip is-pending" data-filter-co-owner="${escapeHtml(em)}" title="待接受所有者邀请 · 点击筛选此子所有者的全部空间">⏳ ${escapeHtml(em)}</button>`
+        )),
+      ];
+      const coOwnersRow = coChips.length
+        ? `<div class="team-co-owners-row">${coChips.join("")}</div>`
+        : "";
 
       return `
-        <article class="team-card" data-team-id="${t.id}">
+        <article class="${cardClasses}" data-team-id="${t.id}">
           <div class="team-card-head">
-            <div>
+            <div style="min-width:0">
               <div class="team-card-title">${escapeHtml(t.name)}</div>
-              <div class="muted text-xs mono">${escapeHtml(t.owner_email)}</div>
+              <div class="muted text-xs mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.owner_email)}</div>
+              ${coOwnersRow}
+              ${isOwnerBanned ? `<div style="margin-top:4px"><span class="pill pill-crimson">⛔ 主控母号已封禁</span></div>` : ""}
             </div>
-            ${statusPill}
+            <div class="team-card-badges">
+              ${statusPill}
+              ${ownerCountPill}
+            </div>
           </div>
 
           <div class="seat-bar-wrap">
@@ -391,11 +1180,21 @@
             </div>
           </div>
 
+          <div class="team-billing-strip" title="${escapeHtml(billingTip)}">
+            <span class="team-billing-date">
+              <span>${billingLabel}</span>
+              <span class="mono">${escapeHtml(billingTimeText)}</span>
+              ${billingCountdown}
+            </span>
+            ${seatPriceBadge}
+          </div>
+
           ${t.sync_error ? `<div class="text-xs text-crimson">${escapeHtml(t.sync_error)}</div>` : ""}
 
           <div class="team-card-foot">
-            <span class="muted text-xs">到期 ${formatDateShort(t.active_until)}</span>
+            <span class="muted text-xs">${t.last_synced_at ? `同步 ${formatTime(t.last_synced_at)}` : "尚未同步"}</span>
             <div class="row-actions">
+              <button class="btn btn-ghost btn-xs" data-billing-team="${t.id}" title="只读查询精确账单时间与新增 1 席费用">💳 账单</button>
               <button class="btn btn-secondary btn-xs" data-sync-team="${t.id}">↻ 同步</button>
               <button class="btn btn-primary btn-xs" data-invite-team="${t.id}">+ 拉人</button>
             </div>
@@ -408,6 +1207,7 @@
   function renderAuthStatusPill(status, err) {
     const map = {
       active: ["pill-emerald", "有效"],
+      banned: ["pill-crimson", "⛔ 已封禁"],
       logging_in: ["pill-cyan", "登录中"],
       needs_human: ["pill-amber", "待人工验证"],
       expired: ["pill-amber", "已过期"],
@@ -422,9 +1222,14 @@
   function renderAccounts() {
     const body = $("accountsTableBody");
     updateBatchBar();
+    updateAccountFilterSummary();
 
     if (!state.accounts.length) {
-      body.innerHTML = `<tr><td colspan="7"><div class="empty-state">暂无账号，请点击右上角「批量导入账号」导入母号或自有子号（邮箱----密码----2FA）。</div></td></tr>`;
+      if (hasActiveAccountFilters()) {
+        body.innerHTML = `<tr><td colspan="7"><div class="empty-state">当前筛选条件下暂无匹配账号（总计 ${state.accountsTotalCount || 0} 个账号）。<div style="margin-top:10px"><button type="button" class="btn btn-secondary btn-xs" data-reset-acc-filters="1">↺ 重置筛选条件</button></div></div></td></tr>`;
+      } else {
+        body.innerHTML = `<tr><td colspan="7"><div class="empty-state">暂无账号，请点击右上角「批量导入账号」导入母号或自有子号（邮箱----密码----2FA）。</div></td></tr>`;
+      }
       return;
     }
 
@@ -434,16 +1239,71 @@
         ? `<span class="pill pill-emerald">母号 Owner</span>`
         : `<span class="pill pill-cyan">自有子号</span>`;
 
-      const teamBadges = [
-        ...(a.member_of_teams || []).map((t) => `<span class="pill pill-muted">车队: ${escapeHtml(t.team_name)}</span>`),
-        ...(a.pending_in_teams || []).map((t) => `<span class="pill pill-amber">待接受: ${escapeHtml(t.team_name)}</span>`),
-      ].join("");
+      const joinedTeams = a.member_of_teams || [];
+      const pendingTeams = a.pending_in_teams || [];
+      const hasJoinedOrPending = joinedTeams.length > 0 || pendingTeams.length > 0;
+      const ownedBadge = a.role === "owner"
+        ? (a.owned_team_count > 0
+          ? `<span class="pill pill-emerald" title="${escapeHtml((a.owned_teams || []).map((t) => t.team_name).join(", "))}">主控 ${a.owned_team_count} 车</span>`
+          : (hasJoinedOrPending
+            ? `<span class="pill pill-muted">无主控车</span>`
+            : `<span class="pill pill-muted">无车队</span>`))
+        : "";
+      const bannedTeamBadge = a.has_banned_team
+        ? `<span class="pill pill-crimson">⛔ 空间已封禁</span>`
+        : "";
 
+      const renderTeamPillBtn = (t, isPending) => {
+        const isBan = (t.subscription_status || "").toLowerCase() === "deactivated";
+        const isOwnerRole = !isPending && t.role === "account-owner";
+        const cls = isPending ? "pill-amber" : (isBan ? "pill-crimson" : (isOwnerRole ? "pill-emerald" : "pill-muted"));
+        const prefix = isPending ? "⏳ 待接邀: " : (isBan ? "⛔ " : (isOwnerRole ? "👑 " : "车队: "));
+        const tip = `${t.team_name}${t.role ? ` (${t.role})` : ""} · 点击打开车队详情`;
+        return `<button type="button" class="pill ${cls} pill-link" data-open-team-from-acc="${t.team_id}" title="${escapeHtml(tip)}">${prefix}${escapeHtml(t.team_name)}</button>`;
+      };
+
+      const isJoinedExpanded = state.expandedAccountTeams.has(`m:${a.id}`);
+      const isPendingExpanded = state.expandedAccountTeams.has(`p:${a.id}`);
+      let joinedSummaryPill = "";
+      let joinedExpandedHtml = "";
+      if (joinedTeams.length > 2) {
+        const ownerCnt = joinedTeams.filter((t) => t.role === "account-owner").length;
+        const banCnt = joinedTeams.filter((t) => (t.subscription_status || "").toLowerCase() === "deactivated").length;
+        const tip = joinedTeams.map((t) => `${t.team_name}${t.role ? ` (${t.role})` : ""}`).join("\n");
+        joinedSummaryPill = `<button type="button" class="pill ${banCnt ? "pill-amber" : "pill-cyan"} pill-toggle" data-toggle-acc-teams="m:${a.id}" title="${escapeHtml(tip)}">已入 ${joinedTeams.length} 车${ownerCnt ? ` · 👑${ownerCnt}` : ""} ${isJoinedExpanded ? "▴" : "▾"}</button>`;
+        if (isJoinedExpanded) {
+          joinedExpandedHtml = `<div class="acc-teams-expanded">${joinedTeams.map((t) => renderTeamPillBtn(t, false)).join("")}</div>`;
+        }
+      } else {
+        joinedSummaryPill = joinedTeams.map((t) => renderTeamPillBtn(t, false)).join("");
+      }
+
+      let pendingSummaryPill = "";
+      let pendingExpandedHtml = "";
+      if (pendingTeams.length > 2) {
+        const tip = pendingTeams.map((t) => t.team_name).join("\n");
+        pendingSummaryPill = `<button type="button" class="pill pill-amber pill-toggle" data-toggle-acc-teams="p:${a.id}" title="${escapeHtml(tip)}">⏳ 待接邀 ${pendingTeams.length} 车 ${isPendingExpanded ? "▴" : "▾"}</button>`;
+        if (isPendingExpanded) {
+          pendingExpandedHtml = `<div class="acc-teams-expanded">${pendingTeams.map((t) => renderTeamPillBtn(t, true)).join("")}</div>`;
+        }
+      } else {
+        pendingSummaryPill = pendingTeams.map((t) => renderTeamPillBtn(t, true)).join("");
+      }
+
+      const teamBadges = [ownedBadge, bannedTeamBadge, joinedSummaryPill, pendingSummaryPill].filter(Boolean).join("");
+      const expandedTeamsBlock = `${joinedExpandedHtml}${pendingExpandedHtml}`;
+      const expiryLine = a.nearest_team_expiry
+        ? `<div class="muted text-xs mono" style="margin-top:3px;display:flex;align-items:center;gap:6px"><span>车队账单 ${escapeHtml(formatDateTimeFull(a.nearest_team_expiry))}</span>${renderExpiryCountdownPill(a.nearest_team_expiry)}</div>`
+        : "";
+
+      const totpProtectedBadge = a.totp_rotated
+        ? `<span class="pill pill-emerald" title="该账号 2FA 已在线上更换${a.totp_rotated_at ? ` (${escapeHtml(formatTime(a.totp_rotated_at))})` : ""}，受保护不会被批量导入覆盖">🔒 已换</span>`
+        : "";
       const credBadges = `
         <div class="badge-row">
           ${a.has_password ? `<span class="pill pill-muted">密码</span>` : `<span class="pill pill-crimson">无密码</span>`}
           ${a.has_totp
-            ? `<button class="btn btn-secondary btn-xs" data-totp-id="${a.id}" title="点击生成并复制当前 6 位 2FA 验证码">🔑 2FA</button>`
+            ? `<button class="btn btn-secondary btn-xs" data-totp-id="${a.id}" title="点击生成并复制当前 6 位 2FA 验证码">🔑 2FA</button>${totpProtectedBadge}`
             : `<span class="pill pill-muted">无2FA</span>`}
         </div>
       `;
@@ -466,8 +1326,11 @@
           ? `<span class="muted text-xs" title="${escapeHtml(a.effective_proxy)}">${a.effective_proxy.includes("->") ? "动态链式" : "本地代理"}</span>`
           : `<span class="muted text-xs">直连</span>`);
 
+      const showReloginBtn = pendingTeams.length > 0 || (a.role === "member" && (a.has_at || a.has_st));
+      const showCheckInvBtn = (pendingTeams.length > 0 || a.role === "member") && (a.has_at || a.has_rt || a.has_st);
+
       return `
-        <tr>
+        <tr class="${a.auth_status === "banned" ? "row-banned" : ""}">
           <td><input type="checkbox" class="acc-checkbox" data-acc-id="${a.id}" ${checked} /></td>
           <td>
             <div class="mono" style="font-weight:600">${escapeHtml(a.email)}</div>
@@ -476,6 +1339,8 @@
               ${a.label ? `<span class="pill pill-muted">#${escapeHtml(a.label)}</span>` : ""}
               ${teamBadges}
             </div>
+            ${expandedTeamsBlock}
+            ${expiryLine}
           </td>
           <td>${credBadges}</td>
           <td>${tokenBadges}</td>
@@ -487,6 +1352,8 @@
           <td>
             <div class="row-actions">
               <button class="btn btn-primary btn-xs" data-login-acc="${a.id}" title="启动服务器浏览器自动填邮箱+密码+2FA登录拿 RT/AT">▶ 登录</button>
+              ${showReloginBtn ? `<button class="btn ${pendingTeams.length ? "btn-amber" : "btn-secondary"} btn-xs" data-relogin-acc="${a.id}" title="强制清空旧会话并仅 Web 重新登录，一次性接受所有待处理 Team 空间邀请并自动同步车队">🔄 重登接邀</button>` : ""}
+              ${showCheckInvBtn ? `<button class="btn btn-secondary btn-xs" data-check-invites-acc="${a.id}" title="纯 API 快速核验远端待接邀状态，若已接受则立即联动同步关联车队（无需开浏览器）">✓ 核验接邀</button>` : ""}
               ${webmailUrl ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(webmailUrl)}" target="_blank" rel="noopener noreferrer" title="打开该账号关联的接码邮箱">✉ 查邮件</a>` : ""}
               <button class="btn btn-secondary btn-xs" data-oauth-acc="${a.id}" title="生成 OAuth 链接，在本地真实/指纹浏览器登完粘贴回调拿 RT/AT">🔗 OAuth</button>
               ${(a.has_rt || a.has_st) ? `<button class="btn btn-secondary btn-xs" data-refresh-acc="${a.id}" title="使用 RT/ST 静默刷新 AT">↻ 刷AT</button>` : ""}
@@ -506,6 +1373,12 @@
     const count = state.selectedAccountIds.size;
     $("selectedAccCount").textContent = count;
     $("accountBatchBar").classList.toggle("hidden", count === 0);
+    const selectAllEl = $("selectAllAccounts");
+    if (selectAllEl) {
+      const total = state.accounts.length;
+      selectAllEl.checked = total > 0 && count === total;
+      selectAllEl.indeterminate = count > 0 && count < total;
+    }
   }
 
   function renderActiveProfileWindowControls() {
@@ -720,6 +1593,8 @@
           <div class="task-item-top">
             <div class="task-email mono" title="${escapeHtml(t.email)}">${escapeHtml(t.email)}</div>
             <div class="task-badges">
+              ${t.force_relogin ? `<span class="pill pill-cyan" title="强制清空旧会话重新登录以接受空间邀请并联动同步车队">🔄 重登接邀</span>` : ""}
+              ${t.rotate_2fa ? `<span class="pill pill-amber" title="登录成功后自动更换 2FA 并覆盖密钥">🔐 更换2FA</span>` : ""}
               ${t.webmail_url ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(t.webmail_url)}" target="_blank" rel="noopener noreferrer" title="打开该账号接码邮箱">✉ 查邮件</a>` : ""}
               <span class="pill ${pCls}">${pTxt}</span>
               ${canCancel ? `<button class="btn btn-danger btn-xs" data-cancel-task="${t.id}">取消</button>` : ""}
@@ -759,8 +1634,37 @@
     state.activeTeamDetail = detail;
 
     $("drawerTeamName").textContent = detail.name;
-    $("drawerTeamStatus").textContent = detail.subscription_status;
-    $("drawerTeamMeta").textContent = `母号: ${detail.owner_email} · Account ID: ${detail.account_id} · 到期: ${formatDateShort(detail.active_until)}`;
+    const dSubSt = (detail.subscription_status || "").toLowerCase();
+    const dIsBanned = dSubSt === "deactivated" || dSubSt === "banned";
+    const dIsExpired = dSubSt === "expired";
+    const statusEl = $("drawerTeamStatus");
+    statusEl.textContent = dIsBanned ? "⛔ 空间已封禁" : (dIsExpired ? "已过期" : detail.subscription_status);
+    statusEl.className = `pill ${dIsBanned ? "pill-crimson" : (dIsExpired ? "pill-amber" : (dSubSt === "active" ? "pill-emerald" : "pill-crimson"))}`;
+
+    const banAlert = $("drawerBanAlert");
+    if (banAlert) {
+      if (dIsBanned || detail.owner_auth_status === "banned") {
+        const msgs = [];
+        if (dIsBanned) {
+          msgs.push(`⛔ 该 Team 空间已被 OpenAI 封禁/停用${detail.sync_error ? `（${detail.sync_error}）` : ""}`);
+        }
+        if (detail.owner_auth_status === "banned") {
+          msgs.push(`⛔ 当前主控母号 ${detail.owner_email} 已被封禁`);
+        }
+        banAlert.innerHTML = `
+          <span>${escapeHtml(msgs.join(" · "))}</span>
+          ${dIsBanned || dIsExpired ? `<button type="button" class="btn btn-danger btn-xs" id="drawerDeleteCachedTeamBtn" title="仅删除本地缓存记录，不操作 OpenAI">🗑 移除本地记录</button>` : ""}
+        `;
+        banAlert.classList.remove("hidden");
+      } else {
+        banAlert.classList.add("hidden");
+        banAlert.innerHTML = "";
+      }
+    }
+
+    const oc = Number(detail.owners_count || 0);
+    const poc = Number(detail.pending_owner_invites_count || 0);
+    $("drawerTeamMeta").textContent = `母号: ${detail.owner_email} · 所有者: ${oc} 位${poc ? ` (+${poc} 待邀)` : ""} · Account ID: ${detail.account_id} · 订阅截止: ${formatDateTimeFull(detail.active_until)}`;
     $("drawerSeatsTotal").textContent = detail.seats_entitled || 0;
     $("drawerSeatsUsed").textContent = detail.seats_in_use || 0;
     $("drawerSeatsPending").textContent = detail.pending_invites_count || 0;
@@ -768,9 +1672,37 @@
     $("drawerMemberCount").textContent = detail.members.length;
     $("drawerInviteCount").textContent = detail.invites.length;
 
+    const renewalEl = $("drawerRenewalDate");
+    if (renewalEl) {
+      if (detail.renewal_date) {
+        renewalEl.textContent = formatDateTimeFull(detail.renewal_date);
+        renewalEl.title = `精确续费账单时间 UTC: ${detail.renewal_date}`;
+      } else {
+        renewalEl.textContent = detail.active_until ? `${formatDateTimeFull(detail.active_until)}（宽限截止，点右上角查账单）` : "—";
+        renewalEl.title = "点击「💳 查账单」或「↻ 同步最新」获取精确账单日期时间";
+      }
+    }
+    const priceEl = $("drawerSeatPrice");
+    if (priceEl) {
+      priceEl.textContent = detail.seat_price_formatted
+        ? `${detail.seat_price_formatted}${detail.seat_price_currency ? ` (${detail.seat_price_currency})` : ""}`
+        : "未查询";
+    }
+    const extraEl = $("drawerBillingExtra");
+    if (extraEl) {
+      const card = state.billingCardByTeam?.[detail.id];
+      extraEl.textContent = card ? `· ${card}` : "";
+    }
+
     renderDrawerMembers();
     renderDrawerInvites();
   }
+
+  const TEAM_ROLE_LABEL_MAP = {
+    "account-owner": "所有者 (Owner)",
+    "account-admin": "管理员 (Admin)",
+    "standard-user": "普通成员",
+  };
 
   function renderDrawerMembers() {
     const d = state.activeTeamDetail;
@@ -784,9 +1716,16 @@
 
     body.innerHTML = d.members.map((m) => {
       const checked = state.drawerSelectedMembers.has(m.remote_user_id) ? "checked" : "";
-      const roleBadge = m.is_owner
-        ? `<span class="pill pill-emerald">Owner (受保护)</span>`
-        : `<span class="pill pill-muted">${escapeHtml(m.role)}</span>`;
+      const roleTone = m.role === "account-owner"
+        ? "role-owner"
+        : (m.role === "account-admin" ? "role-admin" : "role-member");
+      const roleCell = m.is_primary_owner
+        ? `<span class="pill pill-emerald" title="当前管理该 Team 的主控母号，受保护；如需降级请先将另一位所有者设为主控">👑 主控所有者</span>`
+        : `<select class="role-select-xs ${roleTone}" data-role-uid="${escapeHtml(m.remote_user_id)}" data-role-email="${escapeHtml(m.email)}" data-current-role="${escapeHtml(m.role)}" title="直接修改该成员在 ChatGPT Team 中的远端角色">
+            <option value="standard-user" ${m.role === "standard-user" ? "selected" : ""}>普通成员</option>
+            <option value="account-admin" ${m.role === "account-admin" ? "selected" : ""}>管理员 (Admin)</option>
+            <option value="account-owner" ${m.role === "account-owner" ? "selected" : ""}>所有者 (Owner)</option>
+          </select>`;
       const ownBadge = m.local_account_id
         ? `<span class="pill pill-cyan">${m.local_account_role === "owner" ? "自有母号" : "自有子号"}</span>`
         : `<span class="pill pill-muted">外部成员</span>`;
@@ -798,6 +1737,7 @@
             ? `<span class="pill pill-emerald">Web AT ✓</span>`
             : `<span class="pill pill-amber">${isLocalOwner ? "未登录" : "未拿 RT"}</span>`))
         : `<span class="muted text-xs">—</span>`;
+      const canSwitchPrimary = m.is_owner && !m.is_primary_owner && !!m.local_account_id;
 
       return `
         <tr>
@@ -808,14 +1748,15 @@
             <div class="mono text-xs" style="font-weight:600">${escapeHtml(m.email)}</div>
             <div class="badge-row">${ownBadge}</div>
           </td>
-          <td>${roleBadge}</td>
+          <td>${roleCell}</td>
           <td>${rtCol}</td>
           <td>
             <div class="row-actions">
+              ${canSwitchPrimary ? `<button class="btn btn-secondary btn-xs" data-switch-owner-acc="${m.local_account_id}" data-switch-owner-email="${escapeHtml(m.email)}" title="将本车的主控母号切换为此所有者账号（切换后可安全降级/移出原母号）">👑 设为主控</button>` : ""}
               ${m.local_account_id ? `<button class="btn btn-primary btn-xs" data-login-acc="${m.local_account_id}" title="${isLocalOwner ? "Web 登录刷新母号 AT+ST" : "为该自有子号执行浏览器登录拿 Team RT"}">${isLocalOwner ? "▶ Web登录" : "▶ 登录拿RT"}</button>` : ""}
               ${m.local_account_id && (m.local_has_rt || m.local_has_at) ? `<button class="btn btn-secondary btn-xs" data-secrets-acc="${m.local_account_id}">${m.local_has_rt ? "复制RT" : "查看凭证"}</button>` : ""}
               ${m.is_owner
-                ? `<span class="muted text-xs">不可踢</span>`
+                ? `<span class="muted text-xs" title="请先将角色降为普通成员后再移出">${m.is_primary_owner ? "主控保护" : "不可踢"}</span>`
                 : `<button class="btn btn-danger btn-xs" data-kick-uid="${escapeHtml(m.remote_user_id)}" data-kick-email="${escapeHtml(m.email)}">踢出</button>`}
             </div>
           </td>
@@ -849,7 +1790,7 @@
           <td><span class="pill pill-amber">${escapeHtml(inv.role)}</span></td>
           <td>
             <div class="row-actions">
-              ${inv.local_account_id ? `<button class="btn btn-primary btn-xs" data-login-acc="${inv.local_account_id}" title="登录子号以接受邀请并获取 RT">▶ 登录接邀</button>` : ""}
+              ${inv.local_account_id ? `<button class="btn btn-primary btn-xs" data-relogin-acc="${inv.local_account_id}" title="强制清空旧会话并仅 Web 重新登录，一次性接受空间邀请并同步车队">🔄 重登接邀</button>` : ""}
               <button class="btn btn-amber btn-xs" data-revoke-email="${escapeHtml(inv.email)}">撤回</button>
             </div>
           </td>
@@ -876,6 +1817,7 @@
     $("inviteModalAvail").textContent = detail.seats_available;
     $("inviteManualEmails").value = "";
     $("inviteSubSearch").value = "";
+    if ($("inviteRole")) $("inviteRole").value = "standard-user";
     renderInviteSubPicker();
     openModal("inviteModal");
   }
@@ -921,20 +1863,584 @@
     }).join("");
   }
 
+  // ---------- Multi-Team Batch Invite Modal ----------
+  const btiState = {
+    mode: "distribute",
+    source: "owned",
+    teams: [],
+    accounts: [],
+    selectedTeamIds: new Set(),
+    selectedAccountIds: new Set(),
+  };
+
+  function parseBtiManualEmails() {
+    return ($("btiManualEmails")?.value || "")
+      .split(/[\n,;]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s && s.includes("@"));
+  }
+
+  function updateBtiCounters() {
+    let seatsSum = 0;
+    btiState.teams.forEach((t) => {
+      if (btiState.selectedTeamIds.has(t.id)) {
+        seatsSum += Math.max(0, t.seats_available || 0);
+      }
+    });
+    if ($("btiSelectedTeamsCount")) $("btiSelectedTeamsCount").textContent = btiState.selectedTeamIds.size;
+    if ($("btiSelectedSeatsSum")) $("btiSelectedSeatsSum").textContent = seatsSum;
+
+    const uniqTargets = new Set();
+    btiState.accounts.forEach((a) => {
+      if (btiState.selectedAccountIds.has(a.id)) uniqTargets.add(a.email.toLowerCase());
+    });
+    parseBtiManualEmails().forEach((em) => uniqTargets.add(em));
+    if ($("btiSelectedTargetsCount")) $("btiSelectedTargetsCount").textContent = uniqTargets.size;
+  }
+
+  function isBtiTeamSelectable(t) {
+    const subSt = (t.subscription_status || "").toLowerCase();
+    if (subSt === "deactivated" || subSt === "banned" || subSt === "expired") return false;
+    if (t.owner_auth_status === "banned") return false;
+    const hasCred = !!(t.owner_has_at || t.owner_has_rt || t.owner_auth_status === "active");
+    return hasCred && (t.seats_available || 0) > 0;
+  }
+
+  function getFilteredBtiTeams() {
+    const q = ($("btiTeamSearch")?.value || "").trim().toLowerCase();
+    const ownerFilter = $("btiTeamOwnerFilter")?.value || "all";
+    return btiState.teams.filter((t) => {
+      if (q) {
+        const coPart = [...(t.co_owner_emails || []), ...(t.pending_owner_emails || [])].join(" ");
+        const hay = `${t.name || ""} ${t.owner_email || ""} ${t.account_id || ""} ${coPart}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      const oc = Number(t.owners_count || 0);
+      const poc = Number(t.pending_owner_invites_count || 0);
+      if (ownerFilter === "no_dual" && oc >= 2) return false;
+      if (ownerFilter === "no_dual_incl_pending" && (oc + poc) >= 2) return false;
+      return true;
+    });
+  }
+
+  function renderBtiTeamsList() {
+    const list = $("btiTeamsList");
+    if (!list) return;
+    if (!btiState.teams.length) {
+      list.innerHTML = `<div style="padding:18px;text-align:center" class="muted text-xs">暂无 Team 空间，请先同步母号</div>`;
+      updateBtiCounters();
+      return;
+    }
+    const filtered = getFilteredBtiTeams();
+    if (!filtered.length) {
+      list.innerHTML = `<div style="padding:18px;text-align:center" class="muted text-xs">当前筛选下无可勾选的 Team 空间</div>`;
+      updateBtiCounters();
+      return;
+    }
+    list.innerHTML = filtered.map((t) => {
+      const subSt = (t.subscription_status || "").toLowerCase();
+      const isBanned = subSt === "deactivated" || subSt === "banned";
+      const isExpired = subSt === "expired";
+      const isOwnerBanned = t.owner_auth_status === "banned";
+      const hasCred = !!(t.owner_has_at || t.owner_has_rt || t.owner_auth_status === "active");
+      const avail = Math.max(0, t.seats_available || 0);
+      const disabled = !isBtiTeamSelectable(t);
+      const checked = !disabled && btiState.selectedTeamIds.has(t.id) ? "checked" : "";
+      if (disabled) btiState.selectedTeamIds.delete(t.id);
+
+      const oc = Number(t.owners_count || 0);
+      const poc = Number(t.pending_owner_invites_count || 0);
+      const ownerPill = oc >= 2
+        ? `<span class="pill pill-emerald">👑 ${oc}所有者</span>`
+        : `<span class="pill pill-amber">👑 ${oc}所有者${poc ? `+${poc}邀` : ""}</span>`;
+
+      const statusPill = isBanned
+        ? `<span class="pill pill-crimson">⛔ 已封禁</span>`
+        : (isOwnerBanned
+          ? `<span class="pill pill-crimson">⛔ 母号封禁</span>`
+          : (isExpired
+            ? `<span class="pill pill-amber">已过期</span>`
+            : (!hasCred
+              ? `<span class="pill pill-crimson">母号未登录</span>`
+              : (avail > 0
+                ? `<span class="pill pill-emerald">余 ${avail} 位</span>`
+                : `<span class="pill pill-muted">已满</span>`))));
+
+      return `
+        <label class="sub-picker-item ${disabled ? "disabled" : ""}">
+          <div class="sub-picker-left">
+            <input type="checkbox" class="bti-team-cb" value="${t.id}" ${checked} ${disabled ? "disabled" : ""} />
+            <div style="min-width:0">
+              <div class="text-xs" style="font-weight:600">${escapeHtml(t.name)}</div>
+              <div class="mono text-xs muted">${escapeHtml(t.owner_email)} · ${t.seats_in_use}+${t.pending_invites_count}/${t.seats_entitled}</div>
+            </div>
+          </div>
+          <div style="display:flex;gap:4px;align-items:center;flex-shrink:0">
+            ${ownerPill}
+            ${statusPill}
+          </div>
+        </label>
+      `;
+    }).join("");
+    updateBtiCounters();
+  }
+
+  function getAccountActiveTeamLoad(a) {
+    const tids = new Set();
+    const collect = (arr) => {
+      (arr || []).forEach((x) => {
+        const st = (x.subscription_status || "").toLowerCase();
+        if (st !== "deactivated" && st !== "banned" && x.team_id != null) {
+          tids.add(x.team_id);
+        }
+      });
+    };
+    collect(a.member_of_teams);
+    collect(a.pending_in_teams || a.invited_to_teams);
+    return tids.size;
+  }
+
+  function renderBtiAccList() {
+    const list = $("btiAccList");
+    if (!list) return;
+    const q = ($("btiAccSearch")?.value || "").trim().toLowerCase();
+    const roleFilter = $("btiAccRoleFilter")?.value || "member";
+    const filtered = btiState.accounts.filter((a) => {
+      if (roleFilter === "member" && a.role !== "member") return false;
+      if (q && !a.email.toLowerCase().includes(q) && !(a.label || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (!filtered.length) {
+      list.innerHTML = `<div style="padding:18px;text-align:center" class="muted text-xs">当前筛选下无可勾选账号</div>`;
+      updateBtiCounters();
+      return;
+    }
+    const balanceCap = Math.max(1, Number($("btiMaxTeamsPerAcc")?.value) || 10);
+    list.innerHTML = filtered.map((a) => {
+      const checked = btiState.selectedAccountIds.has(a.id) ? "checked" : "";
+      const joinedArr = a.member_of_teams || [];
+      const invitedArr = a.pending_in_teams || a.invited_to_teams || [];
+      const joined = joinedArr.map((x) => x.team_name);
+      const invited = invitedArr.map((x) => x.team_name);
+      const totalLoad = getAccountActiveTeamLoad(a);
+      const inAny = totalLoad > 0;
+      let teamDesc = "未入车队";
+      if (joined.length && invited.length) {
+        teamDesc = `已入 ${joined.length} 车 · 待接邀 ${invited.length} 车`;
+      } else if (joined.length > 2) {
+        teamDesc = `已入 ${joined.length} 车（${joined.slice(0, 2).join(", ")} 等）`;
+      } else if (joined.length) {
+        teamDesc = `已在: ${joined.join(", ")}`;
+      } else if (invited.length > 2) {
+        teamDesc = `待接邀 ${invited.length} 车（${invited.slice(0, 2).join(", ")} 等）`;
+      } else if (invited.length) {
+        teamDesc = `已邀: ${invited.join(", ")}`;
+      }
+      const roleTag = a.role === "owner" ? `<span class="pill pill-emerald">母号</span>` : "";
+      const banTag = a.auth_status === "banned" ? `<span class="pill pill-crimson">⛔ 封禁</span>` : "";
+      let loadTag = "";
+      if (btiState.mode === "balance") {
+        const lCls = totalLoad >= balanceCap ? "pill-crimson" : (totalLoad > 0 ? "pill-amber" : "pill-cyan");
+        loadTag = `<span class="pill ${lCls} mono" title="当前已占 ${totalLoad} 个空间（上限 ${balanceCap}）">${totalLoad}/${balanceCap} 车</span>`;
+      } else {
+        loadTag = inAny ? `<span class="pill pill-amber">已占 ${totalLoad} 车</span>` : `<span class="pill pill-cyan">空闲</span>`;
+      }
+      return `
+        <label class="sub-picker-item">
+          <div class="sub-picker-left">
+            <input type="checkbox" class="bti-acc-cb" value="${a.id}" ${checked} />
+            <div style="min-width:0">
+              <div class="mono text-xs" style="font-weight:600">${escapeHtml(a.email)}</div>
+              <div class="text-xs muted">${a.label ? `#${escapeHtml(a.label)} · ` : ""}${escapeHtml(teamDesc)}</div>
+            </div>
+          </div>
+          <div style="display:flex;gap:4px;align-items:center;flex-shrink:0">
+            ${banTag}
+            ${roleTag}
+            ${loadTag}
+          </div>
+        </label>
+      `;
+    }).join("");
+    updateBtiCounters();
+  }
+
+  async function openBatchTeamInviteModal() {
+    try {
+      const [teams, accounts] = await Promise.all([api("/api/teams"), api("/api/accounts")]);
+      btiState.teams = teams || [];
+      btiState.accounts = accounts || [];
+      btiState.mode = "distribute";
+      btiState.source = "owned";
+      btiState.selectedTeamIds.clear();
+      btiState.selectedAccountIds.clear();
+
+      // Default select all active, credentialed teams with available seats
+      btiState.teams.forEach((t) => {
+        if (isBtiTeamSelectable(t)) {
+          btiState.selectedTeamIds.add(t.id);
+        }
+      });
+
+      document.querySelectorAll("[data-bti-mode]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.btiMode === "distribute");
+      });
+      document.querySelectorAll("[data-bti-source]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.btiSource === "owned");
+      });
+      $("btiSourceOwned").classList.remove("hidden");
+      $("btiSourceManual").classList.add("hidden");
+      $("btiSkipAnyWrap").classList.remove("hidden");
+      $("btiMaxTeamsPerAccWrap")?.classList.add("hidden");
+      if ($("btiMaxTeamsPerAcc")) $("btiMaxTeamsPerAcc").value = "10";
+      $("btiSkipAnyTeam").checked = true;
+      $("btiRole").value = "standard-user";
+      $("btiMaxPerTeam").value = "";
+      $("btiMaxPerTeam").placeholder = "不限";
+      if ($("btnBtiPickFreeSubs")) $("btnBtiPickFreeSubs").textContent = "一键勾未入车";
+      if ($("btiTeamSearch")) $("btiTeamSearch").value = "";
+      if ($("btiTeamOwnerFilter")) $("btiTeamOwnerFilter").value = "all";
+      $("btiAccSearch").value = "";
+      $("btiAccRoleFilter").value = "member";
+      $("btiManualEmails").value = "";
+      $("btiPreviewBox").classList.add("hidden");
+      $("btiPreviewBox").innerHTML = "";
+
+      renderBtiTeamsList();
+      renderBtiAccList();
+      openModal("batchTeamInviteModal");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function buildBatchTeamInvitePayload(dryRun) {
+    const teamIds = Array.from(btiState.selectedTeamIds);
+    const accountIds = Array.from(btiState.selectedAccountIds);
+    const manualEmails = parseBtiManualEmails();
+    const maxRaw = ($("btiMaxPerTeam")?.value || "").trim();
+    const maxPerTeam = maxRaw && Number(maxRaw) > 0 ? Number(maxRaw) : null;
+    const maxTeamsRaw = ($("btiMaxTeamsPerAcc")?.value || "").trim();
+    const maxTeamsPerEmail = btiState.mode === "balance"
+      ? (maxTeamsRaw && Number(maxTeamsRaw) > 0 ? Number(maxTeamsRaw) : 10)
+      : null;
+    const ownerFilter = $("btiTeamOwnerFilter")?.value || "all";
+    return {
+      team_ids: teamIds,
+      mode: btiState.mode,
+      account_ids: accountIds,
+      emails: manualEmails,
+      role: $("btiRole")?.value || "standard-user",
+      resend_emails: true,
+      skip_already_in_any_team: !!$("btiSkipAnyTeam")?.checked,
+      only_without_dual_owner: ownerFilter === "no_dual" || ownerFilter === "no_dual_incl_pending",
+      include_pending_owner_in_dual_check: ownerFilter === "no_dual_incl_pending",
+      max_per_team: maxPerTeam,
+      max_teams_per_email: maxTeamsPerEmail,
+      dry_run: !!dryRun,
+    };
+  }
+
+  function renderBtiPreview(res) {
+    const box = $("btiPreviewBox");
+    if (!box) return;
+    const modeLabel = res.mode === "broadcast"
+      ? "广播拉入多车"
+      : (res.mode === "balance" ? "⚖ 均摊配对（1号挂多车）" : "按空位自动分车");
+    const roleLabel = TEAM_ROLE_LABEL_MAP[res.role] || res.role;
+
+    const headBadge = res.dry_run
+      ? `<span class="pill pill-cyan">预览计划</span>`
+      : `<span class="pill ${res.failed ? "pill-amber" : "pill-emerald"}">执行完成 · 成功 ${res.succeeded} / 失败 ${res.failed}</span>`;
+
+    const notes = [];
+    if (res.skipped_emails && res.skipped_emails.length) {
+      const skipLabel = res.mode === "balance"
+        ? `已达每号空间上限跳过 ${res.skipped_emails.length} 个账号`
+        : `已自动跳过 ${res.skipped_emails.length} 个已入车/已占坑邮箱`;
+      notes.push(`${skipLabel}：${res.skipped_emails.slice(0, 6).join(", ")}${res.skipped_emails.length > 6 ? " ..." : ""}`);
+    }
+    if (res.unassigned_emails && res.unassigned_emails.length) {
+      const unLabel = res.mode === "balance"
+        ? `本次未分配到新空间的候选账号 ${res.unassigned_emails.length} 个`
+        : `空位不足未分配 ${res.unassigned_emails.length} 个邮箱`;
+      notes.push(`${unLabel}：${res.unassigned_emails.slice(0, 6).join(", ")}${res.unassigned_emails.length > 6 ? " ..." : ""}`);
+    }
+
+    let loadSummaryHtml = "";
+    if (res.mode === "balance" && res.total_planned > 0) {
+      const perEmailNew = new Map();
+      (res.plan || []).forEach((item) => {
+        (item.emails || []).forEach((em) => {
+          perEmailNew.set(em, (perEmailNew.get(em) || 0) + 1);
+        });
+      });
+      if (perEmailNew.size) {
+        loadSummaryHtml = `<div class="bti-load-summary">${Array.from(perEmailNew.entries()).map(([em, cnt]) => `<span class="pill pill-cyan mono">${escapeHtml(em)}: +${cnt} 车</span>`).join("")}</div>`;
+      }
+    }
+
+    const planHtml = (res.plan || []).map((item) => {
+      const rightPill = item.emails.length
+        ? `<span class="pill pill-emerald">拟拉 ${item.emails.length} 人（余 ${item.seats_available} 位）</span>`
+        : `<span class="pill pill-muted">0 人</span>`;
+      const bodyLine = item.emails.length
+        ? `<div class="bti-plan-emails mono">${escapeHtml(item.emails.join(" , "))}</div>`
+        : "";
+      const reasonLine = item.skipped_reason
+        ? `<div class="text-xs text-amber">${escapeHtml(item.skipped_reason)}</div>`
+        : "";
+      return `
+        <div class="bti-plan-row">
+          <div class="bti-plan-row-head">
+            <span><strong>${escapeHtml(item.team_name)}</strong> <span class="muted mono">(${escapeHtml(item.owner_email)})</span></span>
+            ${rightPill}
+          </div>
+          ${bodyLine}
+          ${reasonLine}
+        </div>
+      `;
+    }).join("");
+
+    const resultsHtml = (!res.dry_run && res.results && res.results.length)
+      ? `<div style="display:flex;flex-direction:column;gap:4px;margin-top:4px">
+          <div class="text-xs muted"><strong>执行明细</strong></div>
+          ${res.results.map((r) => `
+            <div class="bti-result-row mono">
+              <span>${escapeHtml(r.target)}</span>
+              <span class="${r.ok ? "text-emerald" : "text-crimson"}">${r.ok ? "✓" : "✕"} ${escapeHtml(r.detail)}</span>
+            </div>
+          `).join("")}
+        </div>`
+      : "";
+
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${headBadge}
+          <span class="text-xs muted">${modeLabel} · 角色: <strong>${escapeHtml(roleLabel)}</strong> · 共计划发送 <strong class="mono">${res.total_planned}</strong> 条邀请</span>
+        </div>
+      </div>
+      ${notes.map((n) => `<div class="text-xs text-amber">⚠ ${escapeHtml(n)}</div>`).join("")}
+      ${loadSummaryHtml}
+      ${res.dry_run ? planHtml : resultsHtml}
+    `;
+    box.classList.remove("hidden");
+  }
+
   // ---------- Export & Settings ----------
+  function getFilteredExportTeams() {
+    const dualVal = $("exportDualOwner")?.value || "all";
+    const statusVal = $("exportTeamStatus")?.value || "all";
+    const expiryVal = $("exportTeamExpiry")?.value || "all";
+    const searchVal = ($("exportTeamSearch")?.value || "").trim().toLowerCase();
+    const coOwnerVal = ($("exportCoOwnerEmail")?.value || "").trim().toLowerCase();
+    const memberAccId = Number($("exportMemberAccountId")?.value || 0);
+
+    let memberAllowedTids = null;
+    if (memberAccId > 0) {
+      const ref = (state.exportMembersCache || []).find((a) => a.id === memberAccId);
+      if (ref) {
+        memberAllowedTids = new Set();
+        const collect = (arr) => {
+          (arr || []).forEach((x) => {
+            const st = (x.subscription_status || "").toLowerCase();
+            if ((statusVal === "deactivated" || (st !== "deactivated" && st !== "banned")) && x.team_id != null) {
+              memberAllowedTids.add(x.team_id);
+            }
+          });
+        };
+        collect(ref.member_of_teams);
+        collect(ref.pending_in_teams);
+      }
+    }
+
+    const nowMs = Date.now();
+    const expDaysMap = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 };
+
+    return (state.teams || []).filter((t) => {
+      const subSt = (t.subscription_status || "").toLowerCase();
+      const isDeact = subSt === "deactivated" || subSt === "banned";
+      const isActive = !isDeact;
+      const coAll = [...(t.co_owner_emails || []), ...(t.pending_owner_emails || [])];
+
+      if (statusVal === "active" && subSt !== "active") return false;
+      if (statusVal === "expired" && subSt !== "expired") return false;
+      if (statusVal === "deactivated" && !isDeact) return false;
+
+      if (dualVal === "yes") {
+        const allowPool = statusVal === "deactivated" ? true : isActive;
+        if (!allowPool || Number(t.owners_count || 0) < 2) return false;
+      } else if (dualVal === "no") {
+        const allowPool = statusVal === "deactivated" ? true : isActive;
+        if (!allowPool || Number(t.owners_count || 0) >= 2) return false;
+      }
+
+      if (coOwnerVal) {
+        if (statusVal !== "deactivated" && isDeact) return false;
+        if (!coAll.some((em) => String(em).toLowerCase().includes(coOwnerVal))) return false;
+      }
+
+      if (memberAllowedTids && !memberAllowedTids.has(t.id)) return false;
+
+      if (expiryVal !== "all") {
+        const effIso = t.renewal_date || t.active_until;
+        const ms = effIso ? Date.parse(effIso) : NaN;
+        if (Number.isNaN(ms)) return false;
+        if (expiryVal === "expired") {
+          if (ms > nowMs) return false;
+        } else if (expDaysMap[expiryVal]) {
+          if (ms > nowMs + expDaysMap[expiryVal] * 86400 * 1000) return false;
+        }
+      }
+
+      if (searchVal) {
+        const hay = `${t.name || ""} ${t.owner_email || ""} ${t.account_id || ""} ${coAll.join(" ")}`.toLowerCase();
+        if (!hay.includes(searchVal)) return false;
+      }
+
+      return true;
+    });
+  }
+
+  function updateExportTeamCounters(matchedCount) {
+    if ($("exportSelectedTeamsCount")) {
+      $("exportSelectedTeamsCount").textContent = state.exportSelectedTeamIds.size;
+    }
+    if ($("exportMatchedTeamsCount") && matchedCount !== undefined) {
+      $("exportMatchedTeamsCount").textContent = matchedCount;
+    }
+  }
+
   function populateExportTeams() {
-    const sel = $("exportTeamId");
+    const list = $("exportTeamsList");
+    if (!list) return;
+    const filteredTeams = getFilteredExportTeams();
+    const allowedSet = new Set(filteredTeams.map((t) => t.id));
+    for (const tid of Array.from(state.exportSelectedTeamIds)) {
+      if (!allowedSet.has(tid)) state.exportSelectedTeamIds.delete(tid);
+    }
+
+    updateExportTeamCounters(filteredTeams.length);
+    if (!filteredTeams.length) {
+      list.innerHTML = `<div style="padding:14px;text-align:center" class="muted text-xs">当前筛选条件下无匹配空间</div>`;
+      return;
+    }
+
+    list.innerHTML = filteredTeams.map((t) => {
+      const checked = state.exportSelectedTeamIds.has(t.id) ? "checked" : "";
+      const oc = Number(t.owners_count || 0);
+      const subSt = (t.subscription_status || "").toLowerCase();
+      const isDeact = subSt === "deactivated" || subSt === "banned";
+      const dualPill = oc >= 2
+        ? `<span class="pill pill-emerald">👑${oc}</span>`
+        : `<span class="pill pill-amber">👑${oc}</span>`;
+      const stPill = isDeact
+        ? `<span class="pill pill-crimson">⛔封禁</span>`
+        : (subSt === "expired" ? `<span class="pill pill-amber">过期</span>` : "");
+      const effIso = t.renewal_date || t.active_until;
+      const expShort = effIso ? formatDateShort(effIso) : "—";
+      const coParts = [
+        ...(t.co_owner_emails || []).map((em) => `👑${em}`),
+        ...(t.pending_owner_emails || []).map((em) => `⏳${em}`),
+      ];
+      const coLine = coParts.length
+        ? `<div class="mono text-xs text-cyan" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="子所有者: ${escapeHtml(coParts.join(", "))}">${escapeHtml(coParts.join(" · "))}</div>`
+        : "";
+      return `
+        <label class="sub-picker-item">
+          <div class="sub-picker-left">
+            <input type="checkbox" class="export-team-cb" value="${t.id}" ${checked} />
+            <div style="min-width:0">
+              <div class="text-xs" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.name)}</div>
+              <div class="mono text-xs muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.owner_email)} · 到期 ${escapeHtml(expShort)}</div>
+              ${coLine}
+            </div>
+          </div>
+          <div style="display:flex;gap:4px;align-items:center;flex-shrink:0">
+            ${stPill}
+            ${dualPill}
+          </div>
+        </label>
+      `;
+    }).join("");
+  }
+
+  async function populateExportMemberAccounts() {
+    const sel = $("exportMemberAccountId");
+    if (!sel) return;
     const current = sel.value;
-    sel.innerHTML = `<option value="">不限 Team</option>` +
-      state.teams.map((t) => `<option value="${t.id}">${escapeHtml(t.name)} (${escapeHtml(t.owner_email)})</option>`).join("");
-    sel.value = current;
+    try {
+      const members = await api("/api/accounts?role=member");
+      state.exportMembersCache = members || [];
+      const withSpaces = state.exportMembersCache
+        .map((a) => {
+          const isActiveTeam = (x) => {
+            const st = (x.subscription_status || "").toLowerCase();
+            return st !== "deactivated" && st !== "banned";
+          };
+          const joined = (a.member_of_teams || []).filter(isActiveTeam);
+          const pending = (a.pending_in_teams || []).filter(isActiveTeam);
+          const totalSpaces = new Set([
+            ...joined.map((x) => x.team_id),
+            ...pending.map((x) => x.team_id),
+          ]).size;
+          const ownerCnt = joined.filter((x) => x.role === "account-owner").length;
+          return { a, totalSpaces, ownerCnt, pendingCnt: pending.length };
+        })
+        .filter((x) => x.totalSpaces > 0)
+        .sort((x, y) => y.totalSpaces - x.totalSpaces || y.ownerCnt - x.ownerCnt || x.a.email.localeCompare(y.a.email));
+
+      sel.innerHTML = `<option value="">不限子号空间组</option>` +
+        withSpaces.map(({ a, totalSpaces, ownerCnt, pendingCnt }) => {
+          const parts = [`${totalSpaces} 空间`];
+          if (ownerCnt) parts.push(`👑${ownerCnt}所有者`);
+          if (pendingCnt) parts.push(`${pendingCnt}待邀`);
+          return `<option value="${a.id}">${escapeHtml(a.email)}（${parts.join(" · ")}）</option>`;
+        }).join("");
+      if (current && Array.from(sel.options).some((o) => o.value === current)) {
+        sel.value = current;
+      }
+      populateExportTeams();
+    } catch {
+      // Non-fatal: keep existing options
+    }
+  }
+
+  function resetExportFilters() {
+    if ($("exportRole")) $("exportRole").value = "member";
+    if ($("exportDualOwner")) $("exportDualOwner").value = "all";
+    if ($("exportSpaceCount")) $("exportSpaceCount").value = "all";
+    if ($("exportWorkspaceRole")) $("exportWorkspaceRole").value = "all";
+    if ($("exportCoOwnerEmail")) $("exportCoOwnerEmail").value = "";
+    if ($("exportMemberAccountId")) $("exportMemberAccountId").value = "";
+    if ($("exportTeamSearch")) $("exportTeamSearch").value = "";
+    if ($("exportTeamStatus")) $("exportTeamStatus").value = "all";
+    if ($("exportTeamExpiry")) $("exportTeamExpiry").value = "all";
+    state.exportSelectedTeamIds.clear();
+    const fmt = $("exportFormat")?.value || "email_pass_2fa";
+    if ($("exportOnlyWithRt")) {
+      $("exportOnlyWithRt").checked = fmt === "email_rt" || fmt === "rt_only";
+    }
+    if ($("exportExcludeBanned")) $("exportExcludeBanned").checked = true;
+    populateExportTeams();
   }
 
   function getExportPayload() {
-    const teamVal = $("exportTeamId").value;
+    const memberAccVal = $("exportMemberAccountId")?.value || "";
+    const pickedTeamIds = Array.from(state.exportSelectedTeamIds);
     return {
       role: $("exportRole").value,
-      team_id: teamVal ? Number(teamVal) : null,
+      team_ids: pickedTeamIds.length ? pickedTeamIds : null,
+      team_status: $("exportTeamStatus")?.value || "all",
+      team_expiry: $("exportTeamExpiry")?.value || "all",
+      team_search: ($("exportTeamSearch")?.value || "").trim(),
+      co_owner_email: ($("exportCoOwnerEmail")?.value || "").trim(),
+      member_account_id: memberAccVal ? Number(memberAccVal) : null,
+      dual_owner: $("exportDualOwner")?.value || "all",
+      space_count: $("exportSpaceCount")?.value || "all",
+      workspace_role: $("exportWorkspaceRole")?.value || "all",
+      exclude_banned: !!$("exportExcludeBanned")?.checked,
       format: $("exportFormat").value,
       only_with_rt: $("exportOnlyWithRt").checked,
     };
@@ -1266,17 +2772,120 @@
   }
 
   // ---------- Actions ----------
-  async function enqueueLogin(accountIds, targetWorkspaceId = null, modeOverride = null) {
+  let pendingLoginOpt = null;
+
+  function syncLoginOptSubmitUi() {
+    const rotate = !!($("loginOptRotate2fa") && $("loginOptRotate2fa").checked);
+    const forceRelogin = !!($("loginOptForceRelogin") && $("loginOptForceRelogin").checked);
+    const card = $("loginOptRotateCard");
+    const reloginCard = $("loginOptForceReloginCard");
+    const btn = $("btnConfirmLoginOpt");
+    if (card) card.classList.toggle("is-active", rotate);
+    if (reloginCard) reloginCard.classList.toggle("is-active", forceRelogin);
+    if (btn) {
+      if (forceRelogin && rotate) {
+        btn.textContent = "🔄 重登接邀并更换 2FA";
+      } else if (rotate) {
+        btn.textContent = "🔐 开始登录并更换 2FA";
+      } else if (forceRelogin) {
+        btn.textContent = "🔄 开始重登接邀";
+      } else {
+        btn.textContent = "▶ 开始登录";
+      }
+      btn.classList.toggle("btn-amber", rotate);
+      btn.classList.toggle("btn-primary", !rotate);
+    }
+  }
+
+  function openLoginOptionsModal(
+    accountIds,
+    { targetWorkspaceId = null, modeOverride = null, forceRelogin = false, onQueued = null } = {}
+  ) {
+    const uniqIds = Array.from(new Set((accountIds || []).map(Number).filter((x) => x > 0)));
+    if (!uniqIds.length) return;
+
+    pendingLoginOpt = {
+      accountIds: uniqIds,
+      targetWorkspaceId: targetWorkspaceId || null,
+      onQueued: typeof onQueued === "function" ? onQueued : null,
+    };
+
+    const resolved = uniqIds.map((id) => {
+      const acc = state.accounts.find((a) => a.id === id);
+      if (acc) return { id, email: acc.email, role: acc.role, has_totp: !!acc.has_totp, pending_cnt: (acc.pending_in_teams || []).length };
+      const pf = state.profiles.find((p) => p.account_id === id);
+      if (pf) return { id, email: pf.email, role: pf.account_role, has_totp: null, pending_cnt: 0 };
+      return { id, email: `账号 #${id}`, role: "", has_totp: null, pending_cnt: 0 };
+    });
+
+    const summaryEl = $("loginOptTargetSummary");
+    if (summaryEl) {
+      if (resolved.length === 1) {
+        const one = resolved[0];
+        const roleTag = one.role === "owner"
+          ? `<span class="pill pill-emerald">母号</span>`
+          : (one.role === "member" ? `<span class="pill pill-cyan">子号</span>` : "");
+        const totpTag = one.has_totp === true
+          ? `<span class="pill pill-emerald">已有 2FA</span>`
+          : (one.has_totp === false ? `<span class="pill pill-muted">暂无本地 2FA</span>` : "");
+        const pendingTag = one.pending_cnt > 0
+          ? `<span class="pill pill-amber">⏳ 待接邀 ${one.pending_cnt} 车</span>`
+          : "";
+        summaryEl.innerHTML = `
+          <div class="mono text-xs" style="font-weight:600">${escapeHtml(one.email)}</div>
+          <div class="badge-row" style="margin-top:4px">${roleTag}${totpTag}${pendingTag}</div>
+        `;
+      } else {
+        const preview = resolved.slice(0, 3).map((x) => x.email).join("、");
+        const more = resolved.length > 3 ? ` 等共 ${resolved.length} 个账号` : `（共 ${resolved.length} 个账号）`;
+        const withTotp = resolved.filter((x) => x.has_totp === true).length;
+        const withPending = resolved.filter((x) => x.pending_cnt > 0).length;
+        summaryEl.innerHTML = `
+          <div class="text-xs" style="font-weight:600">批量发起登录：${escapeHtml(preview)}${escapeHtml(more)}</div>
+          <div class="muted text-xs" style="margin-top:4px">已有本地 2FA：${withTotp} 个${withPending ? ` · 含待接邀账号 ${withPending} 个` : ""} · 将按队列顺序逐个执行</div>
+        `;
+      }
+    }
+
+    const defaultMode = modeOverride
+      || (forceRelogin ? "session_only" : ($("loginModeSelect") ? $("loginModeSelect").value : "auto"))
+      || "auto";
+    if ($("loginOptMode")) $("loginOptMode").value = defaultMode;
+    if ($("loginOptForceRelogin")) $("loginOptForceRelogin").checked = !!forceRelogin;
+    if ($("loginOptRotate2fa")) $("loginOptRotate2fa").checked = false;
+    syncLoginOptSubmitUi();
+    openModal("loginOptionsModal");
+    setTimeout(() => {
+      if ($("btnConfirmLoginOpt")) $("btnConfirmLoginOpt").focus();
+    }, 30);
+  }
+
+  async function enqueueLogin(
+    accountIds,
+    targetWorkspaceId = null,
+    modeOverride = null,
+    rotate2fa = false,
+    forceRelogin = false
+  ) {
     if (!accountIds.length) return false;
     const mode = modeOverride || ($("loginModeSelect") ? $("loginModeSelect").value : "auto") || "auto";
     try {
-      const body = { account_ids: accountIds, mode };
+      const body = {
+        account_ids: accountIds,
+        mode,
+        rotate_2fa: !!rotate2fa,
+        force_relogin: !!forceRelogin,
+      };
       if (targetWorkspaceId) body.target_workspace_id = targetWorkspaceId;
       const tasks = await api("/api/login-tasks", {
         method: "POST",
         body,
       });
-      toast(`已加入登录队列（${tasks.length} 个账号），可前往「登录队列」查看进度与实时画面`);
+      const extras = [
+        forceRelogin ? "强制重登接邀" : "",
+        rotate2fa ? "含更换 2FA" : "",
+      ].filter(Boolean).join(" · ");
+      toast(`已加入登录队列（${tasks.length} 个账号${extras ? ` · ${extras}` : ""}），可前往「登录队列」查看进度与实时画面`);
       await loadLoginTasks();
       await loadOverview();
       return true;
@@ -1307,6 +2916,10 @@
       const data = await api(`/api/accounts/${accountId}/secrets`);
       secretsModalAccountId = accountId;
       $("secretsModalEmail").textContent = data.email;
+      const hasTotpSecret = !!(data.totp_secret && data.totp_secret.trim());
+      if ($("secretTotpVal")) $("secretTotpVal").value = data.totp_secret || "";
+      if ($("copySecretTotp")) $("copySecretTotp").disabled = !hasTotpSecret;
+      if ($("copySecretTotpCode")) $("copySecretTotpCode").disabled = !hasTotpSecret;
       $("secretRtVal").value = data.refresh_token || "";
       $("secretAtVal").value = data.access_token || "";
       $("secretAtExp").textContent = data.at_expires_at ? `（截止 ${formatTime(data.at_expires_at)}）` : "";
@@ -1406,6 +3019,209 @@
     });
 
     // Teams view actions
+    $("btnBatchTeamInvite").addEventListener("click", openBatchTeamInviteModal);
+
+    // Multi-Team Batch Invite modal events
+    document.querySelectorAll("[data-bti-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        btiState.mode = btn.dataset.btiMode;
+        document.querySelectorAll("[data-bti-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+        $("btiSkipAnyWrap").classList.toggle("hidden", btiState.mode !== "distribute");
+        $("btiMaxTeamsPerAccWrap")?.classList.toggle("hidden", btiState.mode !== "balance");
+        if ($("btiMaxPerTeam")) {
+          $("btiMaxPerTeam").placeholder = btiState.mode === "balance" ? "默认 1" : "不限";
+        }
+        if ($("btnBtiPickFreeSubs")) {
+          $("btnBtiPickFreeSubs").textContent = btiState.mode === "balance" ? "一键勾未满上限" : "一键勾未入车";
+        }
+        if (btiState.mode === "broadcast" && $("btiAccRoleFilter").value === "member") {
+          $("btiAccRoleFilter").value = "all";
+        }
+        renderBtiAccList();
+        $("btiPreviewBox").classList.add("hidden");
+      });
+    });
+
+    $("btiMaxTeamsPerAcc")?.addEventListener("input", () => {
+      renderBtiAccList();
+      $("btiPreviewBox")?.classList.add("hidden");
+    });
+
+    document.querySelectorAll("[data-bti-source]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        btiState.source = btn.dataset.btiSource;
+        document.querySelectorAll("[data-bti-source]").forEach((b) => b.classList.toggle("active", b === btn));
+        $("btiSourceOwned").classList.toggle("hidden", btiState.source !== "owned");
+        $("btiSourceManual").classList.toggle("hidden", btiState.source !== "manual");
+      });
+    });
+
+    $("btiTeamsList").addEventListener("change", (e) => {
+      const cb = e.target.closest(".bti-team-cb");
+      if (!cb) return;
+      const tid = Number(cb.value);
+      if (cb.checked) btiState.selectedTeamIds.add(tid);
+      else btiState.selectedTeamIds.delete(tid);
+      updateBtiCounters();
+    });
+
+    $("btiRole")?.addEventListener("change", (e) => {
+      if (e.target.value === "account-owner" && $("btiAccRoleFilter")?.value === "member") {
+        $("btiAccRoleFilter").value = "all";
+        renderBtiAccList();
+      }
+      $("btiPreviewBox")?.classList.add("hidden");
+    });
+
+    $("btiTeamSearch")?.addEventListener("input", renderBtiTeamsList);
+    $("btiTeamOwnerFilter")?.addEventListener("change", () => {
+      // Prune selections outside the newly narrowed owner filter so user never invites dual-owner spaces by mistake
+      const allowed = new Set(getFilteredBtiTeams().filter(isBtiTeamSelectable).map((t) => t.id));
+      for (const tid of Array.from(btiState.selectedTeamIds)) {
+        if (!allowed.has(tid)) btiState.selectedTeamIds.delete(tid);
+      }
+      renderBtiTeamsList();
+    });
+
+    $("btnBtiPickNoDualOwner")?.addEventListener("click", () => {
+      const sel = $("btiTeamOwnerFilter");
+      if (sel && sel.value === "all") sel.value = "no_dual_incl_pending";
+      btiState.selectedTeamIds.clear();
+      getFilteredBtiTeams().forEach((t) => {
+        if (isBtiTeamSelectable(t)) btiState.selectedTeamIds.add(t.id);
+      });
+      renderBtiTeamsList();
+      const exclPendingNote = sel?.value === "no_dual_incl_pending" ? "（已自动排除已有待邀所有者的空间）" : "";
+      toast(`已选中 ${btiState.selectedTeamIds.size} 个无双所有者且有空位的空间${exclPendingNote}`);
+    });
+
+    $("btnBtiPickAvailTeams").addEventListener("click", () => {
+      getFilteredBtiTeams().forEach((t) => {
+        if (isBtiTeamSelectable(t)) btiState.selectedTeamIds.add(t.id);
+      });
+      renderBtiTeamsList();
+    });
+
+    $("btnBtiClearTeams").addEventListener("click", () => {
+      btiState.selectedTeamIds.clear();
+      renderBtiTeamsList();
+    });
+
+    $("btiAccList").addEventListener("change", (e) => {
+      const cb = e.target.closest(".bti-acc-cb");
+      if (!cb) return;
+      const aid = Number(cb.value);
+      if (cb.checked) btiState.selectedAccountIds.add(aid);
+      else btiState.selectedAccountIds.delete(aid);
+      updateBtiCounters();
+    });
+
+    $("btiAccSearch").addEventListener("input", renderBtiAccList);
+    $("btiAccRoleFilter").addEventListener("change", renderBtiAccList);
+    $("btiManualEmails").addEventListener("input", updateBtiCounters);
+
+    $("btnBtiPickFreeSubs").addEventListener("click", () => {
+      const roleFilter = $("btiAccRoleFilter")?.value || "member";
+      const balanceCap = Math.max(1, Number($("btiMaxTeamsPerAcc")?.value) || 10);
+      btiState.accounts.forEach((a) => {
+        if (a.auth_status === "banned") return;
+        if (roleFilter === "member" && a.role !== "member") return;
+        const load = getAccountActiveTeamLoad(a);
+        if (btiState.mode === "balance") {
+          if (load < balanceCap) btiState.selectedAccountIds.add(a.id);
+        } else if (a.role === "member" && load === 0) {
+          btiState.selectedAccountIds.add(a.id);
+        }
+      });
+      renderBtiAccList();
+    });
+
+    $("btnBtiClearAccs").addEventListener("click", () => {
+      btiState.selectedAccountIds.clear();
+      renderBtiAccList();
+    });
+
+    $("btnBtiPreview").addEventListener("click", async () => {
+      const payload = buildBatchTeamInvitePayload(true);
+      if (!payload.team_ids.length) {
+        toast("请至少勾选一个有空位的 Team 空间", "amber");
+        return;
+      }
+      if (!payload.account_ids.length && !payload.emails.length) {
+        toast("请至少勾选一个账号或粘贴一个有效邮箱", "amber");
+        return;
+      }
+      const btn = $("btnBtiPreview");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/teams/batch-invite", { method: "POST", body: payload });
+        renderBtiPreview(res);
+        if (res.total_planned === 0) {
+          toast("当前条件下无可发送的新邀请（可能均已入车或空位不足）", "amber");
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btnBtiExecute").addEventListener("click", async () => {
+      const previewPayload = buildBatchTeamInvitePayload(true);
+      if (!previewPayload.team_ids.length) {
+        toast("请至少勾选一个有空位的 Team 空间", "amber");
+        return;
+      }
+      if (!previewPayload.account_ids.length && !previewPayload.emails.length) {
+        toast("请至少勾选一个账号或粘贴一个有效邮箱", "amber");
+        return;
+      }
+      const btn = $("btnBtiExecute");
+      btn.disabled = true;
+      const origTxt = btn.textContent;
+      btn.textContent = "计算分配中...";
+      try {
+        const planRes = await api("/api/teams/batch-invite", { method: "POST", body: previewPayload });
+        renderBtiPreview(planRes);
+        if (!planRes.total_planned) {
+          toast("当前条件下无可发送的新邀请，已中止发送", "amber");
+          return;
+        }
+        const activeTeams = (planRes.plan || []).filter((p) => p.emails.length > 0).length;
+        const roleLabel = TEAM_ROLE_LABEL_MAP[planRes.role] || planRes.role;
+        if (!confirm(`确认向 ${activeTeams} 个 Team 空间共计发送 ${planRes.total_planned} 条邀请（角色：${roleLabel}）吗？`)) {
+          return;
+        }
+        btn.textContent = "并发发送中...";
+        const execRes = await api("/api/teams/batch-invite", {
+          method: "POST",
+          body: buildBatchTeamInvitePayload(false),
+        });
+        renderBtiPreview(execRes);
+        toast(`多空间批量拉人完成：成功 ${execRes.succeeded} / 失败 ${execRes.failed}`, execRes.failed ? "amber" : "ok");
+        const [, , , freshAllAccounts] = await Promise.all([
+          loadTeams(),
+          loadAccounts(),
+          loadOverview(),
+          api("/api/accounts"),
+        ]);
+        // Refresh picker teams & accounts lists with updated seat counts and per-account loads
+        btiState.teams = state.teams || [];
+        btiState.accounts = freshAllAccounts || [];
+        const allowedTeams = new Set(getFilteredBtiTeams().filter(isBtiTeamSelectable).map((t) => t.id));
+        for (const tid of Array.from(btiState.selectedTeamIds)) {
+          if (!allowedTeams.has(tid)) btiState.selectedTeamIds.delete(tid);
+        }
+        renderBtiTeamsList();
+        renderBtiAccList();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origTxt;
+      }
+    });
+
     $("btnSyncAllTeams").addEventListener("click", async () => {
       const btn = $("btnSyncAllTeams");
       btn.disabled = true;
@@ -1428,7 +3244,273 @@
       openModal("batchImportModal");
     });
 
+    // Risk summary quick-jump strip
+    $("riskSummaryBar")?.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-risk-jump]");
+      if (!chip) return;
+      const kind = chip.dataset.riskJump;
+      if (kind === "banned_accounts") {
+        resetAccountFilters(false);
+        state.accountAuthStatusFilter = "banned";
+        if ($("accountAuthStatusFilter")) $("accountAuthStatusFilter").value = "banned";
+        switchView("accounts");
+        loadAccounts();
+      } else if (kind === "owners_no_team") {
+        resetAccountFilters(false);
+        state.accountRoleFilter = "owner";
+        state.accountTeamFilter = "owner_no_team";
+        $("accountRoleFilter")
+          ?.querySelectorAll(".seg-btn")
+          .forEach((b) => b.classList.toggle("active", b.dataset.role === "owner"));
+        if ($("accountTeamFilter")) $("accountTeamFilter").value = "owner_no_team";
+        switchView("accounts");
+        loadAccounts();
+      } else if (kind === "banned_teams") {
+        resetTeamFilters(false);
+        state.teamStatusFilter = "deactivated";
+        $("teamStatusFilter")
+          ?.querySelectorAll(".seg-btn")
+          .forEach((b) => b.classList.toggle("active", b.dataset.teamStatus === "deactivated"));
+        switchView("teams");
+        renderTeams();
+      } else if (kind === "expiring_teams") {
+        resetTeamFilters(false);
+        state.teamExpiryFilter = "7d";
+        state.teamSortBy = "expiry_asc";
+        if ($("teamExpiryFilter")) $("teamExpiryFilter").value = "7d";
+        if ($("teamSortSelect")) $("teamSortSelect").value = "expiry_asc";
+        switchView("teams");
+        renderTeams();
+      } else if (kind === "single_owner_teams") {
+        resetTeamFilters(false);
+        state.teamStatusFilter = "active";
+        state.teamDualOwnerFilter = "no";
+        $("teamStatusFilter")
+          ?.querySelectorAll(".seg-btn")
+          .forEach((b) => b.classList.toggle("active", b.dataset.teamStatus === "active"));
+        if ($("teamDualOwnerFilter")) $("teamDualOwnerFilter").value = "no";
+        switchView("teams");
+        renderTeams();
+      }
+    });
+
+    // Team Calendar view controls
+    $("btnRefreshCalendar")?.addEventListener("click", async () => {
+      const btn = $("btnRefreshCalendar");
+      btn.disabled = true;
+      try {
+        await loadTeams();
+        toast("空间日历数据已刷新");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("calDateMode")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      state.calDateMode = btn.dataset.calMode || "expiry";
+      $("calDateMode").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      state.calSelectedDate = null;
+      renderCalendar({ autoJump: true });
+    });
+
+    $("calStatusFilter")?.addEventListener("change", (e) => {
+      state.calStatusFilter = e.target.value;
+      state.calSelectedDate = null;
+      renderCalendar({ autoJump: true });
+    });
+
+    $("calPrevMonth")?.addEventListener("click", () => {
+      state.calMonth -= 1;
+      if (state.calMonth < 1) {
+        state.calMonth = 12;
+        state.calYear -= 1;
+      }
+      state.calSelectedDate = null;
+      renderCalendar();
+    });
+
+    $("calNextMonth")?.addEventListener("click", () => {
+      state.calMonth += 1;
+      if (state.calMonth > 12) {
+        state.calMonth = 1;
+        state.calYear += 1;
+      }
+      state.calSelectedDate = null;
+      renderCalendar();
+    });
+
+    $("calTodayBtn")?.addEventListener("click", () => {
+      const now = new Date();
+      state.calYear = now.getFullYear();
+      state.calMonth = now.getMonth() + 1;
+      state.calSelectedDate = toLocalDateKey(now.toISOString());
+      renderCalendar();
+    });
+
+    $("calMonthPicker")?.addEventListener("change", (e) => {
+      const val = (e.target.value || "").trim();
+      const m = val.match(/^(\d{4})-(\d{2})$/);
+      if (!m) return;
+      state.calYear = Number(m[1]);
+      state.calMonth = Number(m[2]);
+      state.calSelectedDate = null;
+      renderCalendar();
+    });
+
+    $("calMonthChips")?.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-cal-jump-month]");
+      if (!chip) return;
+      const [yy, mm] = chip.dataset.calJumpMonth.split("-").map(Number);
+      state.calYear = yy;
+      state.calMonth = mm;
+      state.calSelectedDate = null;
+      renderCalendar();
+    });
+
+    $("calGrid")?.addEventListener("click", (e) => {
+      const cell = e.target.closest("[data-cal-date]");
+      if (!cell) return;
+      const dkey = cell.dataset.calDate;
+      const [yy, mm] = dkey.split("-").map(Number);
+      state.calSelectedDate = dkey;
+      if (yy !== state.calYear || mm !== state.calMonth) {
+        state.calYear = yy;
+        state.calMonth = mm;
+      }
+      renderCalendar();
+    });
+
+    $("calMissingDateNote")?.addEventListener("click", (e) => {
+      if (e.target.closest("#btnCalShowMissing")) {
+        state.calSelectedDate = "__missing__";
+        renderCalendar();
+      }
+    });
+
+    $("calDaySearch")?.addEventListener("input", (e) => {
+      state.calDaySearch = e.target.value;
+      renderCalendarDayPanel();
+    });
+
+    $("calDayList")?.addEventListener("click", async (e) => {
+      const row = e.target.closest("[data-cal-open-team]");
+      if (!row) return;
+      await openTeamDrawer(Number(row.dataset.calOpenTeam));
+    });
+
+    // Team cards filter bar
+    $("teamStatusFilter")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      state.teamStatusFilter = btn.dataset.teamStatus || "all";
+      $("teamStatusFilter").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderTeams();
+    });
+    $("teamSeatsFilter")?.addEventListener("change", (e) => {
+      state.teamSeatsFilter = e.target.value;
+      renderTeams();
+    });
+    $("teamDualOwnerFilter")?.addEventListener("change", (e) => {
+      state.teamDualOwnerFilter = e.target.value;
+      renderTeams();
+    });
+    $("teamExpiryFilter")?.addEventListener("change", (e) => {
+      state.teamExpiryFilter = e.target.value;
+      renderTeams();
+    });
+    $("teamSortSelect")?.addEventListener("change", (e) => {
+      state.teamSortBy = e.target.value;
+      renderTeams();
+    });
+    $("teamSearch")?.addEventListener("input", (e) => {
+      state.teamSearch = e.target.value;
+      renderTeams();
+    });
+    $("teamCoOwnerFilter")?.addEventListener("input", (e) => {
+      state.teamCoOwnerFilter = e.target.value;
+      renderTeams();
+    });
+    $("btnExportFilteredTeams")?.addEventListener("click", () => {
+      const matched = getFilteredTeams();
+      if (!matched.length) {
+        toast("当前筛选条件下没有可导出的空间", "amber");
+        return;
+      }
+      resetExportFilters();
+      if ($("exportRole")) $("exportRole").value = "owner";
+      if ($("exportFormat")) $("exportFormat").value = "email_pass_2fa";
+      if ($("exportOnlyWithRt")) $("exportOnlyWithRt").checked = false;
+      if ($("exportCoOwnerEmail")) $("exportCoOwnerEmail").value = state.teamCoOwnerFilter.trim();
+      if ($("exportTeamSearch")) $("exportTeamSearch").value = state.teamSearch.trim();
+      if ($("exportTeamStatus") && ["active", "deactivated"].includes(state.teamStatusFilter)) {
+        $("exportTeamStatus").value = state.teamStatusFilter;
+      }
+      if ($("exportDualOwner") && ["yes", "no"].includes(state.teamDualOwnerFilter)) {
+        $("exportDualOwner").value = state.teamDualOwnerFilter;
+      }
+      if ($("exportTeamExpiry") && ["expired", "3d", "7d", "15d", "30d"].includes(state.teamExpiryFilter)) {
+        $("exportTeamExpiry").value = state.teamExpiryFilter;
+      }
+      const needsExplicitPick =
+        state.teamSeatsFilter !== "all" ||
+        state.teamStatusFilter === "attention" ||
+        state.teamDualOwnerFilter === "no_incl_pending" ||
+        state.teamExpiryFilter === "missing";
+      if (needsExplicitPick) {
+        matched.forEach((t) => state.exportSelectedTeamIds.add(t.id));
+      }
+      switchView("export");
+      populateExportTeams();
+      $("btnPreviewExport")?.click();
+    });
+    $("btnResetTeamFilters")?.addEventListener("click", resetTeamFilters);
+
     $("teamsGrid").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-reset-team-filters]")) {
+        resetTeamFilters();
+        return;
+      }
+      const coChip = e.target.closest("[data-filter-co-owner]");
+      if (coChip) {
+        e.stopPropagation();
+        const em = coChip.dataset.filterCoOwner || "";
+        state.teamCoOwnerFilter = em;
+        if ($("teamCoOwnerFilter")) $("teamCoOwnerFilter").value = em;
+        renderTeams();
+        toast(`已按子所有者筛选：${em}`);
+        return;
+      }
+      const billBtn = e.target.closest("[data-billing-team]");
+      if (billBtn) {
+        e.stopPropagation();
+        const tid = Number(billBtn.dataset.billingTeam);
+        billBtn.disabled = true;
+        const origText = billBtn.textContent;
+        billBtn.textContent = "查询中...";
+        try {
+          const res = await api(`/api/teams/${tid}/billing-preview`, { method: "POST" });
+          if (res.payment_card) {
+            state.billingCardByTeam = state.billingCardByTeam || {};
+            state.billingCardByTeam[tid] = res.payment_card;
+          }
+          toast(
+            `账单时间 ${formatDateTimeFull(res.renewal_date)} · 新增 1 席 ${res.seat_price_formatted || "—"} (${res.current_seats}→${res.updated_seats}席)`
+          );
+          await loadTeams();
+          if (state.activeTeamId === tid) await reloadTeamDrawer();
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          billBtn.disabled = false;
+          billBtn.textContent = origText;
+        }
+        return;
+      }
+
       const syncBtn = e.target.closest("[data-sync-team]");
       if (syncBtn) {
         e.stopPropagation();
@@ -1468,9 +3550,46 @@
       loadAccounts();
     });
 
+    $("accountAuthStatusFilter")?.addEventListener("change", (e) => {
+      state.accountAuthStatusFilter = e.target.value;
+      loadAccounts();
+    });
+
+    $("accountTeamFilter")?.addEventListener("change", (e) => {
+      state.accountTeamFilter = e.target.value;
+      loadAccounts();
+    });
+
+    $("accountExpiryFilter")?.addEventListener("change", (e) => {
+      state.accountExpiryFilter = e.target.value;
+      loadAccounts();
+    });
+
     $("accountRtFilter").addEventListener("change", (e) => {
       state.accountRtFilter = e.target.value;
       loadAccounts();
+    });
+
+    $("accountAtFilter")?.addEventListener("change", (e) => {
+      state.accountAtFilter = e.target.value;
+      loadAccounts();
+    });
+
+    $("accountStFilter")?.addEventListener("change", (e) => {
+      state.accountStFilter = e.target.value;
+      loadAccounts();
+    });
+
+    $("accountSortSelect")?.addEventListener("change", (e) => {
+      state.accountSortBy = e.target.value;
+      loadAccounts();
+    });
+
+    $("btnResetAccountFilters")?.addEventListener("click", resetAccountFilters);
+
+    $("btnClearSelectedAccounts")?.addEventListener("click", () => {
+      state.selectedAccountIds.clear();
+      renderAccounts();
     });
 
     let searchTimer = null;
@@ -1503,6 +3622,7 @@
       $("accFormRole").value = state.accountRoleFilter === "owner" ? "owner" : "member";
       $("accFormPassword").value = "";
       $("accFormTotp").value = "";
+      $("accFormTotpLockNote")?.classList.add("hidden");
       $("accFormProxy").value = "";
       $("accFormLabel").value = "";
       $("accFormNotes").value = "";
@@ -1526,26 +3646,50 @@
       }
     });
 
-    $("btnBatchLogin").addEventListener("click", async () => {
+    $("btnBatchLogin").addEventListener("click", () => {
       const ids = Array.from(state.selectedAccountIds);
-      await enqueueLogin(ids);
-      state.selectedAccountIds.clear();
-      $("selectAllAccounts").checked = false;
-      renderAccounts();
+      openLoginOptionsModal(ids, {
+        onQueued: () => {
+          state.selectedAccountIds.clear();
+          $("selectAllAccounts").checked = false;
+          renderAccounts();
+        },
+      });
+    });
+
+    $("btnBatchForceRelogin")?.addEventListener("click", () => {
+      const ids = Array.from(state.selectedAccountIds);
+      openLoginOptionsModal(ids, {
+        forceRelogin: true,
+        modeOverride: "session_only",
+        onQueued: () => {
+          state.selectedAccountIds.clear();
+          $("selectAllAccounts").checked = false;
+          renderAccounts();
+        },
+      });
     });
 
     $("btnBatchExportSelected").addEventListener("click", async () => {
       const ids = Array.from(state.selectedAccountIds);
       if (!ids.length) return;
+      const selectedRows = (state.accounts || []).filter((a) => state.selectedAccountIds.has(a.id));
+      const anyHasRt = selectedRows.some((a) => a.has_rt);
+      const anyHasPwd = selectedRows.some((a) => a.has_password || a.has_totp);
+      const fmt = anyHasRt ? "email_rt" : (anyHasPwd ? "email_pass_2fa" : "json");
+      const onlyRt = anyHasRt;
       try {
         const res = await api("/api/exports/preview", {
           method: "POST",
-          body: { format: "email_rt", role: "all", account_ids: ids, only_with_rt: true },
+          body: { format: fmt, role: "all", account_ids: ids, only_with_rt: onlyRt },
         });
         switchView("export");
+        if ($("exportFormat")) $("exportFormat").value = fmt;
+        if ($("exportOnlyWithRt")) $("exportOnlyWithRt").checked = onlyRt;
         $("exportMeta").textContent = `已选中导出 ${res.count} 条 (${res.filename})`;
         $("exportPreviewText").value = res.preview;
-        toast(`已生成选中账号的 RT 预览（${res.count} 条）`);
+        const fmtLabel = fmt === "email_rt" ? " RT " : (fmt === "email_pass_2fa" ? " 账密2FA " : " JSON ");
+        toast(`已生成选中账号的${fmtLabel}预览（${res.count} 条）`);
       } catch (err) {
         toast(err.message, "error");
       }
@@ -1568,6 +3712,24 @@
 
     // Accounts table delegated actions
     $("accountsTableBody").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-reset-acc-filters]")) {
+        resetAccountFilters();
+        return;
+      }
+      const toggleTeamsBtn = e.target.closest("[data-toggle-acc-teams]");
+      if (toggleTeamsBtn) {
+        const key = toggleTeamsBtn.dataset.toggleAccTeams;
+        if (state.expandedAccountTeams.has(key)) state.expandedAccountTeams.delete(key);
+        else state.expandedAccountTeams.add(key);
+        renderAccounts();
+        return;
+      }
+      const openTeamBtn = e.target.closest("[data-open-team-from-acc]");
+      if (openTeamBtn) {
+        const tid = Number(openTeamBtn.dataset.openTeamFromAcc);
+        if (tid) await openTeamDrawer(tid);
+        return;
+      }
       const cb = e.target.closest(".acc-checkbox");
       if (cb) {
         const id = Number(cb.dataset.accId);
@@ -1591,7 +3753,37 @@
 
       const loginBtn = e.target.closest("[data-login-acc]");
       if (loginBtn) {
-        await enqueueLogin([Number(loginBtn.dataset.loginAcc)], state.activeTeamDetail?.account_id || null);
+        openLoginOptionsModal([Number(loginBtn.dataset.loginAcc)], {
+          targetWorkspaceId: state.activeTeamDetail?.account_id || null,
+        });
+        return;
+      }
+
+      const reloginBtn = e.target.closest("[data-relogin-acc]");
+      if (reloginBtn) {
+        openLoginOptionsModal([Number(reloginBtn.dataset.reloginAcc)], {
+          forceRelogin: true,
+          modeOverride: "session_only",
+        });
+        return;
+      }
+
+      const checkInvBtn = e.target.closest("[data-check-invites-acc]");
+      if (checkInvBtn) {
+        const id = Number(checkInvBtn.dataset.checkInvitesAcc);
+        checkInvBtn.disabled = true;
+        const origTxt = checkInvBtn.textContent;
+        checkInvBtn.textContent = "核验中...";
+        try {
+          const res = await api(`/api/accounts/${id}/check-invites`, { method: "POST" });
+          toast(res.detail || "接邀状态核验完成", res.remote_pending_count > 0 ? "amber" : "ok");
+          await Promise.all([loadAccounts(), loadTeams(), loadOverview()]);
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          checkInvBtn.disabled = false;
+          checkInvBtn.textContent = origTxt;
+        }
         return;
       }
 
@@ -1669,6 +3861,7 @@
         $("accFormRole").value = acc.role;
         $("accFormPassword").value = "";
         $("accFormTotp").value = "";
+        $("accFormTotpLockNote")?.classList.toggle("hidden", !acc.totp_rotated);
         $("accFormProxy").value = acc.proxy_url || "";
         $("accFormLabel").value = acc.label || "";
         $("accFormNotes").value = acc.notes || "";
@@ -1707,7 +3900,12 @@
           },
         });
         closeModal("batchImportModal");
-        toast(`导入完成：新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}${res.errors.length ? `，异常 ${res.errors.length} 行` : ""}`, res.errors.length ? "amber" : "ok");
+        const protMsg = res.protected_2fa ? `，🔒 已保护 ${res.protected_2fa} 个线上 2FA 未被覆盖` : "";
+        const errMsg = res.errors.length ? `，异常 ${res.errors.length} 行` : "";
+        toast(
+          `导入完成：新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}${protMsg}${errMsg}`,
+          (res.errors.length || res.protected_2fa) ? "amber" : "ok"
+        );
         await refreshAllData();
       } catch (err) {
         toast(err.message, "error");
@@ -1733,6 +3931,7 @@
           });
           toast("账号已新增");
         } else {
+          const existingAcc = state.accounts.find((x) => x.id === Number(id));
           const body = {
             role: $("accFormRole").value,
             proxy_url: $("accFormProxy").value,
@@ -1740,7 +3939,15 @@
             notes: $("accFormNotes").value,
           };
           if ($("accFormPassword").value.trim()) body.password = $("accFormPassword").value;
-          if ($("accFormTotp").value.trim()) body.totp_secret = $("accFormTotp").value;
+          if ($("accFormTotp").value.trim()) {
+            if (existingAcc && existingAcc.totp_rotated) {
+              if (!confirm(`账号 ${existingAcc.email} 的 2FA 已在线上更换并受保护，确定要手动强制覆盖为新的 2FA 密钥吗？`)) {
+                return;
+              }
+              body.force_overwrite_totp = true;
+            }
+            body.totp_secret = $("accFormTotp").value;
+          }
           await api(`/api/accounts/${id}`, { method: "PATCH", body });
           toast("账号已更新");
         }
@@ -1784,7 +3991,67 @@
     });
 
     // Secrets copy buttons
+    if ($("copySecretTotp")) {
+      $("copySecretTotp").addEventListener("click", () => copyText($("secretTotpVal").value, "2FA 密钥"));
+    }
+    if ($("copySecretTotpCode")) {
+      $("copySecretTotpCode").addEventListener("click", async () => {
+        if (!secretsModalAccountId) return;
+        try {
+          const info = await api(`/api/accounts/${secretsModalAccountId}/totp`);
+          await copyText(info.code, `2FA 验证码 ${info.code}（剩余 ${info.remaining}s）`);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    }
     $("copySecretRt").addEventListener("click", () => copyText($("secretRtVal").value, "RT"));
+
+    // Login options modal
+    if ($("loginOptRotate2fa")) {
+      $("loginOptRotate2fa").addEventListener("change", syncLoginOptSubmitUi);
+    }
+    if ($("loginOptForceRelogin")) {
+      $("loginOptForceRelogin").addEventListener("change", () => {
+        if ($("loginOptForceRelogin").checked && $("loginOptMode") && $("loginOptMode").value === "auto") {
+          $("loginOptMode").value = "session_only";
+        }
+        syncLoginOptSubmitUi();
+      });
+    }
+    if ($("loginOptionsForm")) {
+      $("loginOptionsForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!pendingLoginOpt) return;
+        const btn = $("btnConfirmLoginOpt");
+        btn.disabled = true;
+        try {
+          const mode = $("loginOptMode")?.value || "auto";
+          const rotate2fa = !!($("loginOptRotate2fa") && $("loginOptRotate2fa").checked);
+          const forceRelogin = !!($("loginOptForceRelogin") && $("loginOptForceRelogin").checked);
+          const ok = await enqueueLogin(
+            pendingLoginOpt.accountIds,
+            pendingLoginOpt.targetWorkspaceId,
+            mode,
+            rotate2fa,
+            forceRelogin
+          );
+          if (ok) {
+            const cb = pendingLoginOpt.onQueued;
+            pendingLoginOpt = null;
+            closeModal("loginOptionsModal");
+            if (cb) cb();
+            if (rotate2fa) {
+              closeTeamDrawer();
+              switchView("login");
+              connectNoVncEmbed();
+            }
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
     $("copySecretAt").addEventListener("click", () => copyText($("secretAtVal").value, "AT"));
     $("copySecretCpa").addEventListener("click", () => copyText($("secretCpaVal").value, "CPA JSON"));
     $("copySecretSession").addEventListener("click", () => copyText($("secretSessionVal").value, "完整 Session"));
@@ -1849,6 +4116,46 @@
     $("drawerCloseBtn").addEventListener("click", closeTeamDrawer);
     $("teamDrawerBackdrop").addEventListener("click", closeTeamDrawer);
 
+    $("drawerBanAlert")?.addEventListener("click", async (e) => {
+      const delBtn = e.target.closest("#drawerDeleteCachedTeamBtn");
+      if (!delBtn || !state.activeTeamId) return;
+      const name = state.activeTeamDetail?.name || `#${state.activeTeamId}`;
+      if (!confirm(`确定仅从本地面板移除已失效/封禁车队「${name}」的缓存记录吗？（不会对 OpenAI 远端做任何修改）`)) return;
+      try {
+        await api(`/api/teams/${state.activeTeamId}`, { method: "DELETE" });
+        toast(`已移除本地车队记录：${name}`);
+        closeTeamDrawer();
+        await Promise.all([loadTeams(), loadAccounts(), loadOverview()]);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("drawerBillingBtn")?.addEventListener("click", async () => {
+      if (!state.activeTeamId) return;
+      const tid = state.activeTeamId;
+      const btn = $("drawerBillingBtn");
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "查询中...";
+      try {
+        const res = await api(`/api/teams/${tid}/billing-preview`, { method: "POST" });
+        if (res.payment_card) {
+          state.billingCardByTeam = state.billingCardByTeam || {};
+          state.billingCardByTeam[tid] = res.payment_card;
+        }
+        toast(
+          `账单时间 ${formatDateTimeFull(res.renewal_date)} · 新增 1 席 ${res.seat_price_formatted || "—"}${res.payment_card ? ` · ${res.payment_card}` : ""}`
+        );
+        await Promise.all([reloadTeamDrawer(), loadTeams()]);
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+
     $("drawerSyncBtn").addEventListener("click", async () => {
       if (!state.activeTeamId) return;
       const btn = $("drawerSyncBtn");
@@ -1886,16 +4193,24 @@
         toast("本车所有自有子号都已拿到 RT（或尚未拉入自有子号）", "amber");
         return;
       }
-      await enqueueLogin(list, state.activeTeamDetail.account_id, "oauth_and_session");
+      openLoginOptionsModal(list, {
+        targetWorkspaceId: state.activeTeamDetail.account_id,
+        modeOverride: "oauth_and_session",
+      });
     });
 
     $("drawerExportTeamRtBtn").addEventListener("click", () => {
       if (!state.activeTeamId) return;
       const tid = state.activeTeamId;
+      const anyMemberHasRt = (state.activeTeamDetail?.members || []).some((m) => m.local_has_rt);
       closeTeamDrawer();
+      resetExportFilters();
+      state.exportSelectedTeamIds.add(tid);
       switchView("export");
       $("exportRole").value = "all";
-      $("exportTeamId").value = String(tid);
+      if ($("exportFormat")) $("exportFormat").value = anyMemberHasRt ? "email_rt" : "email_pass_2fa";
+      if ($("exportOnlyWithRt")) $("exportOnlyWithRt").checked = anyMemberHasRt;
+      populateExportTeams();
       $("btnPreviewExport").click();
     });
 
@@ -1923,9 +4238,20 @@
         $("drawerBatchKickBtn").classList.toggle("hidden", state.drawerSelectedMembers.size === 0);
         return;
       }
+      const reloginBtn = e.target.closest("[data-relogin-acc]");
+      if (reloginBtn) {
+        openLoginOptionsModal([Number(reloginBtn.dataset.reloginAcc)], {
+          targetWorkspaceId: state.activeTeamDetail?.account_id || null,
+          forceRelogin: true,
+          modeOverride: "session_only",
+        });
+        return;
+      }
       const loginBtn = e.target.closest("[data-login-acc]");
       if (loginBtn) {
-        await enqueueLogin([Number(loginBtn.dataset.loginAcc)], state.activeTeamDetail?.account_id || null);
+        openLoginOptionsModal([Number(loginBtn.dataset.loginAcc)], {
+          targetWorkspaceId: state.activeTeamDetail?.account_id || null,
+        });
         return;
       }
 
@@ -1939,6 +4265,27 @@
         await openSecretsModal(Number(secBtn.dataset.secretsAcc));
         return;
       }
+      const switchOwnerBtn = e.target.closest("[data-switch-owner-acc]");
+      if (switchOwnerBtn) {
+        const accId = Number(switchOwnerBtn.dataset.switchOwnerAcc);
+        const email = switchOwnerBtn.dataset.switchOwnerEmail;
+        if (!confirm(`确定将当前 Team 的主控母号切换为 ${email} 吗？\n切换后系统将使用该账号的凭证同步与管理本车，原母号也可安全降级或移出。`)) return;
+        switchOwnerBtn.disabled = true;
+        try {
+          await api(`/api/teams/${state.activeTeamId}/switch-owner`, {
+            method: "POST",
+            body: { account_id: accId },
+          });
+          toast(`已将主控母号切换为 ${email}`);
+          await Promise.all([reloadTeamDrawer(), loadTeams(), loadAccounts(), loadOverview()]);
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          switchOwnerBtn.disabled = false;
+        }
+        return;
+      }
+
       const kickBtn = e.target.closest("[data-kick-uid]");
       if (kickBtn) {
         const uid = kickBtn.dataset.kickUid;
@@ -1957,6 +4304,38 @@
         } finally {
           kickBtn.disabled = false;
         }
+      }
+    });
+
+    $("drawerMembersBody").addEventListener("change", async (e) => {
+      const sel = e.target.closest("[data-role-uid]");
+      if (!sel) return;
+      const uid = sel.dataset.roleUid;
+      const email = sel.dataset.roleEmail;
+      const prevRole = sel.dataset.currentRole || "standard-user";
+      const nextRole = sel.value;
+      if (nextRole === prevRole) return;
+
+      const prevLabel = TEAM_ROLE_LABEL_MAP[prevRole] || prevRole;
+      const nextLabel = TEAM_ROLE_LABEL_MAP[nextRole] || nextRole;
+      if (!confirm(`确定将 ${email} 的 ChatGPT Team 角色从「${prevLabel}」修改为「${nextLabel}」吗？`)) {
+        sel.value = prevRole;
+        return;
+      }
+
+      sel.disabled = true;
+      try {
+        const res = await api(`/api/teams/${state.activeTeamId}/members/${encodeURIComponent(uid)}/role`, {
+          method: "PATCH",
+          body: { role: nextRole },
+        });
+        toast(res.detail || `已将 ${email} 角色修改为 ${nextLabel}`);
+        await Promise.all([reloadTeamDrawer(), loadTeams(), loadAccounts(), loadOverview()]);
+      } catch (err) {
+        sel.value = prevRole;
+        toast(err.message, "error");
+      } finally {
+        sel.disabled = false;
       }
     });
 
@@ -1985,9 +4364,20 @@
         $("drawerBatchRevokeBtn").classList.toggle("hidden", state.drawerSelectedInvites.size === 0);
         return;
       }
+      const reloginBtn = e.target.closest("[data-relogin-acc]");
+      if (reloginBtn) {
+        openLoginOptionsModal([Number(reloginBtn.dataset.reloginAcc)], {
+          targetWorkspaceId: state.activeTeamDetail?.account_id || null,
+          forceRelogin: true,
+          modeOverride: "session_only",
+        });
+        return;
+      }
       const loginBtn = e.target.closest("[data-login-acc]");
       if (loginBtn) {
-        await enqueueLogin([Number(loginBtn.dataset.loginAcc)], state.activeTeamDetail?.account_id || null);
+        openLoginOptionsModal([Number(loginBtn.dataset.loginAcc)], {
+          targetWorkspaceId: state.activeTeamDetail?.account_id || null,
+        });
         return;
       }
 
@@ -2068,9 +4458,10 @@
       btn.disabled = true;
       btn.textContent = "发送中...";
       try {
+        const inviteRole = $("inviteRole")?.value || "standard-user";
         const res = await api(`/api/teams/${inviteTargetTeamId}/invite`, {
           method: "POST",
-          body: { account_ids: accountIds, emails: manualEmails },
+          body: { account_ids: accountIds, emails: manualEmails, role: inviteRole },
         });
         closeModal("inviteModal");
         toast(`邀请完成：成功 ${res.succeeded} / 失败 ${res.failed}`, res.failed ? "amber" : "ok");
@@ -2112,12 +4503,65 @@
     });
 
     // Export Studio events
+    $("exportDualOwner")?.addEventListener("change", populateExportTeams);
+    $("exportCoOwnerEmail")?.addEventListener("input", populateExportTeams);
+    $("exportMemberAccountId")?.addEventListener("change", populateExportTeams);
+    $("exportTeamStatus")?.addEventListener("change", populateExportTeams);
+    $("exportTeamExpiry")?.addEventListener("change", populateExportTeams);
+    $("exportTeamSearch")?.addEventListener("input", populateExportTeams);
+
+    $("exportTeamsList")?.addEventListener("change", (e) => {
+      const cb = e.target.closest(".export-team-cb");
+      if (!cb) return;
+      const tid = Number(cb.value);
+      if (cb.checked) state.exportSelectedTeamIds.add(tid);
+      else state.exportSelectedTeamIds.delete(tid);
+      updateExportTeamCounters();
+    });
+
+    $("btnExportSelectAllTeams")?.addEventListener("click", () => {
+      getFilteredExportTeams().forEach((t) => state.exportSelectedTeamIds.add(t.id));
+      populateExportTeams();
+    });
+
+    $("btnExportClearTeams")?.addEventListener("click", () => {
+      state.exportSelectedTeamIds.clear();
+      populateExportTeams();
+    });
+
+    $("exportFormat")?.addEventListener("change", (e) => {
+      const fmt = e.target.value;
+      if (!$("exportOnlyWithRt")) return;
+      if (fmt === "email_pass_2fa" || fmt === "email_only") {
+        $("exportOnlyWithRt").checked = false;
+      } else if (fmt === "email_rt" || fmt === "rt_only") {
+        $("exportOnlyWithRt").checked = true;
+      }
+    });
+
+    $("btnResetExportFilters")?.addEventListener("click", () => {
+      resetExportFilters();
+      toast("已重置导出筛选条件");
+    });
+
     $("btnPreviewExport").addEventListener("click", async () => {
       try {
-        const res = await api("/api/exports/preview", { method: "POST", body: getExportPayload() });
+        const payload = getExportPayload();
+        const res = await api("/api/exports/preview", { method: "POST", body: payload });
         $("exportMeta").textContent = `命中 ${res.count} 条 · ${res.filename}`;
         $("exportPreviewText").value = res.preview;
-        if (res.count === 0) toast("当前筛选条件下暂无可导出记录", "amber");
+        if (res.count === 0) {
+          const isRtFmt = payload.format === "email_rt" || payload.format === "rt_only";
+          let hint = "";
+          if (payload.role === "member" && (payload.co_owner_email || payload.member_account_id || (payload.team_ids && payload.team_ids.length))) {
+            hint = "（当前角色筛选为「仅自有子号」，如需导出对应空间母号，请将顶部角色切换为「仅母号」或「全部账号」）";
+          } else if (isRtFmt) {
+            hint = "（当前格式仅输出含 RT 账号；导出账密 2FA 或仅 Web 账号请切换「账号----密码----2FA」或「完整标准 JSON」）";
+          } else if (payload.only_with_rt) {
+            hint = "（若目标为仅 Web 登录账号，请取消勾选「仅导出已获取 RT」）";
+          }
+          toast(`当前筛选条件下暂无可导出记录${hint}`, "amber");
+        }
       } catch (err) {
         toast(err.message, "error");
       }
@@ -2313,7 +4757,7 @@
 
       const loginBtn = e.target.closest("[data-login-profile]");
       if (loginBtn) {
-        await enqueueLogin([Number(loginBtn.dataset.loginProfile)]);
+        openLoginOptionsModal([Number(loginBtn.dataset.loginProfile)]);
         return;
       }
 

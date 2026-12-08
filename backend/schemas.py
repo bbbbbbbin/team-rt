@@ -29,6 +29,7 @@ class AccountUpdate(BaseModel):
     role: AccountRole | None = None
     password: str | None = None
     totp_secret: str | None = None
+    force_overwrite_totp: bool = False
     proxy_url: str | None = None
     label: str | None = None
     notes: str | None = None
@@ -57,6 +58,8 @@ class BatchImportResponse(BaseModel):
     created: int
     updated: int
     skipped: int
+    protected_2fa: int = 0
+    protected_2fa_emails: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     account_ids: list[int] = Field(default_factory=list)
 
@@ -69,6 +72,8 @@ class AccountOut(BaseModel):
     notes: str | None = None
     has_password: bool = False
     has_totp: bool = False
+    totp_rotated: bool = False
+    totp_rotated_at: str | None = None
     has_at: bool = False
     has_rt: bool = False
     has_st: bool = False
@@ -90,7 +95,10 @@ class AccountOut(BaseModel):
     # Joined team memberships (for quick visibility of which Teams a sub-account is in)
     member_of_teams: list[dict[str, Any]] = Field(default_factory=list)
     pending_in_teams: list[dict[str, Any]] = Field(default_factory=list)
+    owned_teams: list[dict[str, Any]] = Field(default_factory=list)
     owned_team_count: int = 0
+    nearest_team_expiry: str | None = None
+    has_banned_team: bool = False
     created_at: str
     updated_at: str
 
@@ -99,6 +107,7 @@ class AccountSecretsOut(BaseModel):
     id: int
     email: str
     role: str
+    totp_secret: str | None = None
     access_token: str | None = None
     refresh_token: str | None = None
     session_token: str | None = None
@@ -108,6 +117,16 @@ class AccountSecretsOut(BaseModel):
     plan_type: str | None = None
     at_expires_at: str | None = None
     cpa_json: dict[str, Any]
+
+
+class AccountInviteCheckOut(BaseModel):
+    account_id: int
+    email: str
+    remote_pending_count: int = 0
+    remote_pending_invites: list[dict[str, Any]] = Field(default_factory=list)
+    remote_workspaces_count: int = 0
+    synced_team_ids: list[int] = Field(default_factory=list)
+    detail: str = ""
 
 
 class TotpCodeOut(BaseModel):
@@ -127,6 +146,7 @@ class TeamMemberOut(BaseModel):
     seat_type: str | None = None
     created_time: str | None = None
     is_owner: bool = False
+    is_primary_owner: bool = False
     # Linked local account info (if this member is one of our own managed accounts!)
     local_account_id: int | None = None
     local_account_role: str | None = None
@@ -161,9 +181,45 @@ class TeamOut(BaseModel):
     seats_in_use: int
     pending_invites_count: int
     seats_available: int
+    owners_count: int = 0
+    pending_owner_invites_count: int = 0
+    has_dual_owner: bool = False
+    co_owner_emails: list[str] = Field(default_factory=list)
+    pending_owner_emails: list[str] = Field(default_factory=list)
     active_until: str | None = None
+    renewal_date: str | None = None
+    workspace_created_at: str | None = None
+    created_at: str | None = None
+    seat_price_amount: str | None = None
+    seat_price_currency: str | None = None
+    seat_price_formatted: str | None = None
     last_synced_at: str | None = None
     sync_error: str | None = None
+
+
+class TeamBillingPreviewOut(BaseModel):
+    team_id: int
+    account_id: str
+    team_name: str
+    renewal_date: str | None = None
+    renewal_date_raw: str | None = None
+    current_seats: int
+    updated_seats: int
+    seat_price_amount: str | None = None
+    seat_price_currency: str | None = None
+    seat_price_formatted: str | None = None
+    payment_card: str | None = None
+
+
+class CoOwnerSummaryOut(BaseModel):
+    email: str
+    joined_count: int = 0
+    pending_count: int = 0
+    active_team_count: int = 0
+    total_count: int = 0
+    is_local_account: bool = False
+    local_account_id: int | None = None
+    local_account_role: str | None = None
 
 
 class TeamDetailOut(TeamOut):
@@ -186,6 +242,55 @@ class RevokeInvitesRequest(BaseModel):
     emails: list[str] = Field(min_length=1)
 
 
+TeamMemberRole = Literal["account-owner", "account-admin", "standard-user"]
+
+
+class UpdateMemberRoleRequest(BaseModel):
+    role: TeamMemberRole
+
+
+class SwitchTeamOwnerRequest(BaseModel):
+    account_id: int
+
+
+class BatchTeamInviteRequest(BaseModel):
+    team_ids: list[int] = Field(min_length=1)
+    mode: Literal["distribute", "broadcast", "balance"] = "distribute"
+    account_ids: list[int] = Field(default_factory=list)
+    emails: list[str] = Field(default_factory=list)
+    role: TeamMemberRole = "standard-user"
+    resend_emails: bool = True
+    skip_already_in_any_team: bool = True
+    only_without_dual_owner: bool = False
+    include_pending_owner_in_dual_check: bool = False
+    max_per_team: int | None = Field(default=None, ge=1, le=500)
+    max_teams_per_email: int | None = Field(default=None, ge=1, le=200)
+    dry_run: bool = False
+
+
+class BatchTeamInvitePlanItem(BaseModel):
+    team_id: int
+    team_name: str
+    owner_email: str
+    seats_available: int
+    emails: list[str] = Field(default_factory=list)
+    skipped_reason: str | None = None
+
+
+class BatchTeamInviteResponse(BaseModel):
+    dry_run: bool
+    mode: str
+    role: str
+    total_teams: int
+    total_planned: int
+    succeeded: int
+    failed: int
+    skipped_emails: list[str] = Field(default_factory=list)
+    unassigned_emails: list[str] = Field(default_factory=list)
+    plan: list[BatchTeamInvitePlanItem] = Field(default_factory=list)
+    results: list[ActionItemResult] = Field(default_factory=list)
+
+
 class ActionItemResult(BaseModel):
     target: str
     ok: bool
@@ -203,6 +308,8 @@ class LoginTaskCreateRequest(BaseModel):
     account_ids: list[int] = Field(min_length=1)
     mode: LoginMode = "auto"
     target_workspace_id: str | None = None
+    rotate_2fa: bool = False
+    force_relogin: bool = False
 
 
 class LoginTaskOut(BaseModel):
@@ -213,6 +320,8 @@ class LoginTaskOut(BaseModel):
     webmail_url: str | None = None
     mode: str
     target_workspace_id: str | None = None
+    rotate_2fa: bool = False
+    force_relogin: bool = False
     status: str
     step: str
     message: str | None = None
@@ -223,9 +332,34 @@ class LoginTaskOut(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    format: Literal["rt_only", "email_rt", "json", "cpa_json", "cpa_zip"] = "rt_only"
+    format: Literal[
+        "rt_only",
+        "email_rt",
+        "email_pass_2fa",
+        "email_only",
+        "json",
+        "cpa_json",
+        "cpa_zip",
+    ] = "rt_only"
     role: Literal["all", "owner", "member"] = "all"
     team_id: int | None = None
+    team_ids: list[int] | None = None
+    team_status: Literal["all", "active", "expired", "deactivated"] = "all"
+    team_expiry: Literal["all", "expired", "3d", "7d", "15d", "30d"] = "all"
+    team_search: str = ""
+    co_owner_email: str = ""
+    member_account_id: int | None = None
+    dual_owner: Literal["all", "yes", "no"] = "all"
+    space_count: Literal["all", "none", "single", "multi"] = "all"
+    workspace_role: Literal[
+        "all",
+        "in_space",
+        "not_in_space",
+        "account-owner",
+        "account-admin",
+        "standard-user",
+    ] = "all"
+    exclude_banned: bool = False
     account_ids: list[int] | None = None
     only_with_rt: bool = True
 

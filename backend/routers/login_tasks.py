@@ -36,6 +36,8 @@ def _serialize_task(task: LoginTask, account: Account | None) -> LoginTaskOut:
         webmail_url=_extract_webmail_url(account.notes) if account else None,
         mode=task.mode,
         target_workspace_id=task.target_workspace_id,
+        rotate_2fa=bool(getattr(task, "rotate_2fa", False)),
+        force_relogin=bool(getattr(task, "force_relogin", False)),
         status=task.status,
         step=task.step,
         message=task.message,
@@ -54,11 +56,14 @@ def list_login_tasks(limit: int = 50, db: Session = Depends(get_db)) -> dict[str
     serialized = [_serialize_task(t, accounts.get(t.account_id)) for t in tasks]
 
     active_task = next((t for t in serialized if t.status in {"running", "needs_human"}), None)
+    if active_task is None and any(t.status == "queued" for t in serialized):
+        login_queue.ensure_alive_if_started()
     runtime = get_runtime_settings(db)
     env = get_settings()
     return {
         "tasks": [t.model_dump() for t in serialized],
         "active_task": active_task.model_dump() if active_task else None,
+        "worker_alive": login_queue.is_alive(),
         "novnc_url": runtime.novnc_url or env.novnc_url,
         "novnc_port": env.novnc_port,
         "running_in_docker": env.running_in_docker,
@@ -85,22 +90,44 @@ def enqueue_login_tasks(payload: LoginTaskCreateRequest, db: Session = Depends(g
             .first()
         )
         if existing_active is not None:
+            if existing_active.status == "queued":
+                if payload.rotate_2fa and not existing_active.rotate_2fa:
+                    existing_active.rotate_2fa = True
+                    if "更换 2FA" not in (existing_active.message or ""):
+                        existing_active.message = f"{existing_active.message or '已加入登录队列'} · 含更换 2FA"
+                if payload.force_relogin and not getattr(existing_active, "force_relogin", False):
+                    existing_active.force_relogin = True
+                    if payload.mode in {"auto", "session_only"}:
+                        existing_active.mode = "session_only"
+                    if "重登接邀" not in (existing_active.message or ""):
+                        existing_active.message = f"{existing_active.message or '已加入登录队列'} · 强制重登接邀"
             created_tasks.append(existing_active)
             continue
 
         effective_mode = payload.mode
         if effective_mode == "auto":
+            # Force re-login for accepting Team invites defaults to Web session (AT+ST) so
+            # sub-accounts avoid Codex OAuth phone verification and multi-workspace OAuth pickers.
             # Owners only manage Team seats -> Web session (AT+ST) avoids Codex phone verification!
             # Members need RT for CPA/export -> OAuth PKCE + Web session backup.
-            effective_mode = "session_only" if acc.role == "owner" else "oauth_and_session"
+            effective_mode = (
+                "session_only"
+                if (payload.force_relogin or acc.role == "owner")
+                else "oauth_and_session"
+            )
 
+        mode_label = "仅 Web 拿 AT+ST" if effective_mode == "session_only" else "OAuth 拿 RT+AT"
+        relogin_suffix = " + 强制重登接邀" if payload.force_relogin else ""
+        rotate_suffix = " + 登录后更换 2FA" if payload.rotate_2fa else ""
         task = LoginTask(
             account_id=acc.id,
             mode=effective_mode,
             target_workspace_id=payload.target_workspace_id,
+            rotate_2fa=bool(payload.rotate_2fa),
+            force_relogin=bool(payload.force_relogin),
             status="queued",
             step="queued",
-            message=f"已加入登录队列（{'仅 Web 拿 AT+ST' if effective_mode == 'session_only' else 'OAuth 拿 RT+AT'}），等待执行...",
+            message=f"已加入登录队列（{mode_label}{relogin_suffix}{rotate_suffix}），等待执行...",
             created_at=utcnow(),
         )
         db.add(task)
@@ -109,7 +136,17 @@ def enqueue_login_tasks(payload: LoginTaskCreateRequest, db: Session = Depends(g
 
     db.commit()
     login_queue.notify()
-    write_log(db, "auth", f"已将 {len(created_tasks)} 个账号加入浏览器登录队列（模式: {payload.mode}）")
+    flags_txt = "".join(
+        [
+            " · 强制重登接邀" if payload.force_relogin else "",
+            " · 更换2FA" if payload.rotate_2fa else "",
+        ]
+    )
+    write_log(
+        db,
+        "auth",
+        f"已将 {len(created_tasks)} 个账号加入浏览器登录队列（模式: {payload.mode}{flags_txt}）",
+    )
     return [_serialize_task(t, acc_map.get(t.account_id)) for t in created_tasks]
 
 

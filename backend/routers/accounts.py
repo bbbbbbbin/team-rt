@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 import json
 import secrets
 import shutil
@@ -8,7 +9,8 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
@@ -27,6 +29,7 @@ from backend.models import Account, BrowserProfile, Team, TeamInvite, TeamMember
 from backend.routers.auth import require_admin
 from backend.schemas import (
     AccountCreate,
+    AccountInviteCheckOut,
     AccountOut,
     AccountSecretsOut,
     AccountUpdate,
@@ -48,7 +51,7 @@ from backend.services.settings_service import (
     resolve_effective_proxy,
     write_log,
 )
-from backend.services.sync_service import sync_owner_account
+from backend.services.sync_service import sync_account_invited_teams, sync_owner_account
 from backend.services.token_service import (
     TokenRefreshError,
     apply_token_bundle,
@@ -66,13 +69,35 @@ _MANUAL_OAUTH_SESSIONS: dict[str, dict[str, Any]] = {}
 _MANUAL_OAUTH_TTL_SECONDS = 900
 
 
+def _team_effective_expiry_dt(team: Team) -> datetime | None:
+    return team.renewal_date or team.active_until
+
+
+def _account_nearest_expiry_dt(
+    acc: Account,
+    *,
+    owned_teams_raw: dict[int, list[Team]],
+    member_teams_raw: dict[str, list[Team]],
+    invite_teams_raw: dict[str, list[Team]],
+) -> datetime | None:
+    email_key = acc.email.lower()
+    if acc.role == "owner":
+        pool = owned_teams_raw.get(acc.id) or member_teams_raw.get(email_key) or []
+    else:
+        pool = member_teams_raw.get(email_key) or invite_teams_raw.get(email_key) or owned_teams_raw.get(acc.id) or []
+    dts = [dt for t in pool if (dt := _team_effective_expiry_dt(t)) is not None]
+    return min(dts) if dts else None
+
+
 def _serialize_account(
     acc: Account,
     *,
     effective_proxy: str | None,
     member_map: dict[str, list[dict[str, Any]]],
     invite_map: dict[str, list[dict[str, Any]]],
-    owned_count_map: dict[int, int],
+    owned_teams_map: dict[int, list[dict[str, Any]]],
+    nearest_expiry_dt: datetime | None = None,
+    has_banned_team: bool = False,
 ) -> AccountOut:
     crypto = get_crypto()
     at_plain = crypto.decrypt(acc.access_token_enc)
@@ -81,6 +106,7 @@ def _serialize_account(
     at_expired = bool(acc.at_expires_at is not None and acc.at_expires_at <= now)
     eff_proxy = (effective_proxy or "").strip() or None
     email_key = acc.email.lower()
+    owned_list = owned_teams_map.get(acc.id, [])
 
     return AccountOut(
         id=acc.id,
@@ -90,6 +116,8 @@ def _serialize_account(
         notes=acc.notes,
         has_password=bool(acc.password_enc),
         has_totp=bool(acc.totp_secret_enc),
+        totp_rotated=bool(acc.totp_rotated_at is not None and acc.totp_secret_enc),
+        totp_rotated_at=dt_to_iso(acc.totp_rotated_at),
         has_at=bool(acc.access_token_enc),
         has_rt=bool(acc.refresh_token_enc),
         has_st=bool(acc.session_token_enc),
@@ -110,46 +138,110 @@ def _serialize_account(
         last_error=acc.last_error,
         member_of_teams=member_map.get(email_key, []),
         pending_in_teams=invite_map.get(email_key, []),
-        owned_team_count=owned_count_map.get(acc.id, 0),
+        owned_teams=owned_list,
+        owned_team_count=len(owned_list),
+        nearest_team_expiry=dt_to_iso(nearest_expiry_dt),
+        has_banned_team=has_banned_team,
         created_at=dt_to_iso(acc.created_at) or "",
         updated_at=dt_to_iso(acc.updated_at) or "",
     )
 
 
-def _build_team_lookup_maps(db: Session) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], dict[int, int]]:
+def _build_team_lookup_maps(
+    db: Session,
+) -> tuple[
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+    dict[int, list[dict[str, Any]]],
+    dict[int, list[Team]],
+    dict[str, list[Team]],
+    dict[str, list[Team]],
+]:
     teams_by_id = {t.id: t for t in db.query(Team).all()}
-    owned_count: dict[int, int] = {}
+    owners_count_map = dict(
+        db.query(TeamMember.team_id, func.count(TeamMember.id))
+        .filter(TeamMember.role == "account-owner")
+        .group_by(TeamMember.team_id)
+        .all()
+    )
+
+    owned_teams_map: dict[int, list[dict[str, Any]]] = {}
+    owned_teams_raw: dict[int, list[Team]] = {}
     for t in teams_by_id.values():
-        owned_count[t.owner_account_id] = owned_count.get(t.owner_account_id, 0) + 1
+        avail = max(0, (t.seats_entitled or 0) - (t.seats_in_use or 0) - (t.pending_invites_count or 0))
+        owned_teams_raw.setdefault(t.owner_account_id, []).append(t)
+        owned_teams_map.setdefault(t.owner_account_id, []).append(
+            {
+                "team_id": t.id,
+                "team_name": t.name,
+                "account_id": t.account_id,
+                "subscription_status": t.subscription_status,
+                "renewal_date": dt_to_iso(t.renewal_date),
+                "active_until": dt_to_iso(t.active_until),
+                "seats_available": avail,
+                "owners_count": int(owners_count_map.get(t.id, 0)),
+            }
+        )
 
     member_map: dict[str, list[dict[str, Any]]] = {}
+    member_teams_raw: dict[str, list[Team]] = {}
     for m in db.query(TeamMember).all():
         t = teams_by_id.get(m.team_id)
         if not t:
             continue
-        member_map.setdefault(m.email.lower(), []).append(
-            {"team_id": t.id, "team_name": t.name, "account_id": t.account_id, "role": m.role}
+        em = m.email.lower()
+        member_teams_raw.setdefault(em, []).append(t)
+        member_map.setdefault(em, []).append(
+            {
+                "team_id": t.id,
+                "team_name": t.name,
+                "account_id": t.account_id,
+                "role": m.role,
+                "subscription_status": t.subscription_status,
+                "renewal_date": dt_to_iso(t.renewal_date),
+                "active_until": dt_to_iso(t.active_until),
+            }
         )
 
     invite_map: dict[str, list[dict[str, Any]]] = {}
+    invite_teams_raw: dict[str, list[Team]] = {}
     for inv in db.query(TeamInvite).all():
         t = teams_by_id.get(inv.team_id)
         if not t:
             continue
-        invite_map.setdefault(inv.email.lower(), []).append(
-            {"team_id": t.id, "team_name": t.name, "account_id": t.account_id}
+        em = inv.email.lower()
+        invite_teams_raw.setdefault(em, []).append(t)
+        invite_map.setdefault(em, []).append(
+            {
+                "team_id": t.id,
+                "team_name": t.name,
+                "account_id": t.account_id,
+                "subscription_status": t.subscription_status,
+                "renewal_date": dt_to_iso(t.renewal_date),
+                "active_until": dt_to_iso(t.active_until),
+            }
         )
 
-    return member_map, invite_map, owned_count
+    return member_map, invite_map, owned_teams_map, owned_teams_raw, member_teams_raw, invite_teams_raw
 
 
 @router.get("", response_model=list[AccountOut])
 def list_accounts(
+    response: Response,
     role: str = Query(default="all"),
     search: str = Query(default=""),
+    auth_status: str = Query(default="all"),
     has_rt: bool | None = Query(default=None),
+    at_status: str = Query(default="all"),
+    has_st: bool | None = Query(default=None),
+    team_status: str = Query(default="all"),
+    expiry: str = Query(default="all"),
+    sort_by: str = Query(default="default"),
     db: Session = Depends(get_db),
 ) -> list[AccountOut]:
+    total_all = db.query(Account).count()
+    response.headers["X-Total-Count"] = str(total_all)
+
     q = db.query(Account)
     if role in {"owner", "member"}:
         q = q.filter(Account.role == role)
@@ -161,23 +253,144 @@ def list_accounts(
             | (Account.notes.ilike(like))
             | (Account.chatgpt_account_id.ilike(like))
         )
+
+    auth_norm = (auth_status or "all").strip().lower()
+    if auth_norm in {"active", "unverified", "expired", "error", "banned", "logging_in", "needs_human"}:
+        q = q.filter(Account.auth_status == auth_norm)
+    elif auth_norm == "in_progress":
+        q = q.filter(Account.auth_status.in_(["logging_in", "needs_human"]))
+    elif auth_norm == "attention":
+        q = q.filter(Account.auth_status.in_(["unverified", "expired", "error", "banned"]))
+
     if has_rt is True:
         q = q.filter(Account.refresh_token_enc.isnot(None))
     elif has_rt is False:
         q = q.filter(Account.refresh_token_enc.is_(None))
 
-    accounts = q.order_by(Account.role.desc(), Account.id.desc()).all()
+    at_norm = (at_status or "all").strip().lower()
+    now = utcnow()
+    if at_norm == "valid":
+        q = q.filter(
+            Account.access_token_enc.isnot(None),
+            (Account.at_expires_at.is_(None)) | (Account.at_expires_at > now),
+        )
+    elif at_norm == "expired":
+        q = q.filter(
+            Account.access_token_enc.isnot(None),
+            Account.at_expires_at.isnot(None),
+            Account.at_expires_at <= now,
+        )
+    elif at_norm == "missing":
+        q = q.filter(Account.access_token_enc.is_(None))
+
+    if has_st is True:
+        q = q.filter(Account.session_token_enc.isnot(None))
+    elif has_st is False:
+        q = q.filter(Account.session_token_enc.is_(None))
+
+    sort_norm = (sort_by or "default").strip().lower()
+    if sort_norm == "created_desc":
+        q = q.order_by(Account.created_at.desc(), Account.id.desc())
+    elif sort_norm == "refresh_desc":
+        q = q.order_by(
+            case((Account.last_refresh_at.is_(None), 1), else_=0).asc(),
+            Account.last_refresh_at.desc(),
+            Account.id.desc(),
+        )
+    elif sort_norm == "at_exp_asc":
+        q = q.order_by(
+            case((Account.at_expires_at.is_(None), 1), else_=0).asc(),
+            Account.at_expires_at.asc(),
+            Account.id.desc(),
+        )
+    elif sort_norm == "email_asc":
+        q = q.order_by(Account.email.asc())
+    else:
+        q = q.order_by(Account.role.desc(), Account.id.desc())
+
+    accounts = q.all()
     runtime = get_runtime_settings(db)
-    member_map, invite_map, owned_count = _build_team_lookup_maps(db)
+    (
+        member_map,
+        invite_map,
+        owned_teams_map,
+        owned_teams_raw,
+        member_teams_raw,
+        invite_teams_raw,
+    ) = _build_team_lookup_maps(db)
+
+    team_norm = (team_status or "all").strip().lower()
+    exp_norm = (expiry or "all").strip().lower()
+    expiry_days_map = {"3d": 3, "7d": 7, "15d": 15, "30d": 30}
+
+    enriched: list[tuple[Account, datetime | None, bool]] = []
+    for a in accounts:
+        em = a.email.lower()
+        owned_list = owned_teams_raw.get(a.id, [])
+        joined_list = member_teams_raw.get(em, [])
+        invited_list = invite_teams_raw.get(em, [])
+        has_banned = any(
+            (t.subscription_status or "").lower() in {"deactivated", "banned"}
+            for t in (*owned_list, *joined_list)
+        )
+        nearest_dt = _account_nearest_expiry_dt(
+            a,
+            owned_teams_raw=owned_teams_raw,
+            member_teams_raw=member_teams_raw,
+            invite_teams_raw=invite_teams_raw,
+        )
+
+        # Filter by team ownership / membership
+        has_any_team = bool(owned_list or joined_list or invited_list)
+        if team_norm == "has_team" and not has_any_team:
+            continue
+        if team_norm == "no_team" and has_any_team:
+            continue
+        if team_norm == "owner_has_team" and not (a.role == "owner" and owned_list):
+            continue
+        if team_norm == "owner_no_team" and not (a.role == "owner" and not owned_list):
+            continue
+        if team_norm == "has_banned_team" and not has_banned:
+            continue
+        if team_norm == "has_pending_invites" and not invited_list:
+            continue
+
+        # Filter by nearest associated team expiry / renewal date
+        if exp_norm == "expired":
+            if nearest_dt is None or nearest_dt > now:
+                continue
+        elif exp_norm in expiry_days_map:
+            cutoff = now + timedelta(days=expiry_days_map[exp_norm])
+            if nearest_dt is None or nearest_dt > cutoff:
+                continue
+        elif exp_norm == "none":
+            if nearest_dt is not None:
+                continue
+
+        enriched.append((a, nearest_dt, has_banned))
+
+    if sort_norm == "team_exp_asc":
+        enriched.sort(key=lambda pair: (pair[1] is None, pair[1] or datetime.max, -pair[0].id))
+    elif sort_norm == "team_exp_desc":
+        enriched.sort(
+            key=lambda pair: (
+                pair[1] is None,
+                -(pair[1].timestamp()) if pair[1] is not None else 0.0,
+                -pair[0].id,
+            )
+        )
+
     return [
         _serialize_account(
             a,
             effective_proxy=resolve_effective_proxy(db, a, runtime=runtime),
             member_map=member_map,
             invite_map=invite_map,
-            owned_count_map=owned_count,
+            owned_teams_map=owned_teams_map,
+            nearest_expiry_dt=nearest_dt,
+            has_banned_team=has_banned,
         )
-        for a in accounts
+        for a, nearest_dt, has_banned in enriched
     ]
 
 
@@ -223,13 +436,23 @@ def create_account(payload: AccountCreate, db: Session = Depends(get_db)) -> Acc
     db.commit()
     db.refresh(acc)
     write_log(db, "system", f"新增{'母号' if acc.role == 'owner' else '子号'}: {acc.email}", target=acc.email)
-    member_map, invite_map, owned_count = _build_team_lookup_maps(db)
+    member_map, invite_map, owned_teams_map, owned_raw, member_raw, invite_raw = _build_team_lookup_maps(db)
     return _serialize_account(
         acc,
         effective_proxy=resolve_effective_proxy(db, acc),
         member_map=member_map,
         invite_map=invite_map,
-        owned_count_map=owned_count,
+        owned_teams_map=owned_teams_map,
+        nearest_expiry_dt=_account_nearest_expiry_dt(
+            acc,
+            owned_teams_raw=owned_raw,
+            member_teams_raw=member_raw,
+            invite_teams_raw=invite_raw,
+        ),
+        has_banned_team=any(
+            (t.subscription_status or "").lower() in {"deactivated", "banned"}
+            for t in (*owned_raw.get(acc.id, []), *member_raw.get(acc.email.lower(), []))
+        ),
     )
 
 
@@ -242,6 +465,8 @@ def batch_import_accounts(payload: BatchImportRequest, db: Session = Depends(get
     created = 0
     updated = 0
     skipped = 0
+    protected_2fa = 0
+    protected_2fa_emails: list[str] = []
     account_ids: list[int] = []
 
     for item in items:
@@ -268,11 +493,24 @@ def batch_import_accounts(payload: BatchImportRequest, db: Session = Depends(get
             account_ids.append(acc.id)
             continue
         else:
-            acc.role = payload.role
+            # Never accidentally demote an existing Team Owner to 'member' during a batch import
+            if not (
+                acc.role == "owner"
+                and payload.role != "owner"
+                and db.query(Team.id).filter(Team.owner_account_id == acc.id).first() is not None
+            ):
+                acc.role = payload.role
             if item.get("password"):
                 acc.password_enc = crypto.encrypt(item["password"])
             if item.get("totp_secret"):
-                acc.totp_secret_enc = crypto.encrypt(normalize_totp_secret(item["totp_secret"]))
+                incoming_totp = normalize_totp_secret(item["totp_secret"])
+                if acc.totp_rotated_at is not None and acc.totp_secret_enc is not None:
+                    existing_totp = normalize_totp_secret(crypto.decrypt(acc.totp_secret_enc))
+                    if incoming_totp and incoming_totp != existing_totp:
+                        protected_2fa += 1
+                        protected_2fa_emails.append(acc.email)
+                elif incoming_totp:
+                    acc.totp_secret_enc = crypto.encrypt(incoming_totp)
             if proxy_val:
                 acc.proxy_url = proxy_val
             if item.get("label") or payload.label:
@@ -302,16 +540,19 @@ def batch_import_accounts(payload: BatchImportRequest, db: Session = Depends(get
         account_ids.append(acc.id)
 
     db.commit()
+    prot_note = f"，🔒 保护线上已改 2FA 未覆盖 {protected_2fa} 个" if protected_2fa else ""
     write_log(
         db,
         "system",
-        f"批量导入{'母号' if payload.role == 'owner' else '子号'}完成：新增 {created}，更新 {updated}，跳过 {skipped}",
+        f"批量导入{'母号' if payload.role == 'owner' else '子号'}完成：新增 {created}，更新 {updated}，跳过 {skipped}{prot_note}",
         details="\n".join(errors) if errors else None,
     )
     return BatchImportResponse(
         created=created,
         updated=updated,
         skipped=skipped,
+        protected_2fa=protected_2fa,
+        protected_2fa_emails=protected_2fa_emails,
         errors=errors,
         account_ids=account_ids,
     )
@@ -330,7 +571,15 @@ def update_account(account_id: int, payload: AccountUpdate, db: Session = Depend
         acc.password_enc = crypto.encrypt(payload.password) if payload.password.strip() else None
     if payload.totp_secret is not None:
         cleaned = normalize_totp_secret(payload.totp_secret)
-        acc.totp_secret_enc = crypto.encrypt(cleaned) if cleaned else None
+        existing_totp = normalize_totp_secret(crypto.decrypt(acc.totp_secret_enc)) if acc.totp_secret_enc else None
+        if cleaned != existing_totp:
+            if acc.totp_rotated_at is not None and acc.totp_secret_enc is not None and not payload.force_overwrite_totp:
+                raise HTTPException(
+                    status_code=409,
+                    detail="该账号 2FA 已在线上更换并受保护，默认禁止覆盖；如需强制修改请二次确认",
+                )
+            acc.totp_secret_enc = crypto.encrypt(cleaned) if cleaned else None
+            acc.totp_rotated_at = utcnow() if cleaned else None
     if payload.proxy_url is not None:
         acc.proxy_url = payload.proxy_url.strip() or None
     if payload.label is not None:
@@ -344,13 +593,23 @@ def update_account(account_id: int, payload: AccountUpdate, db: Session = Depend
     db.commit()
     db.refresh(acc)
     runtime = get_runtime_settings(db)
-    member_map, invite_map, owned_count = _build_team_lookup_maps(db)
+    member_map, invite_map, owned_teams_map, owned_raw, member_raw, invite_raw = _build_team_lookup_maps(db)
     return _serialize_account(
         acc,
         effective_proxy=resolve_effective_proxy(db, acc),
         member_map=member_map,
         invite_map=invite_map,
-        owned_count_map=owned_count,
+        owned_teams_map=owned_teams_map,
+        nearest_expiry_dt=_account_nearest_expiry_dt(
+            acc,
+            owned_teams_raw=owned_raw,
+            member_teams_raw=member_raw,
+            invite_teams_raw=invite_raw,
+        ),
+        has_banned_team=any(
+            (t.subscription_status or "").lower() in {"deactivated", "banned"}
+            for t in (*owned_raw.get(acc.id, []), *member_raw.get(acc.email.lower(), []))
+        ),
     )
 
 
@@ -444,13 +703,23 @@ def import_account_tokens(account_id: int, payload: TokenImportRequest, db: Sess
     )
     write_log(db, "auth", "手动导入更新 Token", target=acc.email)
     runtime = get_runtime_settings(db)
-    member_map, invite_map, owned_count = _build_team_lookup_maps(db)
+    member_map, invite_map, owned_teams_map, owned_raw, member_raw, invite_raw = _build_team_lookup_maps(db)
     return _serialize_account(
         acc,
         effective_proxy=resolve_effective_proxy(db, acc),
         member_map=member_map,
         invite_map=invite_map,
-        owned_count_map=owned_count,
+        owned_teams_map=owned_teams_map,
+        nearest_expiry_dt=_account_nearest_expiry_dt(
+            acc,
+            owned_teams_raw=owned_raw,
+            member_teams_raw=member_raw,
+            invite_teams_raw=invite_raw,
+        ),
+        has_banned_team=any(
+            (t.subscription_status or "").lower() in {"deactivated", "banned"}
+            for t in (*owned_raw.get(acc.id, []), *member_raw.get(acc.email.lower(), []))
+        ),
     )
 
 
@@ -464,6 +733,7 @@ def get_account_secrets(account_id: int, db: Session = Depends(get_db)) -> Accou
         id=acc.id,
         email=acc.email,
         role=acc.role,
+        totp_secret=crypto.decrypt(acc.totp_secret_enc),
         access_token=crypto.decrypt(acc.access_token_enc),
         refresh_token=crypto.decrypt(acc.refresh_token_enc),
         session_token=crypto.decrypt(acc.session_token_enc),
@@ -720,13 +990,62 @@ async def complete_manual_oauth(
         except Exception:
             pass
 
-    member_map, invite_map, owned_count = _build_team_lookup_maps(db)
+    member_map, invite_map, owned_teams_map, owned_raw, member_raw, invite_raw = _build_team_lookup_maps(db)
     return _serialize_account(
         acc,
         effective_proxy=resolve_effective_proxy(db, acc),
         member_map=member_map,
         invite_map=invite_map,
-        owned_count_map=owned_count,
+        owned_teams_map=owned_teams_map,
+        nearest_expiry_dt=_account_nearest_expiry_dt(
+            acc,
+            owned_teams_raw=owned_raw,
+            member_teams_raw=member_raw,
+            invite_teams_raw=invite_raw,
+        ),
+        has_banned_team=any(
+            (t.subscription_status or "").lower() in {"deactivated", "banned"}
+            for t in (*owned_raw.get(acc.id, []), *member_raw.get(acc.email.lower(), []))
+        ),
+    )
+
+
+@router.post("/{account_id}/check-invites", response_model=AccountInviteCheckOut)
+async def check_account_pending_invites(
+    account_id: int,
+    db: Session = Depends(get_db),
+) -> AccountInviteCheckOut:
+    """Pure-API check of an account's remote pending invites & workspaces, auto-syncing affected local Teams."""
+    acc = db.get(Account, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if not (acc.access_token_enc or acc.refresh_token_enc or acc.session_token_enc):
+        raise HTTPException(status_code=400, detail="该账号暂无可用 Token，请先执行「重登接邀」")
+    try:
+        info = await sync_account_invited_teams(db, account_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    rem = int(info.get("remote_pending_count") or 0)
+    ws_cnt = int(info.get("remote_workspaces_count") or 0)
+    synced_ids = list(info.get("synced_team_ids") or [])
+    if rem == 0 and synced_ids:
+        detail = f"远端已无待接邀（共在 {ws_cnt} 个空间），已联动同步 {len(synced_ids)} 个关联车队"
+    elif rem == 0:
+        detail = f"远端已无待接邀（共在 {ws_cnt} 个空间），本地车队已是最新"
+    elif synced_ids:
+        detail = f"远端仍剩 {rem} 条待接邀（已联动同步 {len(synced_ids)} 个车队）；可点「重登接邀」接受剩余邀请"
+    else:
+        detail = f"远端仍有 {rem} 条待接受邀请（共在 {ws_cnt} 个空间），请点击「重登接邀」触发接受"
+
+    return AccountInviteCheckOut(
+        account_id=acc.id,
+        email=acc.email,
+        remote_pending_count=rem,
+        remote_pending_invites=list(info.get("remote_pending_invites") or []),
+        remote_workspaces_count=ws_cnt,
+        synced_team_ids=synced_ids,
+        detail=detail,
     )
 
 

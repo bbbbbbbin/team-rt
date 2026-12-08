@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import time
 from typing import Any
 
 from curl_cffi import requests as curl_requests
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.crypto import dt_to_iso, utcnow
 from backend.database import get_db
-from backend.models import Account, LoginTask, OperationLog, Team
+from backend.models import Account, LoginTask, OperationLog, Team, TeamMember
 from backend.routers.auth import require_admin
 from backend.schemas import OperationLogOut, ProxyTestRequest, SettingsPayload
 from backend.services.scheduler import refresh_scheduler
@@ -34,6 +36,7 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 
     owner_count = sum(1 for a in accounts if a.role == "owner")
     member_count = sum(1 for a in accounts if a.role == "member")
+    banned_accounts = sum(1 for a in accounts if a.auth_status == "banned")
     with_rt = sum(1 for a in accounts if a.refresh_token_enc)
     member_with_rt = sum(1 for a in accounts if a.role == "member" and a.refresh_token_enc)
     active_at = sum(
@@ -42,12 +45,33 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         if a.access_token_enc and (a.at_expires_at is None or a.at_expires_at > now)
     )
 
-    seats_entitled = sum(t.seats_entitled or 0 for t in teams)
-    seats_in_use = sum(t.seats_in_use or 0 for t in teams)
-    pending_invites = sum(t.pending_invites_count or 0 for t in teams)
+    owned_by_acc_ids = {t.owner_account_id for t in teams}
+    owners_without_team = sum(1 for a in accounts if a.role == "owner" and a.id not in owned_by_acc_ids)
+
+    owner_counts_by_team = dict(
+        db.query(TeamMember.team_id, func.count(TeamMember.id))
+        .filter(TeamMember.role == "account-owner")
+        .group_by(TeamMember.team_id)
+        .all()
+    )
+    cutoff_7d = now + timedelta(days=7)
+
+    active_teams = [t for t in teams if (t.subscription_status or "").lower() == "active"]
+    deactivated_teams = sum(1 for t in teams if (t.subscription_status or "").lower() in {"deactivated", "banned"})
+    expired_teams = sum(1 for t in teams if (t.subscription_status or "").lower() == "expired")
+    without_dual_owner = sum(1 for t in active_teams if int(owner_counts_by_team.get(t.id, 0)) < 2)
+    expiring_7d = sum(
+        1
+        for t in active_teams
+        if (t.renewal_date or t.active_until) is not None and (t.renewal_date or t.active_until) <= cutoff_7d
+    )
+
+    seats_entitled = sum(t.seats_entitled or 0 for t in active_teams)
+    seats_in_use = sum(t.seats_in_use or 0 for t in active_teams)
+    pending_invites = sum(t.pending_invites_count or 0 for t in active_teams)
     seats_available = sum(
         max(0, (t.seats_entitled or 0) - (t.seats_in_use or 0) - (t.pending_invites_count or 0))
-        for t in teams
+        for t in active_teams
     )
 
     active_tasks = db.query(LoginTask).filter(LoginTask.status.in_(["queued", "running", "needs_human"])).count()
@@ -58,12 +82,18 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             "total": len(accounts),
             "owners": owner_count,
             "members": member_count,
+            "banned": banned_accounts,
+            "owners_without_team": owners_without_team,
             "with_rt": with_rt,
             "member_with_rt": member_with_rt,
             "active_at": active_at,
         },
         "teams": {
             "total": len(teams),
+            "deactivated": deactivated_teams,
+            "expired": expired_teams,
+            "without_dual_owner": without_dual_owner,
+            "expiring_7d": expiring_7d,
             "seats_entitled": seats_entitled,
             "seats_in_use": seats_in_use,
             "pending_invites": pending_invites,

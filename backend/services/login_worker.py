@@ -14,6 +14,7 @@ from backend.config import get_settings
 from backend.crypto import generate_totp, get_crypto, utcnow
 from backend.database import SessionLocal
 from backend.models import Account, BrowserProfile, LoginTask, Team, TeamInvite, TeamMember
+from backend.services.ban_detection import detect_account_banned_reason
 from backend.services.browser_engine import launch_cloak_context, use_cloak_browser
 from backend.services.profile_service import (
     SLIM_BROWSER_ARGS,
@@ -32,7 +33,7 @@ from backend.services.settings_service import (
     open_runtime_proxy,
     write_log,
 )
-from backend.services.sync_service import sync_owner_account
+from backend.services.sync_service import sync_account_invited_teams, sync_owner_account
 from backend.services.team_client import TeamAPIError
 from backend.services.token_service import (
     apply_token_bundle,
@@ -41,6 +42,11 @@ from backend.services.token_service import (
     exchange_code_for_tokens_sync,
     generate_pkce_pair,
     verify_access_token_sync,
+)
+from backend.services.totp_rotation import (
+    clear_stale_totp_secret_after_remote_disable,
+    rotate_account_2fa,
+    save_rotated_totp_secret,
 )
 
 logger = logging.getLogger(__name__)
@@ -149,15 +155,20 @@ class LoginQueueManager:
 
     def __init__(self) -> None:
         self._worker_task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._wake_event: asyncio.Event | None = None
         self._shutdown = False
         self._active_task_id: int | None = None
         self._cancel_active_event: asyncio.Event | None = None
 
+    def is_alive(self) -> bool:
+        return self._worker_task is not None and not self._worker_task.done()
+
     def start(self) -> None:
-        if self._worker_task is not None and not self._worker_task.done():
+        if self.is_alive():
             return
         self._shutdown = False
+        self._loop = asyncio.get_running_loop()
         self._wake_event = asyncio.Event()
         self._mark_stale_tasks()
         self._worker_task = asyncio.create_task(self._run_loop(), name="team-rt-login-worker")
@@ -176,10 +187,33 @@ class LoginQueueManager:
                 pass
             self._worker_task = None
         self._wake_event = None
+        self._loop = None
 
-    def notify(self) -> None:
+    def _wake_on_loop(self) -> None:
+        if not self._shutdown and not self.is_alive():
+            logger.warning("login worker task was not alive; restarting worker")
+            self.start()
         if self._wake_event is not None:
             self._wake_event.set()
+
+    def notify(self) -> None:
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                self._wake_on_loop()
+            else:
+                loop.call_soon_threadsafe(self._wake_on_loop)
+            return
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    def ensure_alive_if_started(self) -> None:
+        if self._loop is not None and not self._loop.is_closed() and not self._shutdown and not self.is_alive():
+            self.notify()
 
     def cancel_task(self, task_id: int) -> bool:
         db = SessionLocal()
@@ -252,7 +286,15 @@ class LoginQueueManager:
 
     async def _run_loop(self) -> None:
         while not self._shutdown:
-            next_id = self._claim_next_task_id()
+            try:
+                next_id = self._claim_next_task_id()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("login worker failed to claim next task; retrying in 2s")
+                await asyncio.sleep(2.0)
+                continue
+
             if next_id is None:
                 if self._wake_event is None:
                     self._wake_event = asyncio.Event()
@@ -261,6 +303,11 @@ class LoginQueueManager:
                     await asyncio.wait_for(self._wake_event.wait(), timeout=5.0)
                 except asyncio.TimeoutError:
                     pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("login worker wait error; retrying in 2s")
+                    await asyncio.sleep(2.0)
                 continue
 
             self._active_task_id = next_id
@@ -271,7 +318,15 @@ class LoginQueueManager:
                 # protocol await pending forever. The loop below only checks its
                 # deadline between iterations, so a stuck await would block this
                 # single-worker queue indefinitely. Bound the whole task.
-                hard_timeout = max(120, int(get_settings().playwright_timeout_seconds) + 90)
+                extra_2fa_budget = 0
+                db_chk = SessionLocal()
+                try:
+                    t_chk = db_chk.get(LoginTask, next_id)
+                    if t_chk is not None and getattr(t_chk, "rotate_2fa", False):
+                        extra_2fa_budget = 270
+                finally:
+                    db_chk.close()
+                hard_timeout = max(120, int(get_settings().playwright_timeout_seconds) + 90 + extra_2fa_budget)
                 exec_task = asyncio.create_task(
                     self._execute_task(next_id, self._cancel_active_event),
                     name=f"team-rt-login-{next_id}",
@@ -283,17 +338,23 @@ class LoginQueueManager:
                     else:
                         exc = exec_task.exception()
                         if exc is not None:
-                            self._fail_task(next_id, f"登录执行器异常: {exc}")
+                            try:
+                                self._fail_task(next_id, f"登录执行器异常: {exc}")
+                            except Exception:
+                                logger.exception("failed to mark login task %s as failed", next_id)
                 else:
                     logger.error(
                         "login task %s exceeded hard timeout (%ss); killing browser",
                         next_id,
                         hard_timeout,
                     )
-                    self._fail_task(
-                        next_id,
-                        "登录超时（浏览器无响应），任务已中止，请重新发起",
-                    )
+                    try:
+                        self._fail_task(
+                            next_id,
+                            "登录超时（浏览器无响应），任务已中止，请重新发起",
+                        )
+                    except Exception:
+                        logger.exception("failed to mark timed-out login task %s as failed", next_id)
                     await self._kill_task_browser(next_id)
                     exec_task.cancel()
                     try:
@@ -309,7 +370,11 @@ class LoginQueueManager:
                     exec_task.cancel()
                 raise
             except Exception as exc:
-                self._fail_task(next_id, f"登录执行器异常: {exc}")
+                logger.exception("login worker loop error while running task %s", next_id)
+                try:
+                    self._fail_task(next_id, f"登录执行器异常: {exc}")
+                except Exception:
+                    logger.exception("failed to mark errored login task %s as failed", next_id)
             finally:
                 self._active_task_id = None
                 self._cancel_active_event = None
@@ -457,24 +522,31 @@ class LoginQueueManager:
         finally:
             db.close()
 
-    def _fail_task(self, task_id: int, error: str) -> None:
+    def _fail_task(self, task_id: int, error: str, *, account_status: str | None = None) -> None:
         db = SessionLocal()
         try:
             task = db.get(LoginTask, task_id)
             email = None
+            resolved_status = account_status or ("banned" if detect_account_banned_reason(error) else "error")
             if task is not None:
                 acc = db.get(Account, task.account_id)
                 email = acc.email if acc else None
                 task.status = "failed"
-                task.step = "failed"
+                task.step = "banned" if resolved_status == "banned" else "failed"
                 task.error = error
                 task.message = error
                 task.finished_at = utcnow()
                 if acc:
-                    acc.auth_status = "error"
+                    acc.auth_status = resolved_status
                     acc.last_error = error
                 db.commit()
-            write_log(db, "auth", f"自动登录失败: {error}", level="error", target=email)
+            write_log(
+                db,
+                "auth",
+                f"{'自动登录检测到账号已封禁' if resolved_status == 'banned' else '自动登录失败'}: {error}",
+                level="error",
+                target=email,
+            )
         finally:
             db.close()
 
@@ -502,6 +574,9 @@ class LoginQueueManager:
             client_id = account.client_id or runtime.oauth_client_id
             impersonate = runtime.default_impersonate
             mode = task.mode
+            rotate_2fa = bool(getattr(task, "rotate_2fa", False))
+            force_relogin = bool(getattr(task, "force_relogin", False))
+            previous_at = (crypto.decrypt(account.access_token_enc) or "").strip()
             account_id = account.id
             account_role = account.role
             target_team_names: list[str] = []
@@ -511,6 +586,7 @@ class LoginQueueManager:
                     target_team_names.append(t_row.name.strip())
             email_low = email.strip().lower()
             inv_tids = [r[0] for r in db.query(TeamInvite.team_id).filter(TeamInvite.email == email_low).all()]
+            has_local_pending_invites = bool(inv_tids)
             mem_tids = [r[0] for r in db.query(TeamMember.team_id).filter(TeamMember.email == email_low).all()]
             own_tids = [r[0] for r in db.query(Team.id).filter(Team.owner_account_id == account.id).all()]
             for tid in dict.fromkeys([*inv_tids, *mem_tids, *own_tids]):
@@ -731,6 +807,35 @@ class LoginQueueManager:
 
                         context.on("request", _on_request)
 
+                    if force_relogin or has_local_pending_invites:
+                        def _on_invite_response(resp: Any) -> None:
+                            try:
+                                rurl = resp.url or ""
+                                if "chatgpt.com/backend-api/accounts/" not in rurl or "invite" not in rurl.lower():
+                                    return
+                                rpath = urlparse(rurl).path
+                                rmethod = resp.request.method if getattr(resp, "request", None) else "GET"
+                                logger.info(
+                                    "[INVITE-TRACE] task=%s %s %s status=%s",
+                                    task_id,
+                                    rmethod,
+                                    rpath,
+                                    resp.status,
+                                )
+                            except Exception:
+                                pass
+
+                        page.on("response", _on_invite_response)
+
+                    if force_relogin:
+                        self._update_task(
+                            task_id,
+                            status="running",
+                            step="clearing_session_for_relogin",
+                            message="重登接邀模式：正在清空旧会话 Cookie（保留设备 ID 与过盾凭证）...",
+                        )
+                        await self._clear_auth_cookies_preserving_device(context)
+
                     target_url = (
                         build_oauth_authorize_url(state, code_challenge, client_id=client_id, redirect_uri=redirect_uri)
                         if use_oauth
@@ -740,7 +845,7 @@ class LoginQueueManager:
                         task_id,
                         status="running",
                         step="navigating",
-                        message=f"正在打开 OpenAI 登录页（{'OAuth PKCE 拿 RT+AT' if use_oauth else 'Web 网页登录拿 AT+ST'} · 环境: {profile_name} [{actual_engine}] · 通道: {chain_desc}）...",
+                        message=f"正在打开 OpenAI 登录页（{'OAuth PKCE 拿 RT+AT' if use_oauth else 'Web 网页登录拿 AT+ST'}{' · 强制重登接邀' if force_relogin else ''} · 环境: {profile_name} [{actual_engine}] · 通道: {chain_desc}）...",
                     )
                     # A crashed/wedged browser driver can leave goto() pending forever.
                     # Bound it, and retry once for transient proxy tunnel failures
@@ -772,7 +877,29 @@ class LoginQueueManager:
                                 await asyncio.sleep(3)
                     if last_nav_error is not None:
                         raise RuntimeError(f"打开 OpenAI 登录页失败: {last_nav_error}")
-                    logger.info("login task %s page loaded url=%s", task_id, (page.url or "")[:140])
+                    if force_relogin and not use_oauth:
+                        try:
+                            cur_after_nav = (page.url or "").lower()
+                            if cur_after_nav.startswith("https://chatgpt.com") and await self._detect_human_gate(page) is None:
+                                await page.evaluate(
+                                    "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
+                                )
+                                residual_cks = await asyncio.wait_for(
+                                    context.cookies(["https://chatgpt.com"]), timeout=6
+                                )
+                                has_residual_st = any(
+                                    (c.get("name") or "").startswith("__Secure-next-auth.session-token") and c.get("value")
+                                    for c in residual_cks
+                                )
+                                if has_residual_st:
+                                    await self._clear_auth_cookies_preserving_device(context)
+                                    await asyncio.wait_for(
+                                        page.reload(wait_until="domcontentloaded", timeout=30000),
+                                        timeout=45,
+                                    )
+                        except Exception:
+                            pass
+                    logger.info("login task %s page loaded url=%s force_relogin=%s", task_id, (page.url or "")[:140], force_relogin)
 
                     email_attempts = 0
                     last_email_url = ""
@@ -789,6 +916,7 @@ class LoginQueueManager:
                     pwd_switch_attempts = 0
                     last_captured_at = ""
                     stale_session_cleared = False
+                    must_complete_fresh_auth = force_relogin
                     visited_auth_host = False
                     in_human_gate = False
                     last_ui_key: tuple[str, str, str, str | None] | None = None
@@ -863,26 +991,36 @@ class LoginQueueManager:
                         if "auth.openai.com" in current_url or "/auth/" in current_url:
                             visited_auth_host = True
 
-                        # Owners should log in with password + TOTP. OpenAI's web flow
-                        # sometimes routes to "Check your inbox" (email OTP) right after
-                        # the email step; that page exposes a "Continue with password"
-                        # link. Click it so we can fill the stored password instead of
-                        # pausing for a human to fetch an emailed code.
+                        banned_reason = await self._detect_account_banned_page(page)
+                        if banned_reason:
+                            self._fail_task(
+                                task_id,
+                                f"账号已被 OpenAI 封禁/停用：{banned_reason}",
+                                account_status="banned",
+                            )
+                            return
+
+                        # Owners/members should log in with password + TOTP whenever a
+                        # password is stored. OpenAI's flow can show "Check your inbox"
+                        # either on auth.openai.com/email-verification OR inside an
+                        # inline modal directly on https://chatgpt.com/ with a
+                        # "Continue with password" button. Click it before the human
+                        # gate fires so we fill the stored password automatically.
                         if (
                             password
                             and pwd_attempts == 0
-                            and pwd_switch_attempts < 2
-                            and "/email-verification" in current_url.lower()
+                            and pwd_switch_attempts < 3
+                            and await self._is_email_otp_step(page)
                         ):
                             pwd_switch_attempts += 1
                             _set_ui(
                                 "running",
                                 "switching_to_password",
-                                "检测到邮箱验证码页，正在切换为密码登录...",
+                                "检测到邮箱验证码弹窗/页面，正在切换为密码登录...",
                                 account_status="logging_in",
                             )
                             if await self._switch_to_password_login(page):
-                                await asyncio.sleep(0.8)
+                                await asyncio.sleep(0.5)
                                 continue
 
                         human_reason = await self._detect_human_gate(page)
@@ -911,11 +1049,26 @@ class LoginQueueManager:
                             except Exception:
                                 has_st_cookie = False
 
-                            if has_st_cookie or visited_auth_host or (now - last_session_check_ts >= 3.5):
+                            auth_progressed = visited_auth_host or email_attempts > 0 or pwd_attempts > 0
+                            if must_complete_fresh_auth and not auth_progressed and not has_st_cookie:
+                                pass
+                            elif has_st_cookie or visited_auth_host or (now - last_session_check_ts >= 3.5):
                                 last_session_check_ts = now
                                 session_bundle = await self._try_capture_web_session(page, context)
                                 if session_bundle and session_bundle.get("access_token"):
                                     cand_at = session_bundle.get("access_token")
+                                    if (
+                                        must_complete_fresh_auth
+                                        and not auth_progressed
+                                        and previous_at
+                                        and cand_at == previous_at
+                                    ):
+                                        if not stale_session_cleared:
+                                            stale_session_cleared = True
+                                            await self._clear_web_session(page, context)
+                                        session_bundle = None
+                                        await asyncio.sleep(1.0)
+                                        continue
                                     if cand_at != last_captured_at:
                                         last_captured_at = cand_at
                                         verdict, _vdetail = await asyncio.to_thread(
@@ -963,17 +1116,7 @@ class LoginQueueManager:
                             if totp_secret and totp_attempts < 3:
                                 is_mfa_page = await self._is_authenticator_totp_step(page)
                                 if is_mfa_page:
-                                    code_input = await self._find_first_visible(
-                                        page,
-                                        [
-                                            "[role='dialog'] input[autocomplete='one-time-code']",
-                                            "[role='dialog'] input[name='code']",
-                                            "input[name='code']",
-                                            "input[autocomplete='one-time-code']",
-                                            "input[inputmode='numeric']",
-                                        ],
-                                        require_editable=True,
-                                    )
+                                    code_input = await self._find_totp_code_input(page)
                                     if code_input is not None:
                                         in_human_gate = False
                                         totp_info = generate_totp(totp_secret)
@@ -1021,14 +1164,18 @@ class LoginQueueManager:
                                     continue
 
                             if email_attempts < 3:
-                                # Never re-submit the email on a post-email page. The password
-                                # page still renders an "Email address" text input (and the MFA
-                                # page may linger for ~1s), so without this guard the email
-                                # branch would fire again right after the password submit and
-                                # reset the flow into the email-OTP path.
-                                email_stage_blocked = any(
-                                    key in current_url.lower()
-                                    for key in ("/password", "/mfa", "mfa-challenge", "email-verification")
+                                # Never re-submit the email on a post-email page or inline
+                                # chatgpt.com modal (password / email OTP / 2FA). The password
+                                # step can still render an "Email address" input, so without
+                                # this guard the email branch would reset the flow.
+                                email_stage_blocked = (
+                                    any(
+                                        key in current_url.lower()
+                                        for key in ("/password", "/mfa", "mfa-challenge", "email-verification")
+                                    )
+                                    or await self._find_password_input(page) is not None
+                                    or await self._is_email_otp_step(page)
+                                    or await self._is_authenticator_totp_step(page)
                                 )
                                 email_input = (
                                     None if email_stage_blocked else await self._find_email_input(page)
@@ -1054,6 +1201,7 @@ class LoginQueueManager:
                                 page,
                                 target_team_names=target_team_names,
                                 allow_auto_select=(ws_attempts < 4 and (now - last_ws_ts) > 2.5),
+                                fallback_first_team=(force_relogin and not use_oauth),
                             )
                             if ws_auto_msg:
                                 in_human_gate = False
@@ -1231,13 +1379,53 @@ class LoginQueueManager:
                             oai_device_id,
                         )
                         if verdict is False:
+                            banned_why = detect_account_banned_reason(vdetail)
                             self._fail_task(
                                 task_id,
-                                f"登录未成功：捕获到的 AT 已被服务端吊销/失效，无法访问 ChatGPT API（{vdetail}）",
+                                (
+                                    f"账号已被 OpenAI 封禁/停用（{vdetail}）"
+                                    if banned_why
+                                    else f"登录未成功：捕获到的 AT 已被服务端吊销/失效，无法访问 ChatGPT API（{vdetail}）"
+                                ),
+                                account_status="banned" if banned_why else None,
                             )
                             return
 
                     sync_note = ""
+                    # When force_relogin finishes Web login on chatgpt.com, accept any pending
+                    # invitation modals BEFORE syncing teams (covers both sub-accounts and owners
+                    # invited as co-owners). Exits immediately in 0s if pending_invites is empty.
+                    if force_relogin and not use_oauth and at:
+                        self._update_task(
+                            task_id,
+                            status="running",
+                            step="checking_pending_invites",
+                            message="重登成功，正在核验并接受待处理空间邀请...",
+                        )
+                        inv_deadline = asyncio.get_running_loop().time() + 15.0
+                        idle_rounds = 0
+                        for _inv_round in range(12):
+                            if cancel_event.is_set() or asyncio.get_running_loop().time() >= inv_deadline:
+                                break
+                            pending_left = await self._fetch_inpage_pending_invites_count(page, at)
+                            if pending_left == 0:
+                                break
+                            clicked_msg = await self._try_click_accept_invite_modal(page)
+                            if clicked_msg:
+                                idle_rounds = 0
+                                _set_ui(
+                                    "running",
+                                    "accepting_invite",
+                                    clicked_msg,
+                                    account_status="logging_in",
+                                )
+                                await asyncio.sleep(1.8)
+                            else:
+                                idle_rounds += 1
+                                if idle_rounds >= 3:
+                                    break
+                                await asyncio.sleep(1.5)
+
                     if account_role == "owner":
                         self._update_task(task_id, status="running", step="syncing_teams", message="登录成功，正在同步母号 Team 席位信息...")
                         db = SessionLocal()
@@ -1245,6 +1433,13 @@ class LoginQueueManager:
                             info = await sync_owner_account(db, account_id)
                             sync_note = f" · 已同步 {len(info.get('synced_team_ids') or [])} 个 Team"
                         except Exception as exc:
+                            if detect_account_banned_reason(str(exc)):
+                                self._fail_task(
+                                    task_id,
+                                    f"账号已被 OpenAI 封禁/停用（{exc}）",
+                                    account_status="banned",
+                                )
+                                return
                             # A 401 from the Team API means the just-saved AT is not usable,
                             # so this is a failed login rather than a "成功但同步失败".
                             if isinstance(exc, TeamAPIError) and exc.status_code == 401:
@@ -1257,11 +1452,144 @@ class LoginQueueManager:
                         finally:
                             db.close()
 
+                    if force_relogin or has_local_pending_invites:
+                        self._update_task(
+                            task_id,
+                            status="running",
+                            step="syncing_invited_teams",
+                            message="正在核验远端待接邀并联动同步关联车队...",
+                        )
+                        db = SessionLocal()
+                        try:
+                            inv_sync = await sync_account_invited_teams(db, account_id)
+                            synced_cnt = len(inv_sync.get("synced_team_ids") or [])
+                            rem_pending = int(inv_sync.get("remote_pending_count") or 0)
+                            ws_cnt = int(inv_sync.get("remote_workspaces_count") or 0)
+                            if synced_cnt > 0 and rem_pending == 0:
+                                sync_note += f" · 已同步 {synced_cnt} 个关联车队（待接邀已清空，共在 {ws_cnt} 个空间）"
+                            elif synced_cnt > 0 and rem_pending > 0:
+                                sync_note += f" · 已同步 {synced_cnt} 个关联车队（远端仍剩 {rem_pending} 条待接邀）"
+                            elif rem_pending == 0 and (has_local_pending_invites or force_relogin):
+                                sync_note += f" · 远端待接邀已清空（共在 {ws_cnt} 个空间）"
+                            elif rem_pending > 0:
+                                sync_note += f" · 远端仍剩 {rem_pending} 条待接邀（共在 {ws_cnt} 个空间）"
+                        except Exception as exc:
+                            if detect_account_banned_reason(str(exc)):
+                                self._fail_task(
+                                    task_id,
+                                    f"账号已被 OpenAI 封禁/停用（{exc}）",
+                                    account_status="banned",
+                                )
+                                return
+                            sync_note += f" · 接邀核验失败（可点「核验接邀」重试）: {exc}"
+                        finally:
+                            db.close()
+
+                    totp_note = ""
+                    if rotate_2fa:
+                        try:
+                            rot_res = await rotate_account_2fa(
+                                page,
+                                context,
+                                self.__class__,
+                                email=email,
+                                password=password,
+                                old_totp_secret=totp_secret,
+                                target_team_names=target_team_names,
+                                cancel_event=cancel_event,
+                                set_ui=_set_ui,
+                                timeout_seconds=max(210, int(env.playwright_timeout_seconds)),
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            err_msg = f"登录 Token 已保存，但更换 2FA 执行异常（原 2FA 保持不变）：{exc}"
+                            db = SessionLocal()
+                            try:
+                                write_log(db, "auth", err_msg, level="error", target=email)
+                            finally:
+                                db.close()
+                            self._update_task(
+                                task_id,
+                                status="failed",
+                                step="rotate_2fa_failed",
+                                message=err_msg,
+                                error=err_msg,
+                                account_status="active",
+                            )
+                            return
+                        if rot_res.ok and rot_res.new_secret:
+                            db = SessionLocal()
+                            try:
+                                save_rotated_totp_secret(
+                                    db,
+                                    account_id,
+                                    rot_res.new_secret,
+                                    fresh_session=rot_res.fresh_session,
+                                    had_existing=(rot_res.status == "rotated"),
+                                )
+                            finally:
+                                db.close()
+                            if rot_res.fresh_session and rot_res.fresh_session.get("session_token"):
+                                st = rot_res.fresh_session.get("session_token")
+                            totp_note = (
+                                " · 🔐 2FA 已更换并覆盖保存"
+                                if rot_res.status == "rotated"
+                                else " · 🔐 已新绑定 2FA 并保存"
+                            )
+                        elif rot_res.status == "cancelled":
+                            cancel_msg = "登录 Token 已保存，但用户取消了 2FA 更换"
+                            if rot_res.remote_mfa_disabled:
+                                cancel_msg = (
+                                    "登录 Token 已保存；注意：远端旧 2FA 已关闭但新 2FA 未绑定，"
+                                    "已清空本地旧密钥，请重新勾选「更换 2FA」登录完成绑定"
+                                )
+                                db = SessionLocal()
+                                try:
+                                    clear_stale_totp_secret_after_remote_disable(db, account_id, cancel_msg)
+                                finally:
+                                    db.close()
+                            self._update_task(
+                                task_id,
+                                status="cancelled",
+                                step="cancelled",
+                                message=cancel_msg,
+                                account_status="active",
+                            )
+                            return
+                        else:
+                            if rot_res.remote_mfa_disabled:
+                                fail_msg = (
+                                    f"登录 Token 已保存，但更换 2FA 未完成（远端旧 2FA 已关闭，已清空本地失效旧密钥，"
+                                    f"请重新勾选「更换 2FA」登录完成绑定）：{rot_res.message}"
+                                )
+                                db = SessionLocal()
+                                try:
+                                    clear_stale_totp_secret_after_remote_disable(db, account_id, fail_msg)
+                                finally:
+                                    db.close()
+                            else:
+                                fail_msg = f"登录 Token 已保存，但更换 2FA 失败（原 2FA 保持不变）：{rot_res.message}"
+                                db = SessionLocal()
+                                try:
+                                    write_log(db, "auth", fail_msg, level="error", target=email)
+                                finally:
+                                    db.close()
+                            self._update_task(
+                                task_id,
+                                status="failed",
+                                step="rotate_2fa_failed",
+                                message=fail_msg,
+                                error=fail_msg,
+                                account_status="active",
+                            )
+                            return
+
                     self._update_task(
                         task_id,
                         status="succeeded",
                         step="completed",
-                        message=f"登录成功（已获取 {'RT + AT' if rt else 'AT'}{' + ST' if st else ''}）{sync_note}",
+                        message=f"登录成功（已获取 {'RT + AT' if rt else 'AT'}{' + ST' if st else ''}）{sync_note}{totp_note}",
                         account_status="active",
                     )
         finally:
@@ -1331,6 +1659,7 @@ class LoginQueueManager:
         "create",
         "forgot",
         "try another",
+        "with password",
         "log out",
         "sign out",
         "キャンセル",
@@ -1343,6 +1672,43 @@ class LoginQueueManager:
         "annuler",
         "retour",
         "déconnexion",
+    )
+
+    _PASSWORD_LINK_RE = re.compile(
+        r"continue with (a )?password|use (a )?password|"
+        r"パスワード(を)?(使用|で続行|でログイン)|"
+        r"mit (dem )?passwort|"
+        r"continuer avec (un )?mot de passe|"
+        r"使用密码继续|使用密碼繼續|密码登录|密碼登入",
+        re.I,
+    )
+
+    _EMAIL_OTP_PHRASES = (
+        "check your inbox",
+        "check your email",
+        "enter the verification code we just sent",
+        "enter the code we sent",
+        "code we just sent",
+        "we sent a code to",
+        "sent a temporary",
+        "sent a login code",
+        "sent a verification code",
+        "email verification",
+        "受信トレイ",
+        "メールを確認",
+        "認証コードを送信",
+        "一時的なコード",
+        "posteingang",
+        "e-mail überprüfen",
+        "boîte de réception",
+        "vérifiez votre e-mail",
+        "检查您的收件箱",
+        "查看您的收件箱",
+        "检查你的收件箱",
+        "查看你的收件箱",
+        "查收您的邮箱",
+        "输入我们刚发送到",
+        "输入我们发送到",
     )
 
     @classmethod
@@ -1394,13 +1760,125 @@ class LoginQueueManager:
         try:
             dialogs = page.locator("[role='dialog'], dialog, [aria-modal='true']")
             cnt = await dialogs.count()
-            for idx in range(min(cnt, 4)):
+            visible: list[Any] = []
+            for idx in range(min(cnt, 6)):
                 dlg = dialogs.nth(idx)
-                if await dlg.is_visible():
-                    return dlg
+                try:
+                    if await dlg.is_visible():
+                        visible.append(dlg)
+                except Exception:
+                    continue
+            if not visible:
+                return None
+            if len(visible) == 1:
+                return visible[0]
+            # Prefer the topmost (last) visible dialog that actually contains
+            # form fields or readable text (ChatGPT can keep a pre-rendered empty
+            # dialog container alongside the real login/OTP portal modal).
+            for dlg in reversed(visible):
+                try:
+                    if await dlg.locator("input:visible, button:visible, [role='button']:visible").count() > 0:
+                        return dlg
+                except Exception:
+                    pass
+                try:
+                    txt = (await dlg.inner_text(timeout=1200) or "").strip()
+                    if txt:
+                        return dlg
+                except Exception:
+                    pass
+            return visible[-1]
         except Exception:
             pass
         return None
+
+    @classmethod
+    async def _read_active_surface_text(cls, page: Any) -> tuple[str, str]:
+        """
+        Return (dialog_text_lower, combined_text_lower).
+        Reads visible [role='dialog'] portals FIRST because on https://chatgpt.com/
+        React modals are appended at the bottom of <body> and can fall past the
+        1800-character body slice.
+        """
+        dialog_chunks: list[str] = []
+        try:
+            dialogs = page.locator("[role='dialog'], dialog, [aria-modal='true']")
+            cnt = await dialogs.count()
+            for idx in reversed(range(min(cnt, 6))):
+                dlg = dialogs.nth(idx)
+                try:
+                    if not await dlg.is_visible():
+                        continue
+                    txt = (await dlg.inner_text(timeout=1500) or "").strip()
+                    if txt:
+                        dialog_chunks.append(txt[:2000])
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        dialog_text = "\n".join(dialog_chunks)[:2400].lower()
+        body_text = ""
+        try:
+            body_text = (await page.inner_text("body", timeout=3000) or "")[:1800].lower()
+        except Exception:
+            body_text = ""
+
+        combined = f"{dialog_text}\n{body_text}".strip() if dialog_text else body_text
+        return dialog_text, combined
+
+    @classmethod
+    async def _find_totp_code_input(cls, page: Any) -> Any | None:
+        el = await cls._find_first_visible(
+            page,
+            [
+                "[role='dialog'] input[autocomplete='one-time-code']",
+                "[role='dialog'] input[name='code']",
+                "[role='dialog'] input[inputmode='numeric']",
+                "[role='dialog'] input[placeholder*='Code' i]",
+                "[role='dialog'] input[aria-label*='Code' i]",
+                "dialog input[autocomplete='one-time-code']",
+                "dialog input[name='code']",
+                "dialog input[placeholder*='Code' i]",
+                "[aria-modal='true'] input[autocomplete='one-time-code']",
+                "[aria-modal='true'] input[name='code']",
+                "[aria-modal='true'] input[placeholder*='Code' i]",
+                "input[name='code']",
+                "input[autocomplete='one-time-code']",
+                "input[inputmode='numeric']",
+                "input[placeholder*='Code' i]",
+                "input[aria-label*='Code' i]",
+            ],
+            require_editable=True,
+        )
+        if el is not None:
+            return el
+        # Safe fallback inside an open 2FA dialog when ChatGPT renders a plain text input
+        dialog = await cls._get_visible_dialog(page)
+        if dialog is not None:
+            try:
+                inputs = dialog.locator("input[type='text'], input[type='tel'], input[type='number'], input:not([type])")
+                if await inputs.count() == 1:
+                    found = await cls._first_editable_from_locator(inputs)
+                    if found is not None:
+                        return found
+            except Exception:
+                pass
+        return None
+
+    @classmethod
+    async def _is_email_otp_step(cls, page: Any) -> bool:
+        """Detect OpenAI's 'Check your inbox' email-OTP step on either auth.openai.com or an inline chatgpt.com modal."""
+        try:
+            if await cls._find_password_input(page) is not None:
+                return False
+        except Exception:
+            pass
+        url = (page.url or "").lower()
+        if "/email-verification" in url:
+            return True
+        _dialog_text, combined_text = await cls._read_active_surface_text(page)
+        return any(phrase in combined_text for phrase in cls._EMAIL_OTP_PHRASES)
 
     @classmethod
     async def _find_password_input(cls, page: Any) -> Any | None:
@@ -1521,7 +1999,10 @@ class LoginQueueManager:
                     "input[name='email']:visible, "
                     "input[autocomplete='username']:visible, "
                     "input[type='password']:visible, "
-                    "input[name='password']:visible"
+                    "input[name='password']:visible, "
+                    "input[name='code']:visible, "
+                    "input[autocomplete='one-time-code']:visible, "
+                    "input[placeholder*='Code' i]:visible"
                 )
                 if await dialog.locator(login_fields).count() > 0:
                     return None
@@ -1644,65 +2125,118 @@ class LoginQueueManager:
     @classmethod
     async def _switch_to_password_login(cls, page: Any, timeout_seconds: float = 6.0) -> bool:
         """
-        Switch OpenAI's email-OTP page to the password page by clicking the
-        "Continue with password" link. Falls back to navigating to /log-in/password.
+        Switch OpenAI's email-OTP step ("Check your inbox") to password login by
+        clicking "Continue with password", supporting both auth.openai.com pages
+        and inline login modals rendered on https://chatgpt.com/.
+        Falls back to direct /log-in/password navigation ONLY when already on
+        auth.openai.com (never navigates away from chatgpt.com inline modals).
         """
-        # The href selector is locale-independent; the text selectors are a
-        # fallback for markup changes and localised labels (JA/DE/FR/ZH).
-        password_link_re = re.compile(
-            r"continue with (a )?password|use (a )?password|"
-            r"パスワード(を)?(使用|で続行|でログイン)|"
-            r"mit (dem )?passwort|"
-            r"continuer avec (un )?mot de passe|"
-            r"使用密码继续|使用密碼繼續|密码登录|密碼登入",
-            re.I,
-        )
+        password_link_re = cls._PASSWORD_LINK_RE
         selectors = [
             "a[href='/log-in/password']",
             "a[href*='/log-in/password']",
-            "a:has-text('Continue with password')",
             "button:has-text('Continue with password')",
-            "[role='link']:has-text('Continue with password')",
+            "a:has-text('Continue with password')",
             "[role='button']:has-text('Continue with password')",
+            "[role='link']:has-text('Continue with password')",
         ]
-        loop = asyncio.get_running_loop()
-        end = loop.time() + max(1.0, timeout_seconds)
-        while loop.time() < end:
+
+        async def _wait_for_password_transition() -> None:
+            for _ in range(8):
+                await asyncio.sleep(0.3)
+                try:
+                    if "/password" in (page.url or "").lower():
+                        return
+                    if await cls._find_password_input(page) is not None:
+                        return
+                except Exception:
+                    return
+
+        async def _click_in_scope(scope: Any) -> bool:
             for sel in selectors:
                 try:
-                    loc = page.locator(sel)
+                    loc = scope.locator(sel)
                     cnt = await loc.count()
                     for idx in range(min(cnt, 4)):
                         el = loc.nth(idx)
                         if await el.is_visible() and await el.is_enabled():
                             await el.click(timeout=4000)
-                            await asyncio.sleep(0.8)
+                            await _wait_for_password_transition()
                             return True
                 except Exception:
                     continue
-            for role in ("link", "button"):
+            for role in ("button", "link"):
                 try:
-                    loc = page.get_by_role(role, name=password_link_re)
-                    if await loc.count() > 0 and await loc.first.is_visible() and await loc.first.is_enabled():
-                        await loc.first.click(timeout=4000)
-                        await asyncio.sleep(0.8)
-                        return True
+                    loc = scope.get_by_role(role, name=password_link_re)
+                    cnt = await loc.count()
+                    for idx in range(min(cnt, 4)):
+                        el = loc.nth(idx)
+                        if await el.is_visible() and await el.is_enabled():
+                            await el.click(timeout=4000)
+                            await _wait_for_password_transition()
+                            return True
                 except Exception:
                     continue
-            await asyncio.sleep(0.5)
-        # Last resort: navigate directly; the auth transaction cookies are already set.
-        try:
-            await page.goto(
-                "https://auth.openai.com/log-in/password",
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
-            return True
-        except Exception:
+            try:
+                loc = scope.locator(
+                    "button:visible, [role='button']:visible, a:visible"
+                ).filter(has_text=password_link_re)
+                cnt = await loc.count()
+                for idx in range(min(cnt, 4)):
+                    el = loc.nth(idx)
+                    if await el.is_visible() and await el.is_enabled():
+                        await el.click(timeout=4000)
+                        await _wait_for_password_transition()
+                        return True
+            except Exception:
+                pass
             return False
 
-    @staticmethod
-    async def _detect_human_gate(page: Any) -> str | None:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + max(1.0, timeout_seconds)
+        while loop.time() < end:
+            try:
+                if "/password" in (page.url or "").lower() or await cls._find_password_input(page) is not None:
+                    return True
+            except Exception:
+                pass
+
+            dialog = await cls._get_visible_dialog(page)
+            scopes = [dialog, page] if dialog is not None else [page]
+            for scope in scopes:
+                if await _click_in_scope(scope):
+                    return True
+            await asyncio.sleep(0.4)
+
+        # Last resort: navigate directly ONLY when already on auth.openai.com
+        # where auth transaction cookies are present. For inline chatgpt.com modals
+        # without a password option, return False so the human gate handles it cleanly.
+        if "auth.openai.com" in (page.url or "").lower():
+            try:
+                await page.goto(
+                    "https://auth.openai.com/log-in/password",
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+                return True
+            except Exception:
+                return False
+        return False
+
+    @classmethod
+    async def _detect_account_banned_page(cls, page: Any) -> str | None:
+        """Detect definite OpenAI account-banned / deactivated error pages during browser login."""
+        url = (page.url or "").lower()
+        if any(k in url for k in ("account-deactivated", "account_deactivated", "account-suspended")):
+            return "登录跳转至账号已停用/封禁提示页"
+        try:
+            _dialog_text, surface_text = await cls._read_active_surface_text(page)
+            return detect_account_banned_reason(surface_text)
+        except Exception:
+            return None
+
+    @classmethod
+    async def _detect_human_gate(cls, page: Any) -> str | None:
         url = (page.url or "").lower()
         try:
             title = (await asyncio.wait_for(page.title(), timeout=3.0) or "").lower()
@@ -1726,36 +2260,27 @@ class LoginQueueManager:
 
         # Phone number verification / Email OTP verification page (distinct from Authenticator TOTP)
         try:
-            body_text = (await page.inner_text("body", timeout=3000))[:1800].lower()
+            _dialog_text, surface_text = await cls._read_active_surface_text(page)
             if (
-                "verify your phone" in body_text
-                or "enter your phone number" in body_text
-                or ("phone number" in body_text and ("send code" in body_text or "sms" in body_text or "whatsapp" in body_text))
-                or "電話番号を確認" in body_text
-                or "電話番号を入力" in body_text
-                or "telefonnummer" in body_text
-                or "numéro de téléphone" in body_text
+                "verify your phone" in surface_text
+                or "enter your phone number" in surface_text
+                or ("phone number" in surface_text and ("send code" in surface_text or "sms" in surface_text or "whatsapp" in surface_text))
+                or "電話番号を確認" in surface_text
+                or "電話番号を入力" in surface_text
+                or "telefonnummer" in surface_text
+                or "numéro de téléphone" in surface_text
             ):
                 return "OpenAI 要求手机号验证（通常仅 Codex OAuth 新号触发；如该号为母号或只需网页踢拉，可取消后改用「仅 Web 登录」拿 AT+ST）。"
-            if (
+
+            has_password_input = False
+            try:
+                has_password_input = await cls._find_password_input(page) is not None
+            except Exception:
+                has_password_input = False
+
+            if not has_password_input and (
                 "/email-verification" in url
-                or "check your inbox" in body_text
-                or "check your email" in body_text
-                or "enter the code we sent" in body_text
-                or "code we just sent" in body_text
-                or "we sent a code to" in body_text
-                or "sent a temporary" in body_text
-                or "sent a login code" in body_text
-                or "sent a verification code" in body_text
-                or "email verification" in body_text
-                or "受信トレイ" in body_text
-                or "メールを確認" in body_text
-                or "認証コードを送信" in body_text
-                or "一時的なコード" in body_text
-                or "posteingang" in body_text
-                or "e-mail überprüfen" in body_text
-                or "boîte de réception" in body_text
-                or "vérifiez votre e-mail" in body_text
+                or any(phrase in surface_text for phrase in cls._EMAIL_OTP_PHRASES)
             ):
                 return "OpenAI 要求输入邮箱一次性验证码，请在实时浏览器画面中填入验证码，完成后系统将自动捕获 Token。"
         except Exception:
@@ -1779,9 +2304,10 @@ class LoginQueueManager:
         ):
             return True
         try:
-            body_text = (await page.inner_text("body", timeout=3000))[:1800].lower()
+            dialog_text, combined_text = await cls._read_active_surface_text(page)
+            surface = dialog_text or combined_text
             if any(
-                phrase in body_text
+                phrase in surface
                 for phrase in (
                     "authenticator app",
                     "enter the 6-digit code",
@@ -1802,7 +2328,7 @@ class LoginQueueManager:
                     "deux facteurs",
                 )
             ) and not any(
-                neg in body_text
+                neg in surface
                 for neg in (
                     "inbox",
                     "sent to",
@@ -1811,6 +2337,7 @@ class LoginQueueManager:
                     "送信しました",
                     "posteingang",
                     "boîte de réception",
+                    "收件箱",
                 )
             ):
                 return True
@@ -1961,6 +2488,7 @@ class LoginQueueManager:
         *,
         target_team_names: list[str] | None = None,
         allow_auto_select: bool = True,
+        fallback_first_team: bool = False,
     ) -> tuple[str | None, str | None]:
         """
         Inspect workspace selection / invite acceptance / OAuth consent pages.
@@ -1976,7 +2504,17 @@ class LoginQueueManager:
             body_text = (await page.inner_text("body", timeout=3000))[:2500].lower()
 
             # 1. Explicit pending invite acceptance screen
-            if allow_auto_select and ("accept invitation" in body_text or "invited you to join" in body_text):
+            if allow_auto_select and any(
+                k in body_text
+                for k in (
+                    "accept invitation",
+                    "invited you to join",
+                    "you've been invited",
+                    "join workspace",
+                    "接受邀请",
+                    "加入工作空间",
+                )
+            ):
                 accept_btn = page.get_by_role(
                     "button",
                     name=re.compile(
@@ -2056,6 +2594,10 @@ class LoginQueueManager:
                         el, chosen_txt = team_opts[0]
                         await cls._click_workspace_and_continue(page, el)
                         return f"已自动选择 Team 工作空间：{chosen_txt[:48]}", None
+                    if fallback_first_team and len(team_opts) >= 1:
+                        el, chosen_txt = team_opts[0]
+                        await cls._click_workspace_and_continue(page, el)
+                        return f"重登接邀模式自动进入工作空间：{chosen_txt[:48]}", None
 
                 return (
                     None,
@@ -2081,12 +2623,111 @@ class LoginQueueManager:
         return human_hint
 
     @staticmethod
-    async def _clear_web_session(page: Any, context: Any) -> None:
-        """Drop a dead OpenAI web session so the login form is shown again."""
+    async def _fetch_inpage_pending_invites_count(page: Any, access_token: str) -> int | None:
+        """Query ChatGPT's pending_invites endpoint inside the logged-in browser context."""
+        try:
+            count = await asyncio.wait_for(
+                page.evaluate(
+                    """
+                    async (tok) => {
+                        try {
+                            const ctrl = new AbortController();
+                            const t = setTimeout(() => ctrl.abort(), 6000);
+                            const r = await fetch('https://chatgpt.com/backend-api/accounts/pending_invites', {
+                                credentials: 'include',
+                                headers: tok ? { Authorization: 'Bearer ' + tok } : {},
+                                signal: ctrl.signal,
+                            });
+                            clearTimeout(t);
+                            if (!r.ok) return null;
+                            const d = await r.json();
+                            return Array.isArray(d?.pending_invites) ? d.pending_invites.length : null;
+                        } catch (e) {
+                            return null;
+                        }
+                    }
+                    """,
+                    access_token,
+                ),
+                timeout=8,
+            )
+            return int(count) if isinstance(count, int) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    async def _try_click_accept_invite_modal(page: Any) -> str | None:
+        """Click an explicit 'Accept invitation' / 'Join workspace' button if displayed."""
+        try:
+            body_text = (await page.inner_text("body", timeout=2500))[:2500].lower()
+            if not any(
+                k in body_text
+                for k in (
+                    "accept invitation",
+                    "invited you to join",
+                    "you've been invited",
+                    "join workspace",
+                    "接受邀请",
+                    "加入工作空间",
+                )
+            ):
+                return None
+            accept_btn = page.get_by_role(
+                "button",
+                name=re.compile(
+                    r"^\s*(accept(\s+invitation)?|join(\s+workspace)?|接受(邀请)?|加入(工作空间)?)\s*$",
+                    re.I,
+                ),
+            )
+            if await accept_btn.count() > 0 and await accept_btn.first.is_visible() and await accept_btn.first.is_enabled():
+                await accept_btn.first.click(timeout=4000)
+                return "已自动点击接受 Team 邀请弹窗..."
+        except Exception:
+            pass
+        return None
+
+    _PRESERVED_DEVICE_COOKIES = frozenset({"oai-did", "cf_clearance"})
+
+    @classmethod
+    async def _clear_auth_cookies_preserving_device(cls, context: Any) -> None:
+        """
+        Clear OpenAI/NextAuth session cookies so a fresh login is forced, while keeping
+        device identity (`oai-did`) and Cloudflare clearance (`cf_clearance`) intact.
+        """
+        preserved: list[dict[str, Any]] = []
+        try:
+            all_cookies = await asyncio.wait_for(context.cookies(), timeout=6)
+            for ck in all_cookies or []:
+                name = str(ck.get("name") or "")
+                val = str(ck.get("value") or "")
+                domain = str(ck.get("domain") or "")
+                if name in cls._PRESERVED_DEVICE_COOKIES and val and domain:
+                    item: dict[str, Any] = {
+                        "name": name,
+                        "value": val,
+                        "domain": domain,
+                        "path": str(ck.get("path") or "/"),
+                    }
+                    for opt_key in ("expires", "httpOnly", "secure", "sameSite"):
+                        if ck.get(opt_key) is not None:
+                            item[opt_key] = ck[opt_key]
+                    preserved.append(item)
+        except Exception:
+            preserved = []
         try:
             await context.clear_cookies()
         except Exception:
             pass
+        if preserved:
+            try:
+                await context.add_cookies(preserved)
+            except Exception:
+                pass
+
+    @classmethod
+    async def _clear_web_session(cls, page: Any, context: Any) -> None:
+        """Drop a dead OpenAI web session so the login form is shown again."""
+        await cls._clear_auth_cookies_preserving_device(context)
         try:
             await page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=60000)
         except Exception:

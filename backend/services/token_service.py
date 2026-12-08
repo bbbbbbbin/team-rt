@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from backend.config import get_settings
 from backend.crypto import extract_openai_claims, get_crypto, utcnow
 from backend.models import Account, BrowserProfile
+from backend.services.ban_detection import detect_account_banned_reason
 from backend.services.settings_service import (
     get_runtime_settings,
     normalize_proxy_for_curl,
@@ -289,6 +290,62 @@ def fetch_web_session_json_sync(
     return {"session": data, "session_token": new_st or session_token}
 
 
+def exchange_workspace_access_token_sync(
+    session_token: str,
+    workspace_id: str,
+    proxy_url: str = "",
+    impersonate: str = "chrome152",
+) -> str | None:
+    """
+    Exchange a workspace-scoped Access Token via ChatGPT's NextAuth session endpoint
+    using the stored session cookie + _account workspace context cookie.
+    Read-only helper used as a fallback when a multi-workspace owner's default AT
+    cannot query /subscriptions/update/preview for a specific workspace.
+    """
+    ws_id = (workspace_id or "").strip()
+    if not ws_id:
+        return None
+    req_cookies = _decode_session_cookies(session_token)
+    if not req_cookies:
+        return None
+    req_cookies["_account"] = ws_id
+    req_cookies["_account_is_fedramp"] = "false"
+    req_cookies["_account_residency_region"] = "no_constraint"
+
+    proxies = normalize_proxy_for_curl(proxy_url)
+    try:
+        resp = curl_requests.get(
+            "https://chatgpt.com/api/auth/session",
+            params={
+                "exchange_workspace_token": "true",
+                "workspace_id": ws_id,
+                "reason": "setCurrentAccount",
+            },
+            cookies=req_cookies,
+            headers={
+                "Accept": "application/json",
+                "Referer": "https://chatgpt.com/",
+                "X-OpenAI-Target-Path": "/api/auth/session",
+                "X-OpenAI-Target-Route": "/api/auth/session",
+            },
+            proxies=proxies,
+            impersonate=impersonate or "chrome152",
+            timeout=30,
+        )
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    token = str(data.get("accessToken") or data.get("access_token") or "").strip()
+    return token or None
+
+
 def verify_access_token_sync(
     access_token: str,
     proxy_url: str = "",
@@ -334,18 +391,25 @@ def verify_access_token_sync(
     detail = (resp.text or "")[:300].strip()
     try:
         payload = resp.json()
-        err = payload.get("error") if isinstance(payload, dict) else None
-        if isinstance(err, dict):
-            detail = str(err.get("message") or err.get("code") or detail)
-        elif isinstance(err, str):
-            detail = err
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip()
+                msg = str(err.get("message") or "").strip()
+                detail = f"{code}: {msg}" if (code and msg and code not in msg) else (msg or code or detail)
+            elif isinstance(err, str) and err.strip():
+                detail = err.strip()
+            elif payload.get("detail"):
+                detail = str(payload["detail"])
     except Exception:
         pass
 
     if resp.status_code == 401:
-        # Definitive: ChatGPT rejected the bearer token (e.g. token_revoked).
+        # Definitive: ChatGPT rejected the bearer token (e.g. token_revoked / account_deactivated).
         return False, f"HTTP {resp.status_code}: {detail or 'token rejected'}"
-    # 403 here is usually Cloudflare / WAF rather than a revoked token, so treat it
+    if resp.status_code == 403 and detect_account_banned_reason(detail):
+        return False, f"HTTP {resp.status_code}: {detail}"
+    # Other 403s are usually Cloudflare / WAF rather than a revoked token, so treat them
     # as inconclusive and let the caller keep the login instead of falsely failing it.
     return None, f"HTTP {resp.status_code}: {detail or 'unexpected response'}"
 
@@ -535,8 +599,13 @@ async def refresh_account_token(
                             account.oai_device_id,
                         )
                         if verdict is False:
-                            account.auth_status = "expired"
-                            account.last_error = f"RT 刷新得到的 AT 已被服务端拒绝（{vdetail}）"
+                            banned_why = detect_account_banned_reason(vdetail)
+                            account.auth_status = "banned" if banned_why else "expired"
+                            account.last_error = (
+                                f"账号已被封禁/停用（{vdetail}）"
+                                if banned_why
+                                else f"RT 刷新得到的 AT 已被服务端拒绝（{vdetail}）"
+                            )
                             account.updated_at = utcnow()
                             db.commit()
                             raise TokenRefreshError(account.last_error)
@@ -576,9 +645,12 @@ async def refresh_account_token(
                             account.oai_device_id,
                         )
                         if verdict is False:
-                            account.auth_status = "expired"
+                            banned_why = detect_account_banned_reason(vdetail)
+                            account.auth_status = "banned" if banned_why else "expired"
                             account.last_error = (
-                                f"Session 中的 AT 已被服务端吊销，ST 无法刷新（{vdetail}），请重新登录"
+                                f"账号已被封禁/停用（{vdetail}）"
+                                if banned_why
+                                else f"Session 中的 AT 已被服务端吊销，ST 无法刷新（{vdetail}），请重新登录"
                             )
                             account.updated_at = utcnow()
                             db.commit()
@@ -598,15 +670,24 @@ async def refresh_account_token(
                         }
                 except Exception as exc:
                     last_exc = exc
+                    if detect_account_banned_reason(str(exc)):
+                        break
                     continue
 
         err_msg = str(last_exc or "Token 刷新失败")
-        account.auth_status = "expired"
-        account.last_error = err_msg
+        banned_why = detect_account_banned_reason(err_msg)
+        account.auth_status = "banned" if banned_why else "expired"
+        account.last_error = f"账号已被封禁/停用：{err_msg}" if banned_why else err_msg
         account.updated_at = utcnow()
         db.commit()
-        write_log(db, "refresh", f"Token 刷新失败: {err_msg}", level="error", target=account.email)
-        raise TokenRefreshError(err_msg)
+        write_log(
+            db,
+            "refresh",
+            f"{'检测到账号已被封禁/停用' if banned_why else 'Token 刷新失败'}: {err_msg}",
+            level="error",
+            target=account.email,
+        )
+        raise TokenRefreshError(account.last_error)
 
 
 async def ensure_valid_access_token(
