@@ -553,34 +553,80 @@
 
 .pool-filter-bar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
   gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
+  padding: 12px 14px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   margin-bottom: 14px;
 }
 
-.pool-filter-inputs,
-.pool-filter-actions {
+.pool-filter-inputs {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.pool-search-wide {
-  min-width: 220px !important;
-  flex: 1 1 220px;
+.pool-filter-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid rgba(36, 48, 64, 0.55);
 }
 
-.pool-select-compact {
-  min-width: 118px !important;
-  padding: 6px 9px !important;
-  font-size: 12.5px !important;
+.pool-filter-actions-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pool-body input.pool-input,
+.pool-body select.pool-select {
+  width: auto;
+  height: 33px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+}
+
+.pool-body input.pool-search-wide {
+  width: 260px;
+  min-width: 210px;
+  flex: 1 1 240px;
+}
+
+.pool-body select.pool-select-compact {
+  width: auto;
+  min-width: 122px;
+  max-width: 180px;
+  flex: 0 0 auto;
+}
+
+.pool-body input.pool-input-sm {
+  width: 112px;
+  min-width: 96px;
+  flex: 0 0 auto;
+}
+
+.pool-body select.pool-select-xs {
+  width: auto;
+  height: 26px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  max-width: 175px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
 }
 
 .pool-view-toggle {
@@ -935,23 +981,24 @@
 
 .pool-input,
 .pool-select {
+  width: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   color: var(--text-primary);
   border-radius: var(--radius-sm);
-  padding: 7px 11px;
-  font-size: 13px;
-  min-width: 155px;
+  padding: 6px 10px;
+  font-size: 12.5px;
 }
 
 .pool-input-sm {
-  min-width: 96px;
   width: 112px;
+  min-width: 96px;
   padding: 5px 9px;
   font-size: 12.5px;
 }
 
 .pool-select-xs {
+  width: auto;
   background: var(--bg-canvas);
   border: 1px solid var(--border);
   color: var(--text-primary);

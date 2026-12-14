@@ -209,19 +209,23 @@
             <button type="button" class="btn btn-xs btn-ghost" id="btnResetAccFilters">重置</button>
           </div>
           <div class="pool-filter-actions">
-            <span class="muted mono" id="accMatchCount" style="font-size:12px">0 / 0</span>
-            <div class="pool-view-toggle" title="切换视图">
-              <button type="button" class="view-btn active" id="btnViewCards">⊞ 卡片</button>
-              <button type="button" class="view-btn" id="btnViewTable">☰ 表格</button>
+            <div class="pool-filter-actions-group">
+              <span class="muted mono" id="accMatchCount" style="font-size:12px">0 / 0</span>
+              <div class="pool-view-toggle" title="切换视图">
+                <button type="button" class="view-btn active" id="btnViewCards">⊞ 卡片</button>
+                <button type="button" class="view-btn" id="btnViewTable">☰ 表格</button>
+              </div>
+              <label class="pool-checkbox-row" style="margin:0;font-size:12px">
+                <input type="checkbox" id="selectAllPoolAccounts" />
+                <span>全选</span>
+              </label>
             </div>
-            <label class="pool-checkbox-row" style="margin:0;font-size:12px">
-              <input type="checkbox" id="selectAllPoolAccounts" />
-              <span>全选</span>
-            </label>
-            <button type="button" class="btn btn-sm btn-secondary" id="btnSyncQuotaAll">📊 刷额度</button>
-            <button type="button" class="btn btn-sm btn-secondary" id="btnProbeAllPool">🩺 批量探活</button>
-            <button type="button" class="btn btn-sm btn-ghost" id="btnQuickCleanIneligible">🧹 清无资格</button>
-            <button type="button" class="btn btn-sm btn-primary" id="btnJumpOnboard">+ 接入账号</button>
+            <div class="pool-filter-actions-group">
+              <button type="button" class="btn btn-sm btn-secondary" id="btnSyncQuotaAll">📊 刷额度</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnProbeAllPool">🩺 批量探活</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnQuickCleanIneligible">🧹 清无资格</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnJumpOnboard">+ 接入账号</button>
+            </div>
           </div>
         </div>
 
