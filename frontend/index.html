@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Team-RT · ChatGPT Team 席位与 RT/AT 管理器</title>
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
   <!-- Optional Admin Password Gate -->
@@ -258,17 +258,17 @@
             <div class="adv-field adv-field-span2">
               <span>到期 / 账单自定义区间</span>
               <div class="date-range-pair">
-                <input type="date" id="teamExpiryFrom" class="input-compact mono" title="到期日起始（含）" />
-                <span class="muted">~</span>
-                <input type="date" id="teamExpiryTo" class="input-compact mono" title="到期日截止（含）" />
+                <input type="date" id="teamExpiryFrom" class="mono" title="到期日起始（含）" />
+                <span>~</span>
+                <input type="date" id="teamExpiryTo" class="mono" title="到期日截止（含）" />
               </div>
             </div>
             <div class="adv-field adv-field-span2">
               <span>建车日期自定义区间</span>
               <div class="date-range-pair">
-                <input type="date" id="teamCreatedFrom" class="input-compact mono" title="建车日起始（含）" />
-                <span class="muted">~</span>
-                <input type="date" id="teamCreatedTo" class="input-compact mono" title="建车日截止（含）" />
+                <input type="date" id="teamCreatedFrom" class="mono" title="建车日起始（含）" />
+                <span>~</span>
+                <input type="date" id="teamCreatedTo" class="mono" title="建车日截止（含）" />
               </div>
             </div>
           </div>
@@ -554,20 +554,20 @@
                 <option value="30d">近 30 天</option>
               </select>
             </label>
-            <div class="adv-field">
+            <div class="adv-field adv-field-span2">
               <span>导入日期区间</span>
               <div class="date-range-pair">
-                <input type="date" id="accountCreatedFrom" class="input-compact mono" title="导入起始日" />
-                <span class="muted">~</span>
-                <input type="date" id="accountCreatedTo" class="input-compact mono" title="导入截止日" />
+                <input type="date" id="accountCreatedFrom" class="mono" title="导入起始日" />
+                <span>~</span>
+                <input type="date" id="accountCreatedTo" class="mono" title="导入截止日" />
               </div>
             </div>
             <div class="adv-field adv-field-span2">
               <span>车队到期自定义区间</span>
               <div class="date-range-pair">
-                <input type="date" id="accountExpiryFrom" class="input-compact mono" title="到期起始日" />
-                <span class="muted">~</span>
-                <input type="date" id="accountExpiryTo" class="input-compact mono" title="到期截止日" />
+                <input type="date" id="accountExpiryFrom" class="mono" title="到期起始日" />
+                <span>~</span>
+                <input type="date" id="accountExpiryTo" class="mono" title="到期截止日" />
               </div>
             </div>
           </div>
@@ -867,14 +867,14 @@
               <div class="field">
                 <span>账号导入日期区间</span>
                 <div class="date-range-pair">
-                  <input type="date" id="exportCreatedFrom" class="input-compact mono" title="导入起始日" />
-                  <span class="muted">~</span>
-                  <input type="date" id="exportCreatedTo" class="input-compact mono" title="导入截止日" />
+                  <input type="date" id="exportCreatedFrom" class="mono" title="导入起始日" />
+                  <span>~</span>
+                  <input type="date" id="exportCreatedTo" class="mono" title="导入截止日" />
                 </div>
               </div>
-              <label class="field">
+              <label class="field export-card-grow-field">
                 <span>账号精准搜 / 批量粘贴名单（仅匹配账号自身）</span>
-                <textarea id="exportAccountSearch" rows="2" class="export-search-textarea mono" placeholder="支持关键词、-排除词，或直接粘贴多行邮箱 / email----pass----2fa 名单..."></textarea>
+                <textarea id="exportAccountSearch" rows="3" class="export-search-textarea mono" placeholder="支持关键词、-排除词，或直接粘贴多行邮箱 / email----pass----2fa 名单..."></textarea>
               </label>
             </div>
 
@@ -906,21 +906,33 @@
                   </select>
                 </label>
               </div>
-              <div class="field-grid-2">
+              <div class="field-grid-3">
                 <label class="field">
-                  <span>空间剩余空位</span>
+                  <span>剩余空位</span>
                   <select id="exportHasSeats">
-                    <option value="all" selected>不限空位</option>
+                    <option value="all" selected>不限</option>
                     <option value="yes">有空位 (&gt;0)</option>
                     <option value="no">已满 (0)</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>空间待接受邀请</span>
+                  <span>待接受邀请</span>
                   <select id="exportPendingInvites">
                     <option value="all" selected>不限</option>
                     <option value="yes">⏳ 有待邀</option>
                     <option value="no">无待邀</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>空间到期快捷</span>
+                  <select id="exportTeamExpiry">
+                    <option value="all" selected>全部</option>
+                    <option value="expired">已过期</option>
+                    <option value="3d">3 天内</option>
+                    <option value="7d">7 天内</option>
+                    <option value="15d">15 天内</option>
+                    <option value="30d">30 天内</option>
+                    <option value="missing">未查账单</option>
                   </select>
                 </label>
               </div>
@@ -949,7 +961,7 @@
               <div class="field-grid-2">
                 <label class="field">
                   <span>按子所有者邮箱筛选</span>
-                  <input type="search" id="exportCoOwnerEmail" list="exportCoOwnerList" class="input-compact" placeholder="输入或选择子所有者..." />
+                  <input type="search" id="exportCoOwnerEmail" list="exportCoOwnerList" placeholder="输入或选择子所有者..." />
                   <datalist id="exportCoOwnerList"></datalist>
                 </label>
                 <label class="field">
@@ -959,34 +971,20 @@
                   </select>
                 </label>
               </div>
-              <div class="field-grid-2">
-                <label class="field">
-                  <span>空间到期快捷</span>
-                  <select id="exportTeamExpiry">
-                    <option value="all" selected>全部到期日</option>
-                    <option value="expired">已过期</option>
-                    <option value="3d">3 天内到期</option>
-                    <option value="7d">7 天内到期</option>
-                    <option value="15d">15 天内到期</option>
-                    <option value="30d">30 天内到期</option>
-                    <option value="missing">未查精确账单</option>
-                  </select>
-                </label>
-                <div class="field">
-                  <span>到期自定义区间</span>
-                  <div class="date-range-pair">
-                    <input type="date" id="exportExpiryFrom" class="input-compact mono" title="空间到期起始日" />
-                    <span class="muted">~</span>
-                    <input type="date" id="exportExpiryTo" class="input-compact mono" title="空间到期截止日" />
-                  </div>
+              <div class="field">
+                <span>空间到期自定义区间</span>
+                <div class="date-range-pair">
+                  <input type="date" id="exportExpiryFrom" class="mono" title="空间到期起始日" />
+                  <span>~</span>
+                  <input type="date" id="exportExpiryTo" class="mono" title="空间到期截止日" />
                 </div>
               </div>
               <div class="field">
                 <span>空间建车日期区间</span>
                 <div class="date-range-pair">
-                  <input type="date" id="exportTeamCreatedFrom" class="input-compact mono" title="建车起始日" />
-                  <span class="muted">~</span>
-                  <input type="date" id="exportTeamCreatedTo" class="input-compact mono" title="建车截止日" />
+                  <input type="date" id="exportTeamCreatedFrom" class="mono" title="建车起始日" />
+                  <span>~</span>
+                  <input type="date" id="exportTeamCreatedTo" class="mono" title="建车截止日" />
                 </div>
               </div>
             </div>

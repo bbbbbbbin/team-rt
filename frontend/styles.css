@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg-canvas: #090c10;
   --bg-surface: #11161e;
   --bg-elevated: #171e28;
@@ -797,6 +798,8 @@ input[type="email"],
 input[type="password"],
 input[type="number"],
 input[type="search"],
+input[type="date"],
+input[type="month"],
 select,
 textarea {
   background: var(--bg-canvas);
@@ -808,10 +811,33 @@ textarea {
   font-family: var(--font-sans);
   outline: none;
   width: 100%;
+  transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+}
+
+input[type="date"],
+input[type="month"] {
+  color-scheme: dark;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+input[type="date"]::-webkit-calendar-picker-indicator,
+input[type="month"]::-webkit-calendar-picker-indicator {
+  opacity: 0.62;
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 2px;
+  transition: opacity 0.14s;
+}
+
+input[type="date"]::-webkit-calendar-picker-indicator:hover,
+input[type="month"]::-webkit-calendar-picker-indicator:hover {
+  opacity: 1;
 }
 
 input:focus, select:focus, textarea:focus {
   border-color: var(--emerald);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.14);
 }
 
 .input-compact { width: auto; padding: 6px 10px; font-size: 12.5px; }
@@ -1079,7 +1105,7 @@ input:focus, select:focus, textarea:focus {
 .export-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
 }
 
@@ -1087,7 +1113,8 @@ input:focus, select:focus, textarea:focus {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding-bottom: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 2px;
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
@@ -1096,8 +1123,8 @@ input:focus, select:focus, textarea:focus {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: rgba(34, 211, 238, 0.16);
-  border: 1px solid rgba(34, 211, 238, 0.45);
+  background: rgba(34, 211, 238, 0.14);
+  border: 1px solid rgba(34, 211, 238, 0.42);
   color: var(--cyan);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1108,14 +1135,40 @@ input:focus, select:focus, textarea:focus {
   flex-shrink: 0;
 }
 
+.export-card .field {
+  gap: 5px;
+  min-width: 0;
+}
+
 .export-card .field span {
   font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 .export-card .field select,
-.export-card .field input {
+.export-card .field input[type="search"],
+.export-card .field input[type="text"],
+.export-card .field input[type="date"] {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
   font-size: 12.5px;
-  padding: 6px 9px;
+  line-height: 32px;
+}
+
+.export-card .field input[type="date"] {
+  font-size: 12px;
+  padding: 0 8px;
+}
+
+.export-card-grow-field {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.export-card-grow-field .export-search-textarea {
+  flex: 1;
 }
 
 .field-grid-3 {
@@ -1126,14 +1179,14 @@ input:focus, select:focus, textarea:focus {
 
 .export-search-textarea {
   width: 100%;
-  min-height: 58px;
-  max-height: 120px;
+  min-height: 76px;
+  max-height: 160px;
   resize: vertical;
-  padding: 7px 9px;
+  padding: 8px 10px;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.5;
   background: var(--bg-canvas);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text-primary);
 }
@@ -1141,6 +1194,7 @@ input:focus, select:focus, textarea:focus {
 .export-search-textarea:focus {
   outline: none;
   border-color: var(--emerald);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.14);
 }
 
 .export-space-toolbar {
@@ -1235,6 +1289,9 @@ input:focus, select:focus, textarea:focus {
 .adv-field > input {
   width: 100%;
   min-width: 0;
+  height: 32px;
+  padding: 0 9px;
+  font-size: 12.5px;
 }
 
 .adv-field-span2 {
@@ -1242,17 +1299,25 @@ input:focus, select:focus, textarea:focus {
 }
 
 .date-range-pair {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
+.date-range-pair > span {
+  color: var(--text-muted);
+  font-size: 12px;
+  user-select: none;
+}
+
 .date-range-pair input[type="date"] {
-  flex: 1 1 0;
+  width: 100%;
   min-width: 0;
-  font-size: 11.5px;
-  padding: 5px 7px;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 12px;
 }
 
 .active-filter-chips {
