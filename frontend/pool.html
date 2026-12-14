@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SIWC 号池网关 · Team-RT</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1" />
-  <link rel="stylesheet" href="/static/pool.css?v=1" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
+  <link rel="stylesheet" href="/static/pool.css?v=2" />
 </head>
 <body class="pool-body">
   <!-- Admin Password Gate (reuses /api/auth/login) -->
@@ -53,7 +53,7 @@
       </div>
     </header>
 
-    <!-- Live KPI Strip -->
+    <!-- Live KPI Strip (6 Cards) -->
     <section class="pool-kpi-grid">
       <div class="pool-kpi-card">
         <div class="pool-kpi-label">就绪号池</div>
@@ -61,19 +61,24 @@
         <div class="pool-kpi-sub" id="kpiInflightSub">当前并发 0</div>
       </div>
       <div class="pool-kpi-card">
+        <div class="pool-kpi-label">平均剩余额度 (5h / 7d)</div>
+        <div class="pool-kpi-value mono text-cyan" id="kpiQuotaAvg">-- / --</div>
+        <div class="pool-kpi-sub" id="kpiQuotaSub">尚未同步 wham 额度</div>
+      </div>
+      <div class="pool-kpi-card">
         <div class="pool-kpi-label">冷却 / 无资格 / 待重登</div>
         <div class="pool-kpi-value mono" id="kpiHealthBreakdown">0 / 0 / 0</div>
-        <div class="pool-kpi-sub">自动过滤 ineligible 账号</div>
+        <div class="pool-kpi-sub">满额或限流自动冷却避让</div>
       </div>
       <div class="pool-kpi-card">
         <div class="pool-kpi-label">池内可用模型</div>
-        <div class="pool-kpi-value mono text-cyan" id="kpiModelCount">0</div>
+        <div class="pool-kpi-value mono" id="kpiModelCount">0</div>
         <div class="pool-kpi-sub" id="kpiModelSample">等待同步 /v1/models</div>
       </div>
-      <div class="pool-kpi-card">
-        <div class="pool-kpi-label">网关 API Key</div>
-        <div class="pool-kpi-value mono" id="kpiKeyCount">0 / 0</div>
-        <div class="pool-kpi-sub">支持 /v1/responses 与 /v1/chat/completions</div>
+      <div class="pool-kpi-card pool-kpi-clickable" id="kpiTasksCard" title="点击跳转任务队列">
+        <div class="pool-kpi-label">任务队列 (排队 / 运行)</div>
+        <div class="pool-kpi-value mono" id="kpiTasksActive">0 / 0</div>
+        <div class="pool-kpi-sub" id="kpiTasksSub">空闲</div>
       </div>
       <div class="pool-kpi-card">
         <div class="pool-kpi-label">24h 调用 / 成功率</div>
@@ -82,16 +87,20 @@
       </div>
     </section>
 
-    <!-- Primary Tab Navigation -->
+    <!-- Primary Tab Navigation (5 Tabs) -->
     <nav class="pool-tabs" role="tablist">
       <button type="button" class="pool-tab active" data-tab="accounts">◈ 号池账号管理</button>
       <button type="button" class="pool-tab" data-tab="onboard">⚡ SIWC 授权 &amp; OSS 开关</button>
+      <button type="button" class="pool-tab" data-tab="tasks">
+        📋 任务队列 &amp; noVNC
+        <span class="pool-tab-badge hidden" id="tabTasksBadge">0</span>
+      </button>
       <button type="button" class="pool-tab" data-tab="keys">🔑 API Key 与路由</button>
-      <button type="button" class="pool-tab" data-tab="playground">▶ 在线测试台 &amp; 日志</button>
+      <button type="button" class="pool-tab" data-tab="playground">▶ 在线测试台 &amp; 模型</button>
     </nav>
 
-    <!-- TAB 1: Pool Accounts -->
     <main class="pool-content">
+      <!-- TAB 1: Pool Accounts -->
       <section id="tab-accounts" class="pool-panel active">
         <div class="pool-toolbar">
           <div class="pool-toolbar-left">
@@ -109,8 +118,30 @@
             </select>
           </div>
           <div class="pool-toolbar-right">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnSyncQuotaAll">📊 批量刷新额度</button>
             <button type="button" class="btn btn-sm btn-secondary" id="btnProbeAllPool">🩺 批量真实探活</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnQuickCleanIneligible" title="一键清理所有无资格 (ineligible) 账号">🧹 清理无资格</button>
             <button type="button" class="btn btn-sm btn-primary" id="btnJumpOnboard">+ 接入新 SIWC 账号</button>
+          </div>
+        </div>
+
+        <!-- Batch Action Bar (visible when >= 1 pool account checked) -->
+        <div id="poolBatchBar" class="pool-batch-bar hidden">
+          <div class="pool-batch-left">
+            <strong id="poolBatchCount">已勾选 0 个账号</strong>
+            <div class="pool-split-row">
+              <input type="text" id="batchGroupInput" class="pool-input pool-input-sm" placeholder="目标分组" />
+              <button type="button" class="btn btn-xs btn-secondary" id="btnBatchSetGroup">移动分组</button>
+            </div>
+          </div>
+          <div class="pool-batch-right">
+            <button type="button" class="btn btn-xs btn-secondary" id="btnBatchQuota">刷新额度</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="btnBatchProbe">探活</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnBatchEnable">启用</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnBatchDisable">停用</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnBatchReset">清冷却</button>
+            <button type="button" class="btn btn-xs btn-danger" id="btnBatchDelete">吊销并删除</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnBatchClear">取消</button>
           </div>
         </div>
 
@@ -118,17 +149,18 @@
           <table class="pool-table">
             <thead>
               <tr>
+                <th style="width:36px"><input type="checkbox" id="selectAllPoolAccounts" title="全选当前列表" /></th>
                 <th>号池账号 / 空间</th>
                 <th>状态</th>
+                <th>套餐额度 (5h / 7d)</th>
                 <th>分组 / 调度 / 代理</th>
                 <th>模型 &amp; 探活</th>
-                <th>调用统计 / Token</th>
-                <th>AT 到期</th>
+                <th>调用 / Token / AT</th>
                 <th class="text-right">操作</th>
               </tr>
             </thead>
             <tbody id="poolAccountsTbody">
-              <tr><td colspan="7" class="pool-empty">加载中...</td></tr>
+              <tr><td colspan="8" class="pool-empty">加载中...</td></tr>
             </tbody>
           </table>
         </div>
@@ -136,7 +168,7 @@
 
       <!-- TAB 2: SIWC Onboarding & OSS Toggle -->
       <section id="tab-onboard" class="pool-panel">
-        <!-- Live Native CloakBrowser Job Monitor -->
+        <!-- Live Native CloakBrowser Mini Monitor -->
         <div id="browserJobCard" class="pool-job-card hidden">
           <div class="pool-job-head">
             <div class="pool-job-title-row">
@@ -145,8 +177,9 @@
               <span class="pool-badge" id="browserJobStatusBadge">running</span>
             </div>
             <div class="pool-job-actions">
-              <a href="/novnc/vnc.html?autoconnect=true&resize=scale" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" id="btnOpenNoVnc">🖥 打开 noVNC 实时画面 ↗</a>
-              <button type="button" class="btn btn-sm btn-danger" id="btnCancelBrowserJob">停止任务</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnJumpTasksFromJob">📋 查看队列与内嵌画面</button>
+              <a href="/novnc/vnc.html?autoconnect=true&resize=scale" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" id="btnOpenNoVnc">🖥 新窗 noVNC ↗</a>
+              <button type="button" class="btn btn-sm btn-danger" id="btnCancelBrowserJob">停止当前</button>
             </div>
           </div>
           <div id="browserJobHumanBanner" class="pool-human-banner hidden"></div>
@@ -154,12 +187,12 @@
         </div>
 
         <div class="pool-two-col">
-          <!-- Left: Native CloakBrowser 1-Click from Team-RT -->
+          <!-- Left: Native CloakBrowser Batch & 1-Click from Team-RT -->
           <div class="pool-card">
             <div class="pool-card-head">
               <div>
-                <h3>从 Team-RT 一键自动接入（原生 CloakBrowser）</h3>
-                <p class="muted">默认全自动执行（自动登录 / 2FA / 选空间 / 开 OSS / SIWC 授权 + 真实探活）；遇人机验证或邮箱码时自动挂起转 noVNC 手动接管。</p>
+                <h3>从 Team-RT 批量 / 一键接入（原生 CloakBrowser 队列）</h3>
+                <p class="muted">支持多选批量入队、串行顺序执行（自动登录 / 2FA / 选空间 / 开 OSS / SIWC 授权 + 真实探活 + 额度同步）；遇人机验证自动挂起转 noVNC。</p>
               </div>
             </div>
             <div class="pool-inline-controls">
@@ -172,6 +205,20 @@
               <input type="text" id="autoDefaultGroup" class="pool-input pool-input-sm" value="default" placeholder="入池分组" title="自动 SIWC 入池的目标分组" />
               <button type="button" class="btn btn-sm btn-secondary" id="btnSearchEligible">查询</button>
             </div>
+
+            <!-- Batch Enqueue Bar for Eligible Accounts -->
+            <div class="pool-eligible-batch">
+              <label class="pool-checkbox-row" style="margin:0">
+                <input type="checkbox" id="selectAllEligible" />
+                <span id="eligibleSelectedCount">全选 (已选 0)</span>
+              </label>
+              <div class="pool-eligible-batch-btns">
+                <button type="button" class="btn btn-xs btn-secondary" id="btnBatchEnqueueOss">⚡ 批量开OSS</button>
+                <button type="button" class="btn btn-xs btn-primary" id="btnBatchEnqueueSiwc">🔑 批量入池</button>
+                <button type="button" class="btn btn-xs btn-primary" id="btnBatchEnqueueBoth">🚀 批量一条龙(OSS+入池)</button>
+              </div>
+            </div>
+
             <div class="pool-eligible-list" id="eligibleAccountsList">
               <div class="pool-empty">加载 Team-RT 账号列表中...</div>
             </div>
@@ -182,7 +229,7 @@
             <div class="pool-card-head">
               <div>
                 <h3>手动官方 SIWC 接入（支持任意 Plus / Pro / 外部 Team）</h3>
-                <p class="muted">生成官方 `auth.openai.com` PKCE + 动态客户端注册链接，在任意浏览器完成登录后粘贴回调 URL 即可换 Token 并探活入池。</p>
+                <p class="muted">生成官方 auth.openai.com PKCE + 动态客户端注册链接，在任意浏览器完成登录后粘贴回调 URL 即可换 Token 并探活入池。</p>
               </div>
             </div>
 
@@ -222,7 +269,7 @@
                 </div>
               </label>
               <label class="field">
-                <span>② 粘贴授权后跳转的完整回调 URL（`http://127.0.0.1:.../auth/callback?code=...&amp;client_id=...`）</span>
+                <span>② 粘贴授权后跳转的完整回调 URL（http://127.0.0.1:.../auth/callback?code=...&amp;client_id=...）</span>
                 <textarea id="manualCallbackInput" rows="3" class="mono" placeholder="浏览器提示无法访问 127.0.0.1 时，直接把地址栏整段 URL 复制粘贴到这里..."></textarea>
               </label>
               <div class="pool-step-actions">
@@ -234,7 +281,72 @@
         </div>
       </section>
 
-      <!-- TAB 3: API Keys & Routing -->
+      <!-- TAB 3: Persistent Task Queue & Inline noVNC -->
+      <section id="tab-tasks" class="pool-panel">
+        <!-- Active Task + Inline Collapsible noVNC -->
+        <div class="pool-card" style="margin-bottom:16px">
+          <div class="pool-job-head">
+            <div class="pool-job-title-row">
+              <span class="pool-job-dot" id="taskLiveDot"></span>
+              <strong id="taskLiveTitle">当前原生 CloakBrowser 执行器：空闲</strong>
+              <span class="pool-badge pool-badge-disabled" id="taskLiveBadge">idle</span>
+            </div>
+            <div class="pool-job-actions">
+              <button type="button" class="btn btn-sm btn-secondary" id="btnToggleInlineNoVnc">🖥 展开内嵌 noVNC</button>
+              <a href="/novnc/vnc.html?autoconnect=true&resize=scale" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">↗ 新窗口 noVNC</a>
+              <button type="button" class="btn btn-sm btn-danger" id="btnTaskCancelActive" disabled>停止当前</button>
+            </div>
+          </div>
+          <div id="taskLiveHumanBanner" class="pool-human-banner hidden"></div>
+          <div id="inlineNoVncWrap" class="pool-novnc-wrap hidden">
+            <iframe id="inlineNoVncFrame" title="noVNC Live Browser" class="pool-novnc-iframe"></iframe>
+          </div>
+          <pre id="taskActiveLogs" class="pool-job-logs mono hidden"></pre>
+        </div>
+
+        <!-- Queue Controls & Table -->
+        <div class="pool-toolbar">
+          <div class="pool-toolbar-left">
+            <select id="taskStatusFilter" class="pool-select">
+              <option value="">全部任务状态</option>
+              <option value="active">仅进行中 / 排队</option>
+              <option value="queued">排队中 (queued)</option>
+              <option value="running">运行中 (running)</option>
+              <option value="needs_human">待人工 (needs_human)</option>
+              <option value="succeeded">已完成 (succeeded)</option>
+              <option value="failed">失败 (failed)</option>
+              <option value="cancelled">已取消 (cancelled)</option>
+            </select>
+            <span class="muted mono" id="taskCountsSummary" style="font-size:12.5px">排队 0 · 运行 0 · 待人工 0 · 成功 0 · 失败 0</span>
+          </div>
+          <div class="pool-toolbar-right">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshTasks">↻ 刷新队列</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnCancelQueuedTasks">取消全部排队</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnClearFinishedTasks">清理已结束</button>
+          </div>
+        </div>
+
+        <div class="pool-table-wrap">
+          <table class="pool-table">
+            <thead>
+              <tr>
+                <th style="width:60px">#ID</th>
+                <th>任务类型</th>
+                <th>账号 / 目标空间 / 分组</th>
+                <th>状态</th>
+                <th>进度 / 结果</th>
+                <th>时间</th>
+                <th class="text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="siwcTasksTbody">
+              <tr><td colspan="7" class="pool-empty">暂无队列任务，请在「SIWC 授权 &amp; OSS 开关」勾选账号加入队列。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 4: API Keys & Routing -->
       <section id="tab-keys" class="pool-panel">
         <div id="newKeyBanner" class="pool-secret-banner hidden">
           <div>
@@ -295,22 +407,34 @@
             <div class="pool-card-head">
               <div>
                 <h3>客户端接入示例</h3>
-                <p class="muted">将下面 `YOUR_API_KEY` 替换为左侧生成的 `sk-tr-...` 即可直接调用。</p>
+                <p class="muted">将下面 YOUR_API_KEY 替换为左侧生成的 sk-tr-... 即可直接调用。</p>
               </div>
             </div>
-            <div class="pool-snippet-block">
+            <div class="pool-snippet-tabs">
+              <button type="button" class="pool-snip-tab active" data-snip="chat">Chat Completions (curl)</button>
+              <button type="button" class="pool-snip-tab" data-snip="responses">Responses API (curl)</button>
+              <button type="button" class="pool-snip-tab" data-snip="python">Python OpenAI SDK</button>
+            </div>
+            <div class="pool-snippet-block" id="snipPane-chat">
               <div class="pool-snippet-head">
-                <span>Chat Completions (`POST /v1/chat/completions`)</span>
+                <span>POST /v1/chat/completions (OpenAI 通用兼容)</span>
                 <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetChatCurl">复制</button>
               </div>
               <pre id="snippetChatCurl" class="pool-code mono"></pre>
             </div>
-            <div class="pool-snippet-block">
+            <div class="pool-snippet-block hidden" id="snipPane-responses">
               <div class="pool-snippet-head">
-                <span>Native Responses (`POST /v1/responses`)</span>
+                <span>POST /v1/responses (官方 SIWC 原生接口)</span>
                 <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetRespCurl">复制</button>
               </div>
               <pre id="snippetRespCurl" class="pool-code mono"></pre>
+            </div>
+            <div class="pool-snippet-block hidden" id="snipPane-python">
+              <div class="pool-snippet-head">
+                <span>Python openai&gt;=1.x SDK</span>
+                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetPythonSdk">复制</button>
+              </div>
+              <pre id="snippetPythonSdk" class="pool-code mono"></pre>
             </div>
           </div>
         </div>
@@ -335,20 +459,27 @@
         </div>
       </section>
 
-      <!-- TAB 4: Playground & Request Logs -->
+      <!-- TAB 5: Streaming Playground, Models Catalog & Request Logs -->
       <section id="tab-playground" class="pool-panel">
         <div class="pool-card">
           <div class="pool-card-head">
             <div>
-              <h3>在线测试台（直连真实 SIWC 号池路由）</h3>
-              <p class="muted">用于即时验证号池调度、模型可用性与响应延迟，不需要先建外部客户端。</p>
+              <h3>在线流式测试台（直连真实 SIWC 号池路由）</h3>
+              <p class="muted">支持实时 SSE 流式输出、推理摘要预览与指定号池账号直连测试。</p>
             </div>
           </div>
-          <div class="pool-pg-controls">
+          <div class="pool-pg-controls pool-pg-controls-5">
             <label class="field">
               <span>模型</span>
               <input type="text" id="pgModelInput" list="pgModelList" placeholder="如 gpt-6.2-sol" />
               <datalist id="pgModelList"></datalist>
+            </label>
+            <label class="field">
+              <span>接口模式</span>
+              <select id="pgApiModeSelect">
+                <option value="responses">/v1/responses (原生)</option>
+                <option value="chat">/v1/chat/completions</option>
+              </select>
             </label>
             <label class="field">
               <span>目标号池账号（可选）</span>
@@ -384,11 +515,49 @@
           </div>
           <div class="pool-step-actions">
             <button type="button" class="btn btn-primary" id="btnRunPlayground">▶ 发送测试请求</button>
+            <button type="button" class="btn btn-sm btn-danger hidden" id="btnStopPlayground">■ 停止流</button>
+            <label class="pool-checkbox-row" style="margin:0">
+              <input type="checkbox" id="pgStreamCheck" checked />
+              <span>实时流式输出 (SSE)</span>
+            </label>
             <span class="mono muted" id="pgMetaLine"></span>
           </div>
+          <details id="pgReasoningDetails" class="pool-pg-reasoning hidden">
+            <summary>推理思考过程 (Reasoning Summary)</summary>
+            <pre id="pgReasoningBox" class="mono"></pre>
+          </details>
           <pre id="pgOutputBox" class="pool-pg-output hidden"></pre>
         </div>
 
+        <!-- Aggregated Pool Models Catalog -->
+        <div class="pool-card" style="margin-top:16px">
+          <div class="pool-toolbar" style="margin-bottom:10px">
+            <div class="pool-toolbar-left">
+              <h3 style="margin:0">号池聚合模型目录（实测 /v1/models）</h3>
+              <span class="muted mono" id="pgModelsCatalogCount" style="font-size:12px">0 个模型</span>
+            </div>
+          </div>
+          <div class="pool-table-wrap">
+            <table class="pool-table">
+              <thead>
+                <tr>
+                  <th>模型 Slug</th>
+                  <th>显示名</th>
+                  <th>可见性</th>
+                  <th>上下文窗口</th>
+                  <th>多模态输入</th>
+                  <th>推理档位</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="poolModelsCatalogTbody">
+                <tr><td colspan="7" class="pool-empty">尚未同步模型，请先对号池账号执行一次探活。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Request Logs -->
         <div class="pool-card" style="margin-top:16px">
           <div class="pool-toolbar" style="margin-bottom:10px">
             <div class="pool-toolbar-left">
@@ -481,6 +650,103 @@
     </div>
   </div>
 
-  <script src="/static/pool.js?v=1"></script>
+  <!-- Edit Gateway API Key Modal -->
+  <div id="editKeyModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card">
+      <div class="pool-modal-head">
+        <h3 id="editKeyModalTitle">编辑 API Key</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseEditKeyModal">✕</button>
+      </div>
+      <form id="editKeyForm" class="pool-form-stack">
+        <input type="hidden" id="editKeyId" />
+        <label class="field">
+          <span>Key 名称</span>
+          <input type="text" id="editKeyName" required />
+        </label>
+        <div class="pool-form-grid">
+          <label class="field">
+            <span>路由分组（留空=全部）</span>
+            <input type="text" id="editKeyGroup" />
+          </label>
+          <label class="field">
+            <span>调度策略</span>
+            <select id="editKeyStrategy">
+              <option value="least_inflight">最小并发加权 (least_inflight)</option>
+              <option value="round_robin">轮询 (round_robin)</option>
+              <option value="priority">优先级优先 (priority)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>粘性会话 TTL（秒）</span>
+            <input type="number" id="editKeySticky" min="0" max="86400" />
+          </label>
+          <label class="field">
+            <span>限流 RPM（0=不限）</span>
+            <input type="number" id="editKeyRpm" min="0" max="10000" />
+          </label>
+        </div>
+        <label class="pool-checkbox-row">
+          <input type="checkbox" id="editKeyUseProxy" />
+          <span>按号池账号隔离出口代理</span>
+        </label>
+        <label class="pool-checkbox-row">
+          <input type="checkbox" id="editKeyEnabled" />
+          <span>启用此 API Key</span>
+        </label>
+        <label class="field">
+          <span>模型别名映射 JSON</span>
+          <textarea id="editKeyAliases" rows="3" class="mono" placeholder='{"gpt-5": "gpt-6.2-sol"}'></textarea>
+        </label>
+        <div class="pool-modal-footer">
+          <button type="button" class="btn btn-secondary" id="btnCancelEditKeyModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存 Key</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Model Capability Matrix Modal -->
+  <div id="modelsModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide">
+      <div class="pool-modal-head">
+        <h3 id="modelsModalTitle">账号支持模型详情</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseModelsModal">✕</button>
+      </div>
+      <div class="pool-table-wrap" style="max-height:460px;overflow-y:auto">
+        <table class="pool-table">
+          <thead>
+            <tr>
+              <th>Slug</th>
+              <th>名称</th>
+              <th>可见性</th>
+              <th>上下文</th>
+              <th>输入模态</th>
+              <th>推理档位</th>
+            </tr>
+          </thead>
+          <tbody id="modelsModalTbody"></tbody>
+        </table>
+      </div>
+      <div class="pool-modal-footer">
+        <button type="button" class="btn btn-secondary" id="btnCloseModelsModalFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Task Logs Modal -->
+  <div id="taskLogsModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide">
+      <div class="pool-modal-head">
+        <h3 id="taskLogsModalTitle">任务执行日志</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseTaskLogsModal">✕</button>
+      </div>
+      <pre id="taskLogsModalPre" class="pool-job-logs mono" style="max-height:420px"></pre>
+      <div class="pool-modal-footer">
+        <button type="button" class="btn btn-secondary" id="btnCloseTaskLogsModalFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/pool.js?v=2"></script>
 </body>
 </html>

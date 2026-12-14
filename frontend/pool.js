@@ -7,8 +7,14 @@
     keys: [],
     logs: [],
     eligible: [],
+    tasks: [],
+    taskCounts: {},
+    selectedPoolIds: new Set(),
+    selectedEligibleIds: new Set(),
     manualSessionId: null,
-    jobPollTimer: null,
+    pollTimer: null,
+    noVncExpanded: false,
+    pgAbortController: null,
   };
 
   function esc(val) {
@@ -28,10 +34,32 @@
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  function fmtCountdown(iso) {
+    if (!iso) return "";
+    const ts = new Date(iso).getTime();
+    if (Number.isNaN(ts)) return "";
+    const diffSec = Math.floor((ts - Date.now()) / 1000);
+    if (diffSec <= 0) return "已重置";
+    const d = Math.floor(diffSec / 86400);
+    const h = Math.floor((diffSec % 86400) / 3600);
+    const m = Math.floor((diffSec % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${Math.max(1, m)}m`;
+  }
+
   function fmtNum(n) {
     const v = Number(n || 0);
     if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
     if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
+    return String(v);
+  }
+
+  function fmtCtx(n) {
+    if (!n) return "-";
+    const v = Number(n);
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+    if (v >= 1000) return `${Math.round(v / 1000)}k`;
     return String(v);
   }
 
@@ -84,10 +112,13 @@
       panel.classList.toggle("active", panel.id === `tab-${tabName}`);
     });
     if (tabName === "onboard" && state.eligible.length === 0) {
-      loadEligibleAccounts();
+      loadEligibleAccounts().catch(() => {});
+    }
+    if (tabName === "tasks") {
+      loadTasks().catch(() => {});
     }
     if (tabName === "playground") {
-      loadLogs();
+      loadLogs().catch(() => {});
     }
   }
 
@@ -120,6 +151,51 @@
       `    "input": [{"role": "user", "content": "Reply OK"}]`,
       `  }'`,
     ].join("\n");
+
+    $("snippetPythonSdk").textContent = [
+      `from openai import OpenAI`,
+      ``,
+      `client = OpenAI(`,
+      `    base_url="${base}",`,
+      `    api_key="YOUR_API_KEY",`,
+      `)`,
+      ``,
+      `resp = client.chat.completions.create(`,
+      `    model="${sampleModel}",`,
+      `    messages=[{"role": "user", "content": "Hello"}],`,
+      `)`,
+      `print(resp.choices[0].message.content)`,
+    ].join("\n");
+  }
+
+  function renderModelsCatalog(models) {
+    const tbody = $("poolModelsCatalogTbody");
+    const list = models || [];
+    $("pgModelsCatalogCount").textContent = `${list.length} 个模型`;
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">尚未同步模型，请先对号池账号执行一次探活。</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map((m) => {
+        const vis = m.visibility === "list"
+          ? `<span class="pool-badge pool-badge-ready">list</span>`
+          : `<span class="pool-badge pool-badge-disabled">${esc(m.visibility || "hide")}</span>`;
+        const mods = (m.input_modalities || ["text"]).join(", ");
+        const reas = (m.supported_reasoning_levels || []).join(", ") || "-";
+        return `<tr>
+          <td class="mono" style="font-weight:600">${esc(m.id || m.slug)}</td>
+          <td>${esc(m.display_name || m.id || m.slug)}</td>
+          <td>${vis}</td>
+          <td class="mono">${fmtCtx(m.context_window)}</td>
+          <td class="mono" style="font-size:12px">${esc(mods)}</td>
+          <td class="mono" style="font-size:11.5px">${esc(reas)}</td>
+          <td class="text-right">
+            <button type="button" class="btn btn-xs btn-secondary" data-use-model="${esc(m.id || m.slug)}">填入测试</button>
+          </td>
+        </tr>`;
+      })
+      .join("");
   }
 
   function renderOverview() {
@@ -127,12 +203,39 @@
     if (!ov) return;
     const c = ov.counts || {};
     $("kpiReadyCount").textContent = `${c.ready || 0} / ${c.total || 0}`;
-    $("kpiInflightSub").textContent = `当前实时并发 ${ov.inflight_total || 0}`;
+    $("kpiInflightSub").textContent = `当前实时并发 ${ov.inflight_total || 0} · Key ${ov.keys_enabled || 0}/${ov.keys_total || 0}`;
+
+    const q = ov.quota || {};
+    const pAvg = q.avg_primary_remaining_pct != null ? `${q.avg_primary_remaining_pct}%` : "--";
+    const sAvg = q.avg_secondary_remaining_pct != null ? `${q.avg_secondary_remaining_pct}%` : "--";
+    $("kpiQuotaAvg").textContent = `${pAvg} / ${sAvg}`;
+    $("kpiQuotaSub").textContent = q.synced_count
+      ? `已同步 ${q.synced_count} 号${q.limited_count ? ` · 满额 ${q.limited_count}` : ""}`
+      : "尚未同步 wham 额度";
+
     $("kpiHealthBreakdown").textContent = `${c.cooling || 0} / ${c.ineligible || 0} / ${c.reauth_required || 0}`;
     $("kpiModelCount").textContent = String(ov.models_count || 0);
     const listed = (ov.models || []).filter((m) => m.visibility === "list").map((m) => m.id);
     $("kpiModelSample").textContent = listed.length ? listed.slice(0, 3).join(", ") : "尚未同步模型";
-    $("kpiKeyCount").textContent = `${ov.keys_enabled || 0} / ${ov.keys_total || 0}`;
+
+    const t = ov.tasks || {};
+    const activeTasks = t.active_total || 0;
+    const runningTasks = (t.running || 0) + (t.needs_human || 0);
+    $("kpiTasksActive").textContent = `${t.queued || 0} / ${runningTasks}`;
+    $("kpiTasksSub").textContent = t.needs_human
+      ? `⚠ ${t.needs_human} 个待人工接管`
+      : activeTasks > 0
+      ? `共 ${activeTasks} 个任务进行中`
+      : `已完成 ${t.succeeded || 0} · 失败 ${t.failed || 0}`;
+
+    const tabBadge = $("tabTasksBadge");
+    if (activeTasks > 0) {
+      tabBadge.textContent = String(activeTasks);
+      tabBadge.classList.remove("hidden");
+      tabBadge.classList.toggle("needs-human", Boolean(t.needs_human));
+    } else {
+      tabBadge.classList.add("hidden");
+    }
 
     const s = ov.stats_24h || {};
     $("kpiReq24h").textContent = `${s.requests || 0} · ${s.success_rate ?? 100}%`;
@@ -154,8 +257,15 @@
       $("pgModelInput").value = listed[0];
     }
 
+    renderModelsCatalog(ov.models || []);
     renderSnippets();
     renderBrowserJob(ov.browser_job);
+
+    if (activeTasks > 0 || (ov.browser_job && ov.browser_job.active)) {
+      startPolling();
+    } else {
+      stopPolling();
+    }
   }
 
   function statusBadgeHtml(st) {
@@ -165,8 +275,68 @@
       ineligible: "无资格 ineligible",
       reauth_required: "待重登 reauth",
       disabled: "已停用 disabled",
+      queued: "排队 queued",
+      running: "运行中 running",
+      needs_human: "待人工接管",
+      succeeded: "已完成",
+      failed: "失败 failed",
+      cancelled: "已取消",
     };
     return `<span class="pool-badge pool-badge-${esc(st)}">${esc(labels[st] || st)}</span>`;
+  }
+
+  function quotaBarRowHtml(label, usedPct, resetIso) {
+    if (usedPct == null) return "";
+    const pct = Math.max(0, Math.min(100, Number(usedPct)));
+    const rem = Math.max(0, 100 - pct);
+    const cls = pct >= 95 ? "crit" : pct >= 70 ? "warn" : "ok";
+    const cd = fmtCountdown(resetIso);
+    return `<div class="pool-quota-row">
+      <div class="pool-quota-head mono">
+        <span>${label} 剩 ${rem}%</span>
+        <span class="muted">${cd || ""}</span>
+      </div>
+      <div class="pool-quota-track"><div class="pool-quota-fill ${cls}" style="width:${pct}%"></div></div>
+    </div>`;
+  }
+
+  function renderQuotaCell(a) {
+    if (a.quota_primary_used_pct != null || a.quota_secondary_used_pct != null) {
+      const tip = `同步于 ${fmtTime(a.quota_synced_at)}${a.quota_limit_reached ? " · 已触达窗口上限" : ""}`;
+      return `<div class="pool-quota-cell" title="${esc(tip)}">
+        ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at)}
+        ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at)}
+      </div>`;
+    }
+    const rl = a.upstream_ratelimit || {};
+    const rlKeys = Object.keys(rl);
+    if (rlKeys.length) {
+      const remReq = rl["x-ratelimit-remaining-requests"];
+      const limReq = rl["x-ratelimit-limit-requests"];
+      const remTok = rl["x-ratelimit-remaining-tokens"];
+      const txt = remReq != null ? `Req ${remReq}/${limReq || "?"}` : remTok != null ? `Tok ${remTok}` : rlKeys[0];
+      return `<div class="muted mono" style="font-size:11.5px" title="${esc(JSON.stringify(rl))}">头限流: ${esc(txt)}</div>`;
+    }
+    if (a.account_id) {
+      return `<div class="muted" style="font-size:11.5px">未同步 (点「额度」)</div>`;
+    }
+    return `<div class="muted" style="font-size:11.5px" title="手动授权的外部 Plus/Pro 号无 Team-RT 主库 AT，无法查 wham 5h/7d 窗口，按实际调用统计">手动号 (按调用)</div>`;
+  }
+
+  function syncPoolBatchBar() {
+    const validIds = new Set(state.accounts.map((a) => a.id));
+    for (const id of Array.from(state.selectedPoolIds)) {
+      if (!validIds.has(id)) state.selectedPoolIds.delete(id);
+    }
+    const cnt = state.selectedPoolIds.size;
+    const bar = $("poolBatchBar");
+    bar.classList.toggle("hidden", cnt === 0);
+    $("poolBatchCount").textContent = `已勾选 ${cnt} 个账号`;
+    const allBox = $("selectAllPoolAccounts");
+    if (allBox) {
+      allBox.checked = state.accounts.length > 0 && cnt === state.accounts.length;
+      allBox.indeterminate = cnt > 0 && cnt < state.accounts.length;
+    }
   }
 
   function renderAccounts() {
@@ -181,46 +351,49 @@
     pgSel.value = curPg;
 
     if (!state.accounts.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">号池为空。请切换到「SIWC 授权 & OSS 开关」页接入首个账号。</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="pool-empty">号池为空。请切换到「SIWC 授权 & OSS 开关」页接入首个账号。</td></tr>`;
+      syncPoolBatchBar();
       return;
     }
 
     tbody.innerHTML = state.accounts
       .map((a) => {
-        const modelsTip = (a.listed_models || []).join(", ");
+        const checked = state.selectedPoolIds.has(a.id) ? "checked" : "";
         const errBlock = a.last_error
-          ? `<div class="pool-err-hint" title="${esc(a.last_error)}">${esc(a.last_error_code ? `[${a.last_error_code}] ` : "")}${esc(a.last_error.slice(0, 90))}</div>`
+          ? `<div class="pool-err-hint" title="${esc(a.last_error)}">${esc(a.last_error_code ? `[${a.last_error_code}] ` : "")}${esc(a.last_error.slice(0, 80))}</div>`
           : "";
         const coolLine = a.cooldown_until ? `<div class="muted mono" style="font-size:11px">冷却至 ${fmtTime(a.cooldown_until)}</div>` : "";
+        const canReauth = a.account_id && (a.status === "reauth_required" || a.status === "ineligible");
         return `<tr>
+          <td><input type="checkbox" data-pool-check="${a.id}" ${checked} /></td>
           <td>
             <div style="font-weight:600">${esc(a.label || a.siwc_email || `#${a.id}`)}</div>
             <div class="muted mono" style="font-size:11.5px">${esc(a.siwc_email || "-")}${a.workspace_name ? ` · ${esc(a.workspace_name)}` : ""}${a.account_id ? ` · 主库#${a.account_id}` : ""}</div>
             <div class="muted mono" style="font-size:11px">cid: ${esc((a.client_id || "").slice(0, 18))}...</div>
           </td>
           <td>${statusBadgeHtml(a.status)}${coolLine}${errBlock}</td>
+          <td>${renderQuotaCell(a)}</td>
           <td>
             <div><span class="pool-badge pool-badge-cyan">${esc(a.group_name)}</span></div>
             <div class="muted mono" style="font-size:11.5px;margin-top:4px">权${a.weight} · 优${a.priority} · 并发 ${a.inflight}/${a.max_concurrency}</div>
             <div class="muted" style="font-size:11px">${a.use_proxy ? "代理隔离 ON" : "直连 OFF"}</div>
           </td>
           <td>
-            <div class="mono" title="${esc(modelsTip)}">${a.models_count} 个模型 (${(a.listed_models || []).length} list)</div>
+            <button type="button" class="pool-model-link mono" data-acc-act="models" data-id="${a.id}" title="点击查看完整模型能力矩阵">${a.models_count} 个模型 (${(a.listed_models || []).length} list)</button>
             <div class="muted mono" style="font-size:11.5px;margin-top:3px">${a.last_probe_model ? `${esc(a.last_probe_model)} · ${a.last_probe_latency_ms || 0}ms` : "未探活"}</div>
             <div class="muted" style="font-size:11px">${fmtTime(a.last_probe_at)}</div>
           </td>
-          <td class="mono">
-            <div>${a.total_requests} 次 <span class="muted">(错 ${a.total_errors})</span></div>
-            <div class="muted" style="font-size:11.5px">${fmtNum(a.total_input_tokens)} in / ${fmtNum(a.total_output_tokens)} out</div>
-          </td>
           <td class="mono" style="font-size:12px">
-            <div>${fmtTime(a.at_expires_at)}</div>
-            <div class="muted" style="font-size:11px">${a.has_refresh_token ? "含 RT" : "无 RT"}</div>
+            <div>${a.total_requests} 次 <span class="muted">(错 ${a.total_errors})</span></div>
+            <div class="muted" style="font-size:11px">${fmtNum(a.total_input_tokens)}/${fmtNum(a.total_output_tokens)} tok</div>
+            <div class="muted" style="font-size:11px">AT: ${fmtTime(a.at_expires_at)}</div>
           </td>
           <td class="text-right">
             <div class="pool-row-actions">
               <button type="button" class="btn btn-xs btn-secondary" data-acc-act="probe" data-id="${a.id}">探活</button>
+              ${a.account_id ? `<button type="button" class="btn btn-xs btn-ghost" data-acc-act="quota" data-id="${a.id}">额度</button>` : ""}
               <button type="button" class="btn btn-xs btn-ghost" data-acc-act="refresh" data-id="${a.id}">刷AT</button>
+              ${canReauth ? `<button type="button" class="btn btn-xs btn-primary" data-acc-act="reauth" data-id="${a.id}">重登</button>` : ""}
               ${a.status === "cooling" || a.status === "ineligible" ? `<button type="button" class="btn btn-xs btn-ghost" data-acc-act="reset" data-id="${a.id}">清状态</button>` : ""}
               <button type="button" class="btn btn-xs btn-ghost" data-acc-act="edit" data-id="${a.id}">编辑</button>
               <button type="button" class="btn btn-xs btn-danger" data-acc-act="delete" data-id="${a.id}">删除</button>
@@ -229,26 +402,40 @@
         </tr>`;
       })
       .join("");
+    syncPoolBatchBar();
   }
 
   function renderBrowserJob(statusObj) {
     const card = $("browserJobCard");
+    const liveTitle = $("taskLiveTitle");
+    const liveBadge = $("taskLiveBadge");
+    const liveDot = $("taskLiveDot");
+    const liveBanner = $("taskLiveHumanBanner");
+    const liveLogs = $("taskActiveLogs");
+    const cancelBtn = $("btnTaskCancelActive");
+
     if (!statusObj || !statusObj.job) {
       card.classList.add("hidden");
-      stopJobPolling();
+      liveTitle.textContent = "当前原生 CloakBrowser 执行器：空闲";
+      liveBadge.className = "pool-badge pool-badge-disabled";
+      liveBadge.textContent = "idle";
+      liveDot.className = "pool-job-dot idle";
+      liveBanner.classList.add("hidden");
+      liveLogs.classList.add("hidden");
+      cancelBtn.disabled = true;
       return;
     }
     const job = statusObj.job;
+    const kindLabel = job.kind === "oss_enable" ? "自动开启 OSS 开关" : "原生 CloakBrowser SIWC 授权";
+    const titleStr = `${kindLabel} · ${job.email || `#${job.account_id}`}${job.workspace_name ? ` (${job.workspace_name})` : ""}`;
+    const badgeCls = `pool-badge pool-badge-${job.status === "succeeded" ? "ready" : job.status}`;
+
+    // Mini banner on Onboard tab
     card.classList.remove("hidden");
     card.classList.toggle("needs-human", job.status === "needs_human");
-
-    const kindLabel = job.kind === "oss_enable" ? "自动开启 OSS 开关" : "原生 CloakBrowser SIWC 授权";
-    $("browserJobTitle").textContent = `${kindLabel} · ${job.email || `#${job.account_id}`}${job.workspace_name ? ` (${job.workspace_name})` : ""}`;
-
-    const badge = $("browserJobStatusBadge");
-    badge.className = `pool-badge pool-badge-${job.status === "succeeded" ? "ready" : job.status}`;
-    badge.textContent = job.status;
-
+    $("browserJobTitle").textContent = titleStr;
+    $("browserJobStatusBadge").className = badgeCls;
+    $("browserJobStatusBadge").textContent = job.status;
     const banner = $("browserJobHumanBanner");
     if (job.status === "needs_human" && job.needs_human_reason) {
       banner.classList.remove("hidden");
@@ -259,67 +446,126 @@
     } else {
       banner.classList.add("hidden");
     }
-
     $("browserJobLogs").textContent = (job.logs || []).join("\n");
     $("browserJobLogs").scrollTop = $("browserJobLogs").scrollHeight;
     $("btnCancelBrowserJob").disabled = !statusObj.active;
 
-    if (statusObj.active) {
-      startJobPolling();
+    // Live monitor on Tasks tab
+    liveTitle.textContent = titleStr;
+    liveBadge.className = badgeCls;
+    liveBadge.textContent = job.status;
+    liveDot.className = `pool-job-dot ${job.status === "needs_human" ? "amber" : statusObj.active ? "" : "idle"}`;
+    if (job.status === "needs_human" && job.needs_human_reason) {
+      liveBanner.classList.remove("hidden");
+      liveBanner.textContent = `⚠ 需要人工接管：${job.needs_human_reason}（可点击右上角「展开内嵌 noVNC」直接操作）`;
+    } else if (job.status === "failed" && job.error) {
+      liveBanner.classList.remove("hidden");
+      liveBanner.textContent = `✕ 任务失败：${job.error}`;
     } else {
-      stopJobPolling();
+      liveBanner.classList.add("hidden");
     }
+    const logTxt = (job.logs || []).join("\n");
+    if (logTxt) {
+      liveLogs.classList.remove("hidden");
+      liveLogs.textContent = logTxt;
+      liveLogs.scrollTop = liveLogs.scrollHeight;
+    } else {
+      liveLogs.classList.add("hidden");
+    }
+    cancelBtn.disabled = !statusObj.active;
   }
 
-  function startJobPolling() {
-    if (state.jobPollTimer) return;
-    state.jobPollTimer = setInterval(async () => {
+  function startPolling() {
+    if (state.pollTimer) return;
+    state.pollTimer = setInterval(async () => {
       try {
-        const res = await api("/api/pool/browser-job");
-        renderBrowserJob(res);
-        if (!res.active) {
-          stopJobPolling();
-          await Promise.all([loadOverview(), loadAccounts()]);
-          if (res.job && res.job.status === "succeeded") {
-            toast("原生 CloakBrowser 任务已完成 ✅");
-          }
+        const [ov, tRes] = await Promise.all([api("/api/pool/overview"), fetchTasksRaw()]);
+        const prevActive = state.overview && state.overview.tasks ? state.overview.tasks.active_total : 0;
+        state.overview = ov;
+        renderOverview();
+        state.tasks = tRes.items || [];
+        state.taskCounts = tRes.counts || {};
+        renderTasks();
+        const curActive = (ov.tasks && ov.tasks.active_total) || 0;
+        const jobActive = Boolean(ov.browser_job && ov.browser_job.active);
+        if (prevActive > curActive) {
+          await Promise.all([loadAccounts(), loadEligibleAccounts().catch(() => {})]);
+        }
+        if (curActive === 0 && !jobActive) {
+          stopPolling();
         }
       } catch {
-        stopJobPolling();
+        stopPolling();
       }
     }, 2500);
   }
 
-  function stopJobPolling() {
-    if (state.jobPollTimer) {
-      clearInterval(state.jobPollTimer);
-      state.jobPollTimer = null;
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
     }
+  }
+
+  function syncEligibleBatchBar() {
+    const validIds = new Set(state.eligible.map((a) => a.id));
+    for (const id of Array.from(state.selectedEligibleIds)) {
+      if (!validIds.has(id)) state.selectedEligibleIds.delete(id);
+    }
+    const cnt = state.selectedEligibleIds.size;
+    $("eligibleSelectedCount").textContent = `全选 (已选 ${cnt})`;
+    const allBox = $("selectAllEligible");
+    if (allBox) {
+      allBox.checked = state.eligible.length > 0 && cnt === state.eligible.length;
+      allBox.indeterminate = cnt > 0 && cnt < state.eligible.length;
+    }
+  }
+
+  function getSelectedWorkspaceForEligible(accId) {
+    const sel = document.querySelector(`select[data-el-ws-select="${accId}"]`);
+    if (sel) return sel.value || null;
+    const item = state.eligible.find((x) => x.id === Number(accId));
+    return item ? item.default_workspace || null : null;
   }
 
   function renderEligibleAccounts() {
     const host = $("eligibleAccountsList");
     if (!state.eligible.length) {
       host.innerHTML = `<div class="pool-empty">未匹配到 Team-RT 账号</div>`;
+      syncEligibleBatchBar();
       return;
     }
     host.innerHTML = state.eligible
       .map((a) => {
         const wsList = [...(a.owned_teams || []), ...(a.member_teams || [])];
         const firstTeam = (a.owned_teams && a.owned_teams[0]) || null;
-        const wsChips = wsList
-          .slice(0, 3)
-          .map((t) => `<span class="pool-badge pool-badge-disabled">${esc(t.name)}</span>`)
-          .join("");
+        const ossEnabled = wsList.some((t) => t.siwc_oss_enabled === true);
+        const wsOpts = a.workspace_options || [];
+        const wsControl =
+          wsOpts.length > 1
+            ? `<select class="pool-select-xs" data-el-ws-select="${a.id}" title="选择目标工作区">${wsOpts
+                .map((w) => `<option value="${esc(w)}">${esc(w)}</option>`)
+                .join("")}</select>`
+            : wsOpts.length === 1
+            ? `<span class="pool-badge pool-badge-disabled">${esc(wsOpts[0])}</span>`
+            : "";
         const inPoolBadge = a.in_pool ? `<span class="pool-badge pool-badge-ready">已在池</span>` : "";
+        const ossBadge = ossEnabled ? `<span class="pool-badge pool-badge-cyan">OSS ✅</span>` : "";
+        const checked = state.selectedEligibleIds.has(a.id) ? "checked" : "";
         return `<div class="pool-eligible-row">
-          <div class="pool-eligible-meta">
-            <div class="pool-eligible-email">#${a.id} ${esc(a.email)} ${inPoolBadge}</div>
-            <div class="pool-eligible-sub">
-              <span>${a.role === "owner" ? "母号" : "子号"}</span>
-              <span>${a.has_password ? "有密码" : "无密码"}</span>
-              <span>${a.has_totp ? "有2FA" : "无2FA"}</span>
-              ${wsChips}
+          <div class="pool-eligible-left">
+            <input type="checkbox" data-el-check="${a.id}" ${checked} />
+            <div class="pool-eligible-meta">
+              <div class="pool-eligible-email">
+                <span>#${a.id} ${esc(a.email)}</span>
+                ${inPoolBadge}${ossBadge}
+              </div>
+              <div class="pool-eligible-sub">
+                <span>${a.role === "owner" ? "母号" : "子号"}</span>
+                <span>${a.has_password ? "有密码" : "无密码"}</span>
+                <span>${a.has_totp ? "有2FA" : "无2FA"}</span>
+                ${wsControl}
+              </div>
             </div>
           </div>
           <div class="pool-eligible-actions">
@@ -328,9 +574,64 @@
                 ? `<button type="button" class="btn btn-xs btn-secondary" data-el-act="oss" data-acc-id="${a.id}" data-team-id="${firstTeam ? firstTeam.team_id : ""}">⚡ 开OSS</button>`
                 : ""
             }
-            <button type="button" class="btn btn-xs btn-primary" data-el-act="siwc" data-acc-id="${a.id}" data-ws="${esc(a.default_workspace || "")}">🔑 自动入池</button>
+            <button type="button" class="btn btn-xs btn-primary" data-el-act="siwc" data-acc-id="${a.id}">🔑 入池</button>
+            ${
+              a.role === "owner"
+                ? `<button type="button" class="btn btn-xs btn-ghost" data-el-act="both" data-acc-id="${a.id}" data-team-id="${firstTeam ? firstTeam.team_id : ""}" title="先开 OSS 开关，再自动 SIWC 授权并探活入池">🚀 一条龙</button>`
+                : ""
+            }
           </div>
         </div>`;
+      })
+      .join("");
+    syncEligibleBatchBar();
+  }
+
+  function taskTypeBadge(tt) {
+    const map = {
+      oss_enable: ["⚡ 开 OSS", "pool-badge-cyan"],
+      siwc_auth: ["🔑 SIWC 授权", "pool-badge-ready"],
+      oss_and_siwc: ["🚀 OSS+入池", "pool-badge-cooling"],
+    };
+    const [label, cls] = map[tt] || [tt, "pool-badge-disabled"];
+    return `<span class="pool-badge ${cls}">${esc(label)}</span>`;
+  }
+
+  function renderTasks() {
+    const c = state.taskCounts || {};
+    $("taskCountsSummary").textContent = `排队 ${c.queued || 0} · 运行 ${c.running || 0} · 待人工 ${c.needs_human || 0} · 成功 ${c.succeeded || 0} · 失败 ${c.failed || 0}`;
+
+    const tbody = $("siwcTasksTbody");
+    if (!state.tasks.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">暂无队列任务，请在「SIWC 授权 & OSS 开关」勾选账号加入队列。</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = state.tasks
+      .map((t) => {
+        const canCancel = t.status === "queued" || t.status === "running" || t.status === "needs_human";
+        const canRetry = t.status === "failed" || t.status === "cancelled";
+        const summary = t.result_summary || t.message || "-";
+        return `<tr>
+          <td class="mono">#${t.id}</td>
+          <td>${taskTypeBadge(t.task_type)}</td>
+          <td>
+            <div style="font-weight:600">#${t.account_id} ${esc(t.email)}</div>
+            <div class="muted mono" style="font-size:11.5px">${esc(t.workspace_name || "默认空间")} · 组:${esc(t.group_name || "default")}</div>
+          </td>
+          <td>${statusBadgeHtml(t.status)}</td>
+          <td style="font-size:12px;max-width:300px;word-break:break-word">${esc(summary)}</td>
+          <td class="mono muted" style="font-size:11.5px">
+            <div>建: ${fmtTime(t.created_at)}</div>
+            ${t.finished_at ? `<div>完: ${fmtTime(t.finished_at)}</div>` : t.started_at ? `<div>始: ${fmtTime(t.started_at)}</div>` : ""}
+          </td>
+          <td class="text-right">
+            <div class="pool-row-actions">
+              <button type="button" class="btn btn-xs btn-ghost" data-task-act="logs" data-id="${t.id}">日志(${(t.logs || []).length})</button>
+              ${canRetry ? `<button type="button" class="btn btn-xs btn-secondary" data-task-act="retry" data-id="${t.id}">重试</button>` : ""}
+              ${canCancel ? `<button type="button" class="btn btn-xs btn-danger" data-task-act="cancel" data-id="${t.id}">取消</button>` : ""}
+            </div>
+          </td>
+        </tr>`;
       })
       .join("");
   }
@@ -366,6 +667,7 @@
           </td>
           <td class="text-right">
             <div class="pool-row-actions">
+              <button type="button" class="btn btn-xs btn-ghost" data-key-act="edit" data-id="${k.id}">编辑</button>
               <button type="button" class="btn btn-xs btn-secondary" data-key-act="toggle" data-id="${k.id}" data-enabled="${k.enabled ? "1" : "0"}">${k.enabled ? "停用" : "启用"}</button>
               <button type="button" class="btn btn-xs btn-danger" data-key-act="delete" data-id="${k.id}">删除</button>
             </div>
@@ -412,6 +714,20 @@
     renderAccounts();
   }
 
+  async function fetchTasksRaw() {
+    const params = new URLSearchParams({ limit: "120" });
+    if ($("taskStatusFilter").value) params.set("status", $("taskStatusFilter").value);
+    return api(`/api/pool/tasks?${params.toString()}`);
+  }
+
+  async function loadTasks() {
+    const res = await fetchTasksRaw();
+    state.tasks = res.items || [];
+    state.taskCounts = res.counts || {};
+    renderTasks();
+    if (res.browser_job) renderBrowserJob(res.browser_job);
+  }
+
   async function loadKeys() {
     state.keys = await api("/api/pool/keys");
     renderKeys();
@@ -425,7 +741,7 @@
   }
 
   async function loadEligibleAccounts() {
-    const params = new URLSearchParams({ limit: "60" });
+    const params = new URLSearchParams({ limit: "80" });
     if ($("eligibleSearchInput").value.trim()) params.set("search", $("eligibleSearchInput").value.trim());
     if ($("eligibleRoleFilter").value) params.set("role", $("eligibleRoleFilter").value);
     const res = await api(`/api/pool/eligible-team-accounts?${params.toString()}`);
@@ -434,9 +750,10 @@
   }
 
   async function refreshAll() {
-    await Promise.all([loadOverview(), loadAccounts(), loadKeys(), loadLogs()]);
+    await Promise.all([loadOverview(), loadAccounts(), loadTasks(), loadKeys(), loadLogs()]);
   }
 
+  // Modals
   function openEditModal(poolId) {
     const a = state.accounts.find((x) => x.id === Number(poolId));
     if (!a) return;
@@ -453,12 +770,253 @@
     $("editPoolModal").classList.remove("hidden");
   }
 
+  function openEditKeyModal(keyId) {
+    const k = state.keys.find((x) => x.id === Number(keyId));
+    if (!k) return;
+    $("editKeyId").value = String(k.id);
+    $("editKeyModalTitle").textContent = `编辑 API Key #${k.id} (${k.key_prefix})`;
+    $("editKeyName").value = k.name || "";
+    $("editKeyGroup").value = k.group_name || "";
+    $("editKeyStrategy").value = k.strategy || "least_inflight";
+    $("editKeySticky").value = String(k.sticky_ttl_seconds ?? 600);
+    $("editKeyRpm").value = String(k.rpm_limit ?? 0);
+    $("editKeyUseProxy").checked = Boolean(k.use_account_proxy);
+    $("editKeyEnabled").checked = Boolean(k.enabled);
+    const aliases = k.model_aliases && Object.keys(k.model_aliases).length ? JSON.stringify(k.model_aliases, null, 2) : "";
+    $("editKeyAliases").value = aliases;
+    $("editKeyModal").classList.remove("hidden");
+  }
+
+  function openModelsModal(poolId) {
+    const a = state.accounts.find((x) => x.id === Number(poolId));
+    if (!a) return;
+    $("modelsModalTitle").textContent = `#${a.id} ${a.label || a.siwc_email} 支持模型矩阵 (${a.models_count} 个)`;
+    const models = a.models || [];
+    const tbody = $("modelsModalTbody");
+    if (!models.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="pool-empty">尚未同步模型，请点击「探活」同步。</td></tr>`;
+    } else {
+      tbody.innerHTML = models
+        .map((m) => `<tr>
+          <td class="mono" style="font-weight:600">${esc(m.slug)}</td>
+          <td>${esc(m.display_name || m.slug)}</td>
+          <td><span class="pool-badge ${m.visibility === "list" ? "pool-badge-ready" : "pool-badge-disabled"}">${esc(m.visibility || "list")}</span></td>
+          <td class="mono">${fmtCtx(m.context_window)}</td>
+          <td class="mono" style="font-size:12px">${esc((m.input_modalities || ["text"]).join(", "))}</td>
+          <td class="mono" style="font-size:11.5px">${esc((m.supported_reasoning_levels || []).join(", ") || "-")}</td>
+        </tr>`)
+        .join("");
+    }
+    $("modelsModal").classList.remove("hidden");
+  }
+
+  function openTaskLogsModal(taskId) {
+    const t = state.tasks.find((x) => x.id === Number(taskId));
+    if (!t) return;
+    $("taskLogsModalTitle").textContent = `任务 #${t.id} 日志 · ${t.email} (${t.status})`;
+    $("taskLogsModalPre").textContent = (t.logs && t.logs.length) ? t.logs.join("\n") : (t.message || "(暂无日志)");
+    $("taskLogsModal").classList.remove("hidden");
+  }
+
+  function toggleInlineNoVnc(forceExpand = null) {
+    const wrap = $("inlineNoVncWrap");
+    const frame = $("inlineNoVncFrame");
+    const btn = $("btnToggleInlineNoVnc");
+    state.noVncExpanded = forceExpand !== null ? forceExpand : !state.noVncExpanded;
+    if (state.noVncExpanded) {
+      if (!frame.src || frame.src === "about:blank") {
+        frame.src = "/novnc/vnc.html?autoconnect=true&resize=scale";
+      }
+      wrap.classList.remove("hidden");
+      btn.textContent = "🖥 收起内嵌 noVNC";
+    } else {
+      wrap.classList.add("hidden");
+      frame.src = "about:blank";
+      btn.textContent = "🖥 展开内嵌 noVNC";
+    }
+  }
+
+  async function enqueueBatchTasks(taskType, items) {
+    if (!items.length) {
+      toast("请先勾选至少一个账号", "err");
+      return;
+    }
+    const res = await api("/api/pool/tasks/enqueue", {
+      method: "POST",
+      body: JSON.stringify({ task_type: taskType, items }),
+    });
+    const note = `已入队 ${res.enqueued} 条${res.deduped ? `（去重跳过 ${res.deduped} 条）` : ""}${res.errors && res.errors.length ? ` · 失败 ${res.errors.length} 条` : ""}`;
+    toast(note, res.enqueued > 0 || res.deduped > 0 ? "ok" : "err");
+    await Promise.all([loadOverview(), loadTasks()]);
+    startPolling();
+  }
+
+  async function runPoolBatchAction(action, extra = {}) {
+    const ids = Array.from(state.selectedPoolIds);
+    if (action !== "clean_ineligible" && !ids.length) {
+      toast("请先勾选号池账号", "err");
+      return;
+    }
+    const res = await api("/api/pool/accounts/batch", {
+      method: "POST",
+      body: JSON.stringify({ action, pool_account_ids: ids.length ? ids : null, ...extra }),
+    });
+    toast(`批量操作 ${action} 完成：影响 ${res.affected} 个账号${res.revoked ? `（吊销 ${res.revoked} 个 RT）` : ""}`);
+    if (action === "delete" || action === "clean_ineligible") {
+      state.selectedPoolIds.clear();
+    }
+    await Promise.all([loadOverview(), loadAccounts()]);
+  }
+
+  async function runPlaygroundStream() {
+    const model = $("pgModelInput").value.trim();
+    const prompt = $("pgPromptInput").value.trim();
+    if (!model || !prompt) {
+      toast("请填写模型与测试提示词", "err");
+      return;
+    }
+    const bodyObj = {
+      model,
+      prompt,
+      api_mode: $("pgApiModeSelect").value || "responses",
+      system_prompt: $("pgSystemInput").value.trim() || null,
+      reasoning_effort: $("pgEffortSelect").value || null,
+      group_name: $("pgGroupInput").value.trim(),
+      pool_account_id: $("pgAccountSelect").value ? Number($("pgAccountSelect").value) : null,
+    };
+
+    const useStream = $("pgStreamCheck").checked;
+    const btn = $("btnRunPlayground");
+    const stopBtn = $("btnStopPlayground");
+    const outBox = $("pgOutputBox");
+    const rDetails = $("pgReasoningDetails");
+    const rBox = $("pgReasoningBox");
+
+    btn.disabled = true;
+    btn.textContent = "请求中...";
+    outBox.classList.remove("hidden");
+    outBox.textContent = "";
+    rDetails.classList.add("hidden");
+    rBox.textContent = "";
+
+    if (!useStream) {
+      $("pgMetaLine").textContent = "正在通过 SIWC 号池请求（非流式）...";
+      try {
+        const res = await api("/api/pool/playground", { method: "POST", body: JSON.stringify(bodyObj) });
+        $("pgMetaLine").textContent = `命中: #${res.pool_account_id} ${res.pool_label} | ${res.latency_ms}ms | ${res.input_tokens} in / ${res.output_tokens} out | 重试 ${res.failover_attempts} 次`;
+        outBox.textContent = res.reply || "(空响应)";
+        await Promise.all([loadOverview(), loadLogs(), loadAccounts()]);
+      } catch (e) {
+        $("pgMetaLine").textContent = `失败: ${e.message}`;
+        outBox.textContent = e.message;
+        toast(e.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "▶ 发送测试请求";
+      }
+      return;
+    }
+
+    // Real-time SSE stream
+    const ac = new AbortController();
+    state.pgAbortController = ac;
+    stopBtn.classList.remove("hidden");
+    $("pgMetaLine").textContent = "正在建立 SIWC 实时流式连接...";
+
+    try {
+      const res = await fetch("/api/pool/playground/stream", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj),
+        signal: ac.signal,
+      });
+      if (res.status === 401) {
+        $("poolAdminGate").classList.remove("hidden");
+        throw new Error("需要管理员密码登录");
+      }
+      if (!res.ok) {
+        const errTxt = await res.text();
+        let detail = errTxt;
+        try {
+          const j = JSON.parse(errTxt);
+          detail = j.detail || errTxt;
+        } catch {}
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      let curEvent = "message";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, "");
+          if (!line) {
+            curEvent = "message";
+            continue;
+          }
+          if (line.startsWith("event:")) {
+            curEvent = line.slice(6).trim();
+            continue;
+          }
+          if (!line.startsWith("data:")) continue;
+          const payloadStr = line.slice(5).trim();
+          if (!payloadStr) continue;
+          let ev = null;
+          try {
+            ev = JSON.parse(payloadStr);
+          } catch {
+            continue;
+          }
+          if (curEvent === "meta") {
+            $("pgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.model} (${ev.api_mode}) | 流式输出中...`;
+          } else if (curEvent === "delta") {
+            outBox.textContent += ev.text || "";
+            outBox.scrollTop = outBox.scrollHeight;
+          } else if (curEvent === "reasoning") {
+            rDetails.classList.remove("hidden");
+            rBox.textContent += ev.text || "";
+          } else if (curEvent === "done") {
+            $("pgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.latency_ms}ms | ${ev.input_tokens} in / ${ev.output_tokens} out | 重试 ${ev.failover_attempts} 次`;
+          } else if (curEvent === "error") {
+            $("pgMetaLine").textContent = `错误: [${ev.code}] ${ev.message}`;
+            toast(ev.message || "流式调用错误", "err");
+          }
+        }
+      }
+      if (!outBox.textContent) outBox.textContent = "(流结束，无文本内容)";
+      await Promise.all([loadOverview(), loadLogs(), loadAccounts()]);
+    } catch (e) {
+      if (e.name === "AbortError") {
+        $("pgMetaLine").textContent = "已手动停止流式输出";
+      } else {
+        $("pgMetaLine").textContent = `失败: ${e.message}`;
+        outBox.textContent = e.message;
+        toast(e.message, "err");
+      }
+    } finally {
+      state.pgAbortController = null;
+      stopBtn.classList.add("hidden");
+      btn.disabled = false;
+      btn.textContent = "▶ 发送测试请求";
+    }
+  }
+
   function bindEvents() {
     document.querySelectorAll(".pool-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
+    $("kpiTasksCard").addEventListener("click", () => switchTab("tasks"));
     $("btnJumpOnboard").addEventListener("click", () => switchTab("onboard"));
+    $("btnJumpTasksFromJob").addEventListener("click", () => switchTab("tasks"));
     $("btnRefreshPoolAll").addEventListener("click", () => refreshAll().then(() => toast("已刷新")).catch((e) => toast(e.message, "err")));
     $("btnCopyBaseUrl").addEventListener("click", () => copyText(`${window.location.origin}/v1`, "网关 Base URL"));
 
@@ -470,6 +1028,23 @@
     });
     $("accGroupFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
     $("accStatusFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
+
+    // Bulk toolbar buttons
+    $("btnSyncQuotaAll").addEventListener("click", async () => {
+      const btn = $("btnSyncQuotaAll");
+      btn.disabled = true;
+      btn.textContent = "刷新额度中...";
+      try {
+        const r = await api("/api/pool/accounts/sync-quota-all", { method: "POST", body: JSON.stringify({}) });
+        toast(`批量额度同步完成：成功 ${r.succeeded} / 总计 ${r.total}`);
+        await Promise.all([loadOverview(), loadAccounts()]);
+      } catch (e) {
+        toast(e.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "📊 批量刷新额度";
+      }
+    });
 
     $("btnProbeAllPool").addEventListener("click", async () => {
       const btn = $("btnProbeAllPool");
@@ -487,6 +1062,72 @@
       }
     });
 
+    $("btnQuickCleanIneligible").addEventListener("click", async () => {
+      if (!confirm("确定清理所有状态为「无资格 (ineligible)」的号池账号并吊销其 RT？")) return;
+      try {
+        await runPoolBatchAction("clean_ineligible", { revoke: true });
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    // Pool multi-select checkboxes
+    $("selectAllPoolAccounts").addEventListener("change", (ev) => {
+      if (ev.target.checked) {
+        state.accounts.forEach((a) => state.selectedPoolIds.add(a.id));
+      } else {
+        state.selectedPoolIds.clear();
+      }
+      renderAccounts();
+    });
+
+    $("poolAccountsTbody").addEventListener("change", (ev) => {
+      const box = ev.target.closest("input[data-pool-check]");
+      if (!box) return;
+      const id = Number(box.dataset.poolCheck);
+      if (box.checked) state.selectedPoolIds.add(id);
+      else state.selectedPoolIds.delete(id);
+      syncPoolBatchBar();
+    });
+
+    $("btnBatchSetGroup").addEventListener("click", () => {
+      const g = $("batchGroupInput").value.trim() || "default";
+      runPoolBatchAction("set_group", { group_name: g }).catch((e) => toast(e.message, "err"));
+    });
+    $("btnBatchQuota").addEventListener("click", async () => {
+      const ids = Array.from(state.selectedPoolIds);
+      if (!ids.length) return;
+      try {
+        const r = await api("/api/pool/accounts/sync-quota-all", { method: "POST", body: JSON.stringify({ pool_account_ids: ids }) });
+        toast(`已刷额度：成功 ${r.succeeded}/${r.total}`);
+        await Promise.all([loadOverview(), loadAccounts()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+    $("btnBatchProbe").addEventListener("click", async () => {
+      const ids = Array.from(state.selectedPoolIds);
+      if (!ids.length) return;
+      try {
+        const r = await api("/api/pool/accounts/probe-all", { method: "POST", body: JSON.stringify({ pool_account_ids: ids }) });
+        toast(`批量探活：成功 ${r.succeeded}/${r.total}`);
+        await Promise.all([loadOverview(), loadAccounts()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+    $("btnBatchEnable").addEventListener("click", () => runPoolBatchAction("enable").catch((e) => toast(e.message, "err")));
+    $("btnBatchDisable").addEventListener("click", () => runPoolBatchAction("disable").catch((e) => toast(e.message, "err")));
+    $("btnBatchReset").addEventListener("click", () => runPoolBatchAction("reset_cooldown").catch((e) => toast(e.message, "err")));
+    $("btnBatchDelete").addEventListener("click", () => {
+      if (!confirm(`确定吊销 RT 并移除已勾选的 ${state.selectedPoolIds.size} 个号池账号？`)) return;
+      runPoolBatchAction("delete", { revoke: true }).catch((e) => toast(e.message, "err"));
+    });
+    $("btnBatchClear").addEventListener("click", () => {
+      state.selectedPoolIds.clear();
+      renderAccounts();
+    });
+
     // Pool account row actions
     $("poolAccountsTbody").addEventListener("click", async (ev) => {
       const btn = ev.target.closest("button[data-acc-act]");
@@ -497,10 +1138,28 @@
         openEditModal(id);
         return;
       }
+      if (act === "models") {
+        openModelsModal(id);
+        return;
+      }
+      if (act === "reauth") {
+        const acc = state.accounts.find((x) => x.id === id);
+        if (!acc || !acc.account_id) return;
+        try {
+          await enqueueBatchTasks("siwc_auth", [
+            { account_id: acc.account_id, workspace_name: acc.workspace_name, group_name: acc.group_name, label: acc.label },
+          ]);
+          switchTab("tasks");
+        } catch (e) {
+          toast(e.message, "err");
+        }
+        return;
+      }
       if (act === "delete") {
         if (!confirm(`确定从 SIWC 号池移除 #${id} 并吊销其 Refresh Token？`)) return;
         try {
           await api(`/api/pool/accounts/${id}?revoke=true`, { method: "DELETE" });
+          state.selectedPoolIds.delete(id);
           toast(`已吊销并移除 #${id}`);
           await Promise.all([loadOverview(), loadAccounts()]);
         } catch (e) {
@@ -517,6 +1176,13 @@
           } else {
             toast(`#${id} 探活未通过：${r.status} (${r.error_code || r.error})`, "err");
           }
+        } else if (act === "quota") {
+          const r = await api(`/api/pool/accounts/${id}/sync-quota`, { method: "POST" });
+          if (r.ok) {
+            toast(`#${id} 额度已更新：5h 已用 ${r.primary_used_pct ?? "-"}% / 7d 已用 ${r.secondary_used_pct ?? "-"}%`);
+          } else {
+            toast(`#${id} 无法同步额度：${r.reason || "未知原因"}`, "err");
+          }
         } else if (act === "refresh") {
           await api(`/api/pool/accounts/${id}/refresh`, { method: "POST" });
           toast(`#${id} SIWC AT 已刷新`);
@@ -532,7 +1198,7 @@
       }
     });
 
-    // Edit modal
+    // Edit Pool Modal
     const closeEdit = () => $("editPoolModal").classList.add("hidden");
     $("btnCloseEditModal").addEventListener("click", closeEdit);
     $("btnCancelEditModal").addEventListener("click", closeEdit);
@@ -561,38 +1227,111 @@
       }
     });
 
-    // Eligible Team-RT accounts
+    // Edit Key Modal
+    const closeEditKey = () => $("editKeyModal").classList.add("hidden");
+    $("btnCloseEditKeyModal").addEventListener("click", closeEditKey);
+    $("btnCancelEditKeyModal").addEventListener("click", closeEditKey);
+    $("editKeyForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const id = Number($("editKeyId").value);
+      let aliases = {};
+      const rawA = $("editKeyAliases").value.trim();
+      if (rawA) {
+        try {
+          aliases = JSON.parse(rawA);
+        } catch {
+          toast("模型别名映射必须是合法 JSON 对象", "err");
+          return;
+        }
+      }
+      try {
+        await api(`/api/pool/keys/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name: $("editKeyName").value.trim(),
+            group_name: $("editKeyGroup").value.trim(),
+            strategy: $("editKeyStrategy").value,
+            sticky_ttl_seconds: Number($("editKeySticky").value || 0),
+            rpm_limit: Number($("editKeyRpm").value || 0),
+            use_account_proxy: $("editKeyUseProxy").checked,
+            enabled: $("editKeyEnabled").checked,
+            model_aliases: aliases,
+          }),
+        });
+        closeEditKey();
+        toast("API Key 已更新");
+        await Promise.all([loadOverview(), loadKeys()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    // Models & Task Logs Modals
+    const closeModels = () => $("modelsModal").classList.add("hidden");
+    $("btnCloseModelsModal").addEventListener("click", closeModels);
+    $("btnCloseModelsModalFooter").addEventListener("click", closeModels);
+    const closeTaskLogs = () => $("taskLogsModal").classList.add("hidden");
+    $("btnCloseTaskLogsModal").addEventListener("click", closeTaskLogs);
+    $("btnCloseTaskLogsModalFooter").addEventListener("click", closeTaskLogs);
+
+    // Eligible Team-RT accounts + batch enqueue
     $("btnSearchEligible").addEventListener("click", () => loadEligibleAccounts().catch((e) => toast(e.message, "err")));
     $("eligibleSearchInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") loadEligibleAccounts().catch(() => {});
     });
     $("eligibleRoleFilter").addEventListener("change", () => loadEligibleAccounts().catch(() => {}));
 
+    $("selectAllEligible").addEventListener("change", (ev) => {
+      if (ev.target.checked) state.eligible.forEach((a) => state.selectedEligibleIds.add(a.id));
+      else state.selectedEligibleIds.clear();
+      renderEligibleAccounts();
+    });
+
+    $("eligibleAccountsList").addEventListener("change", (ev) => {
+      const box = ev.target.closest("input[data-el-check]");
+      if (!box) return;
+      const id = Number(box.dataset.elCheck);
+      if (box.checked) state.selectedEligibleIds.add(id);
+      else state.selectedEligibleIds.delete(id);
+      syncEligibleBatchBar();
+    });
+
+    const buildSelectedEligibleItems = () => {
+      const group = $("autoDefaultGroup").value.trim() || "default";
+      return Array.from(state.selectedEligibleIds).map((accId) => {
+        const a = state.eligible.find((x) => x.id === accId);
+        const firstTeam = a && a.owned_teams && a.owned_teams[0];
+        return {
+          account_id: accId,
+          team_id: firstTeam ? firstTeam.team_id : null,
+          workspace_name: getSelectedWorkspaceForEligible(accId),
+          group_name: group,
+        };
+      });
+    };
+
+    $("btnBatchEnqueueOss").addEventListener("click", () =>
+      enqueueBatchTasks("oss_enable", buildSelectedEligibleItems()).catch((e) => toast(e.message, "err"))
+    );
+    $("btnBatchEnqueueSiwc").addEventListener("click", () =>
+      enqueueBatchTasks("siwc_auth", buildSelectedEligibleItems()).catch((e) => toast(e.message, "err"))
+    );
+    $("btnBatchEnqueueBoth").addEventListener("click", () =>
+      enqueueBatchTasks("oss_and_siwc", buildSelectedEligibleItems()).catch((e) => toast(e.message, "err"))
+    );
+
     $("eligibleAccountsList").addEventListener("click", async (ev) => {
       const btn = ev.target.closest("button[data-el-act]");
       if (!btn) return;
       const act = btn.dataset.elAct;
       const accId = Number(btn.dataset.accId);
+      const teamId = btn.dataset.teamId ? Number(btn.dataset.teamId) : null;
+      const ws = getSelectedWorkspaceForEligible(accId);
+      const group = $("autoDefaultGroup").value.trim() || "default";
       btn.disabled = true;
       try {
-        if (act === "oss") {
-          const teamId = btn.dataset.teamId ? Number(btn.dataset.teamId) : null;
-          const res = await api("/api/pool/oss/enable", {
-            method: "POST",
-            body: JSON.stringify({ account_id: accId, team_id: teamId }),
-          });
-          renderBrowserJob(res);
-          toast("已启动原生 CloakBrowser 自动开启 OSS 开关");
-        } else if (act === "siwc") {
-          const ws = btn.dataset.ws || null;
-          const group = $("autoDefaultGroup").value.trim() || "default";
-          const res = await api("/api/pool/oauth/auto/start", {
-            method: "POST",
-            body: JSON.stringify({ account_id: accId, workspace_name: ws, group_name: group }),
-          });
-          renderBrowserJob(res);
-          toast("已启动原生 CloakBrowser 自动 SIWC 授权");
-        }
+        const ttype = act === "oss" ? "oss_enable" : act === "both" ? "oss_and_siwc" : "siwc_auth";
+        await enqueueBatchTasks(ttype, [{ account_id: accId, team_id: teamId, workspace_name: ws, group_name: group }]);
       } catch (e) {
         toast(e.message, "err");
       } finally {
@@ -600,13 +1339,69 @@
       }
     });
 
-    $("btnCancelBrowserJob").addEventListener("click", async () => {
+    // Browser job & Tasks tab controls
+    const cancelActiveJob = async () => {
       try {
         const res = await api("/api/pool/browser-job/cancel", { method: "POST" });
         renderBrowserJob(res);
-        toast("已取消浏览器任务");
+        toast("已取消当前浏览器任务");
+        await Promise.all([loadOverview(), loadTasks()]);
       } catch (e) {
         toast(e.message, "err");
+      }
+    };
+    $("btnCancelBrowserJob").addEventListener("click", cancelActiveJob);
+    $("btnTaskCancelActive").addEventListener("click", cancelActiveJob);
+    $("btnToggleInlineNoVnc").addEventListener("click", () => toggleInlineNoVnc());
+
+    $("taskStatusFilter").addEventListener("change", () => loadTasks().catch(() => {}));
+    $("btnRefreshTasks").addEventListener("click", () => loadTasks().then(() => toast("任务队列已刷新")).catch((e) => toast(e.message, "err")));
+
+    $("btnCancelQueuedTasks").addEventListener("click", async () => {
+      if (!confirm("确定取消所有正在排队的任务？")) return;
+      try {
+        const r = await api("/api/pool/tasks/cancel-queued", { method: "POST" });
+        toast(`已取消 ${r.cancelled} 条排队任务`);
+        await Promise.all([loadOverview(), loadTasks()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    $("btnClearFinishedTasks").addEventListener("click", async () => {
+      try {
+        const r = await api("/api/pool/tasks/finished", { method: "DELETE" });
+        toast(`已清理 ${r.deleted} 条已结束任务记录`);
+        await Promise.all([loadOverview(), loadTasks()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    $("siwcTasksTbody").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("button[data-task-act]");
+      if (!btn) return;
+      const act = btn.dataset.taskAct;
+      const id = Number(btn.dataset.id);
+      if (act === "logs") {
+        openTaskLogsModal(id);
+        return;
+      }
+      btn.disabled = true;
+      try {
+        if (act === "cancel") {
+          await api(`/api/pool/tasks/${id}/cancel`, { method: "POST" });
+          toast(`任务 #${id} 已取消`);
+        } else if (act === "retry") {
+          await api(`/api/pool/tasks/${id}/retry`, { method: "POST" });
+          toast(`任务 #${id} 已重新加入队列`);
+          startPolling();
+        }
+        await Promise.all([loadOverview(), loadTasks()]);
+      } catch (e) {
+        toast(e.message, "err");
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -672,7 +1467,18 @@
       }
     });
 
-    // API Keys
+    // API Keys & Snippet Tabs
+    document.querySelectorAll(".pool-snip-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.snip;
+        document.querySelectorAll(".pool-snip-tab").forEach((b) => b.classList.toggle("active", b === btn));
+        ["chat", "responses", "python"].forEach((k) => {
+          const pane = $(`snipPane-${k}`);
+          if (pane) pane.classList.toggle("hidden", k !== target);
+        });
+      });
+    });
+
     $("createKeyForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       let aliases = {};
@@ -722,6 +1528,10 @@
       if (!btn) return;
       const act = btn.dataset.keyAct;
       const id = Number(btn.dataset.id);
+      if (act === "edit") {
+        openEditKeyModal(id);
+        return;
+      }
       try {
         if (act === "toggle") {
           const curEnabled = btn.dataset.enabled === "1";
@@ -738,43 +1548,18 @@
       }
     });
 
-    // Playground & logs
-    $("btnRunPlayground").addEventListener("click", async () => {
-      const model = $("pgModelInput").value.trim();
-      const prompt = $("pgPromptInput").value.trim();
-      if (!model || !prompt) {
-        toast("请填写模型与测试提示词", "err");
-        return;
-      }
-      const btn = $("btnRunPlayground");
-      btn.disabled = true;
-      btn.textContent = "请求中...";
-      $("pgMetaLine").textContent = "正在通过 SIWC 号池请求 OpenAI /v1/responses...";
-      try {
-        const res = await api("/api/pool/playground", {
-          method: "POST",
-          body: JSON.stringify({
-            model,
-            prompt,
-            system_prompt: $("pgSystemInput").value.trim() || null,
-            reasoning_effort: $("pgEffortSelect").value || null,
-            group_name: $("pgGroupInput").value.trim(),
-            pool_account_id: $("pgAccountSelect").value ? Number($("pgAccountSelect").value) : null,
-          }),
-        });
-        $("pgMetaLine").textContent = `命中: #${res.pool_account_id} ${res.pool_label} | ${res.latency_ms}ms | ${res.input_tokens} in / ${res.output_tokens} out | 重试 ${res.failover_attempts} 次`;
-        $("pgOutputBox").textContent = res.reply || "(空响应)";
-        $("pgOutputBox").classList.remove("hidden");
-        await Promise.all([loadOverview(), loadLogs(), loadAccounts()]);
-      } catch (e) {
-        $("pgMetaLine").textContent = `失败: ${e.message}`;
-        $("pgOutputBox").textContent = e.message;
-        $("pgOutputBox").classList.remove("hidden");
-        toast(e.message, "err");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "▶ 发送测试请求";
-      }
+    // Playground & Catalog & Logs
+    $("btnRunPlayground").addEventListener("click", () => runPlaygroundStream());
+    $("btnStopPlayground").addEventListener("click", () => {
+      if (state.pgAbortController) state.pgAbortController.abort();
+    });
+
+    $("poolModelsCatalogTbody").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-use-model]");
+      if (!btn) return;
+      $("pgModelInput").value = btn.dataset.useModel;
+      toast(`已填入测试模型：${btn.dataset.useModel}`);
+      window.scrollTo({ top: 0, behavior: "smooth" });
     });
 
     $("logStatusFilter").addEventListener("change", () => loadLogs().catch(() => {}));
@@ -808,19 +1593,18 @@
 
   async function init() {
     bindEvents();
-    renderSnippets();
     try {
-      const auth = await fetch("/api/auth/status", { credentials: "same-origin" }).then((r) => r.json());
-      if (auth.build_info && auth.build_info.label) {
-        $("poolVersionPill").textContent = auth.build_info.label;
+      const v = await fetch("/api/version").then((r) => (r.ok ? r.json() : null));
+      if (v && v.version) {
+        $("poolVersionPill").textContent = `v${v.version} · #${v.build || ""}`;
       }
-      if (auth.protected && !auth.authenticated) {
-        $("poolAdminGate").classList.remove("hidden");
-        return;
-      }
+    } catch {}
+    try {
       await refreshAll();
     } catch (e) {
-      toast(`初始化失败: ${e.message}`, "err");
+      if (!String(e.message || "").includes("管理员密码")) {
+        toast(e.message || "初始化加载失败", "err");
+      }
     }
   }
 

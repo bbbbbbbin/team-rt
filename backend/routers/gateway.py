@@ -198,6 +198,7 @@ async def gateway_responses(
                     failover_attempts=stream_handle.failover_attempts,
                     error_code=err_code,
                     error_message=err_msg,
+                    ratelimit_headers=stream_handle.ratelimit_headers,
                 )
 
         return StreamingResponse(
@@ -258,6 +259,7 @@ async def gateway_responses(
         input_tokens=agg["input_tokens"],
         output_tokens=agg["output_tokens"],
         failover_attempts=stream_handle.failover_attempts,
+        ratelimit_headers=stream_handle.ratelimit_headers,
     )
     return JSONResponse(
         content=resp_obj,
@@ -453,6 +455,7 @@ async def gateway_chat_completions(
                     failover_attempts=stream_handle.failover_attempts,
                     error_code=err_code,
                     error_message=err_msg,
+                    ratelimit_headers=stream_handle.ratelimit_headers,
                 )
 
         return StreamingResponse(
@@ -505,6 +508,7 @@ async def gateway_chat_completions(
         input_tokens=agg["input_tokens"],
         output_tokens=agg["output_tokens"],
         failover_attempts=stream_handle.failover_attempts,
+        ratelimit_headers=stream_handle.ratelimit_headers,
     )
     return JSONResponse(
         content=chat_json,

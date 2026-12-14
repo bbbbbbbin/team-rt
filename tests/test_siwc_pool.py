@@ -264,3 +264,263 @@ def test_siwc_manual_oauth_probe_ineligible_and_gateway_failover(test_client, mo
     assert del_c.status_code == 200
     assert del_c.json()["revoked"] is True
     assert revoked_calls == ["oaiapp_owner_b"]
+
+
+def test_siwc_quota_sync_and_auto_cooldown(test_client, monkeypatch: pytest.MonkeyPatch):
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import Account, SiwcPoolAccount, Team
+
+    crypto = get_crypto()
+    db = SessionLocal()
+    try:
+        acc = Account(
+            email="quota_owner@example.com",
+            role="owner",
+            access_token_enc=crypto.encrypt("chatgpt_at_dummy"),
+            chatgpt_account_id="ws_quota_123",
+        )
+        db.add(acc)
+        db.commit()
+        db.refresh(acc)
+
+        team = Team(
+            account_id="ws_quota_123",
+            name="TeamQuota1",
+            owner_account_id=acc.id,
+            seats_in_use=1,
+            seats_entitled=5,
+            siwc_oss_enabled=True,
+        )
+        db.add(team)
+        pool_acc = SiwcPoolAccount(
+            account_id=acc.id,
+            label="Quota Owner",
+            siwc_email=acc.email,
+            workspace_name="TeamQuota1",
+            workspace_id="ws_quota_123",
+            group_name="qgrp",
+            client_id="oaiapp_quota_1",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt(acc.email, client_id="oaiapp_quota_1")),
+            refresh_token_enc=crypto.encrypt("rt_quota_1"),
+            use_proxy=False,
+            status="ready",
+        )
+        db.add(pool_acc)
+        db.commit()
+        db.refresh(pool_acc)
+        pid = pool_acc.id
+    finally:
+        db.close()
+
+    future_reset = utcnow() + timedelta(hours=3)
+    state_box = {"primary": 35, "secondary": 20, "limited": False}
+
+    def fake_wham(**kwargs):
+        assert kwargs["chatgpt_access_token"] == "chatgpt_at_dummy"
+        assert kwargs["workspace_id"] == "ws_quota_123"
+        return {
+            "primary_used_pct": state_box["primary"],
+            "primary_reset_at": future_reset,
+            "secondary_used_pct": state_box["secondary"],
+            "secondary_reset_at": future_reset + timedelta(days=4),
+            "limit_reached": state_box["limited"],
+            "workspace_id": "ws_quota_123",
+        }
+
+    monkeypatch.setattr(siwc_service, "fetch_wham_usage_sync", fake_wham)
+
+    # 1. Normal quota sync
+    r1 = test_client.post(f"/api/pool/accounts/{pid}/sync-quota")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["ok"] is True
+    assert d1["primary_used_pct"] == 35
+    assert d1["secondary_used_pct"] == 20
+    assert d1["account"]["status"] == "ready"
+    assert d1["account"]["quota_source"] == "wham"
+
+    ov = test_client.get("/api/pool/overview").json()
+    assert ov["quota"]["synced_count"] >= 1
+    assert ov["quota"]["avg_primary_remaining_pct"] == 65.0
+    assert ov["quota"]["avg_secondary_remaining_pct"] == 80.0
+
+    # 2. 100% / limit_reached -> auto-cooldown until reset_at
+    state_box.update({"primary": 100, "secondary": 50, "limited": True})
+    r2 = test_client.post(f"/api/pool/accounts/{pid}/sync-quota")
+    assert r2.status_code == 200
+    assert r2.json()["account"]["status"] == "cooling"
+    assert r2.json()["account"]["last_error_code"] == "quota_limit_reached"
+    assert r2.json()["account"]["quota_limit_reached"] is True
+
+    # 3. Quota resets -> batch sync auto-recovers account back to ready
+    state_box.update({"primary": 10, "secondary": 15, "limited": False})
+    rb = test_client.post("/api/pool/accounts/sync-quota-all", json={"pool_account_ids": [pid]})
+    assert rb.status_code == 200
+    assert rb.json()["succeeded"] == 1
+    accs = {a["id"]: a for a in test_client.get("/api/pool/accounts").json()}
+    assert accs[pid]["status"] == "ready"
+    assert accs[pid]["quota_primary_used_pct"] == 10
+
+
+def test_siwc_task_queue_crud_and_dedup(test_client, monkeypatch: pytest.MonkeyPatch):
+    from backend.database import SessionLocal
+    from backend.models import Account, Team
+
+    # Keep queue worker paused so enqueued tasks remain inspectable without launching a browser
+    monkeypatch.setattr(siwc_service.siwc_task_queue, "wake", lambda: None)
+
+    db = SessionLocal()
+    try:
+        a1 = Account(email="tq_owner@example.com", role="owner")
+        a2 = Account(email="tq_member@example.com", role="member")
+        db.add_all([a1, a2])
+        db.commit()
+        db.refresh(a1)
+        db.refresh(a2)
+        t1 = Team(account_id="ws_tq_1", name="TeamTQ1", owner_account_id=a1.id, siwc_oss_enabled=False)
+        db.add(t1)
+        db.commit()
+        db.refresh(t1)
+        id1, id2, tid1 = a1.id, a2.id, t1.id
+    finally:
+        db.close()
+
+    # Batch enqueue 2 tasks
+    enq = test_client.post(
+        "/api/pool/tasks/enqueue",
+        json={
+            "task_type": "oss_and_siwc",
+            "items": [
+                {"account_id": id1, "team_id": tid1, "workspace_name": "TeamTQ1", "group_name": "vip"},
+                {"account_id": id2, "workspace_name": "TeamTQ1", "group_name": "vip"},
+            ],
+        },
+    )
+    assert enq.status_code == 200
+    assert enq.json()["enqueued"] == 2
+    assert enq.json()["deduped"] == 0
+    task_ids = [t["id"] for t in enq.json()["tasks"]]
+
+    # Duplicate enqueue deduplicates cleanly
+    dup = test_client.post(
+        "/api/pool/tasks/enqueue",
+        json={"task_type": "oss_and_siwc", "items": [{"account_id": id1, "workspace_name": "TeamTQ1"}]},
+    )
+    assert dup.status_code == 200
+    assert dup.json()["enqueued"] == 0
+    assert dup.json()["deduped"] == 1
+
+    # Single legacy endpoints also enqueue cleanly without 409
+    r_oss = test_client.post("/api/pool/oss/enable", json={"account_id": id1, "team_id": tid1})
+    assert r_oss.status_code == 200
+    assert r_oss.json()["ok"] is True
+
+    r_auto = test_client.post("/api/pool/oauth/auto/start", json={"account_id": id2, "workspace_name": "TeamTQ1"})
+    assert r_auto.status_code == 200
+    assert r_auto.json()["ok"] is True
+
+    # List, cancel, retry, cancel-queued, clear finished
+    lst = test_client.get("/api/pool/tasks").json()
+    assert lst["counts"]["queued"] >= 4
+
+    c1 = test_client.post(f"/api/pool/tasks/{task_ids[0]}/cancel")
+    assert c1.status_code == 200
+    assert c1.json()["task"]["status"] == "cancelled"
+
+    rt1 = test_client.post(f"/api/pool/tasks/{task_ids[0]}/retry")
+    assert rt1.status_code == 200
+    assert rt1.json()["task"]["status"] == "queued"
+
+    cq = test_client.post("/api/pool/tasks/cancel-queued")
+    assert cq.status_code == 200
+    assert cq.json()["cancelled"] >= 4
+
+    clr = test_client.delete("/api/pool/tasks/finished")
+    assert clr.status_code == 200
+    assert clr.json()["deleted"] >= 4
+
+
+def test_siwc_pool_batch_ops_and_streaming_playground(test_client, monkeypatch: pytest.MonkeyPatch):
+    from backend.crypto import get_crypto
+    from backend.database import SessionLocal
+    from backend.models import SiwcPoolAccount
+
+    gateway_service.scheduler_state.reset()
+    crypto = get_crypto()
+    db = SessionLocal()
+    try:
+        p1 = SiwcPoolAccount(
+            label="Batch Ready",
+            siwc_email="b1@example.com",
+            group_name="g1",
+            client_id="oaiapp_b1",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("b1@example.com", client_id="oaiapp_b1")),
+            refresh_token_enc=crypto.encrypt("rt_b1"),
+            use_proxy=False,
+            status="ready",
+        )
+        p2 = SiwcPoolAccount(
+            label="Batch Ineligible",
+            siwc_email="b2@example.com",
+            group_name="g1",
+            client_id="oaiapp_b2",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("b2@example.com", client_id="oaiapp_b2")),
+            refresh_token_enc=crypto.encrypt("rt_b2"),
+            use_proxy=False,
+            status="ineligible",
+        )
+        db.add_all([p1, p2])
+        db.commit()
+        db.refresh(p1)
+        db.refresh(p2)
+        id1, id2 = p1.id, p2.id
+    finally:
+        db.close()
+
+    # Batch set_group, disable, enable
+    r_grp = test_client.post("/api/pool/accounts/batch", json={"action": "set_group", "pool_account_ids": [id1], "group_name": "vip"})
+    assert r_grp.status_code == 200 and r_grp.json()["affected"] == 1
+
+    r_dis = test_client.post("/api/pool/accounts/batch", json={"action": "disable", "pool_account_ids": [id1]})
+    assert r_dis.status_code == 200
+    r_en = test_client.post("/api/pool/accounts/batch", json={"action": "enable", "pool_account_ids": [id1]})
+    assert r_en.status_code == 200
+
+    # Batch clean_ineligible with revoke mocked
+    revoked: list[str] = []
+    monkeypatch.setattr(pool_router, "revoke_siwc_token_sync", lambda **kw: (revoked.append(kw["client_id"]), True)[1])
+    r_clean = test_client.post("/api/pool/accounts/batch", json={"action": "clean_ineligible", "revoke": True})
+    assert r_clean.status_code == 200
+    assert r_clean.json()["affected"] >= 1
+    assert "oaiapp_b2" in revoked
+
+    # Streaming SSE Playground + upstream ratelimit header capture
+    async def fake_open_stream(*, access_token, payload, proxy_url="", impersonate="chrome131"):
+        async def _gen():
+            yield 'event: response.reasoning_summary_text.delta'
+            yield 'data: {"type":"response.reasoning_summary_text.delta","delta":"thinking..."}'
+            yield 'event: response.output_text.delta'
+            yield 'data: {"type":"response.output_text.delta","delta":"Stream OK!"}'
+            yield 'event: response.completed'
+            yield 'data: {"type":"response.completed","response":{"id":"resp_pg_1","status":"completed","usage":{"input_tokens":7,"output_tokens":3}}}'
+
+        return 200, {"x-ratelimit-remaining-requests": "99", "x-ratelimit-limit-requests": "100"}, _gen(), None
+
+    monkeypatch.setattr(gateway_service, "_open_upstream_responses_stream", fake_open_stream)
+    sse = test_client.post(
+        "/api/pool/playground/stream",
+        json={"model": "gpt-6.2-sol", "prompt": "Hello", "api_mode": "responses", "pool_account_id": id1},
+    )
+    assert sse.status_code == 200
+    assert "event: meta" in sse.text
+    assert "event: reasoning" in sse.text
+    assert "Stream OK!" in sse.text
+    assert "event: done" in sse.text
+
+    # Verify captured x-ratelimit-* header persisted onto pool account
+    accs = {a["id"]: a for a in test_client.get("/api/pool/accounts").json()}
+    assert accs[id1]["group_name"] == "vip"
+    assert accs[id1]["upstream_ratelimit"].get("x-ratelimit-remaining-requests") == "99"
+

@@ -17,7 +17,7 @@ from backend.routers import accounts, auth, exports, gateway, login_tasks, novnc
 from backend.services.login_worker import login_queue
 from backend.services.profile_service import profile_browser_manager
 from backend.services.scheduler import refresh_scheduler
-from backend.services.siwc_service import siwc_browser_manager
+from backend.services.siwc_service import siwc_browser_manager, siwc_task_queue
 from backend.version import get_build_info
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -34,11 +34,13 @@ logging.basicConfig(
 async def lifespan(_app: FastAPI):
     init_db()
     login_queue.start()
+    siwc_task_queue.start()
     refresh_scheduler.start()
     try:
         yield
     finally:
         refresh_scheduler.stop()
+        await siwc_task_queue.stop()
         await login_queue.stop()
         await siwc_browser_manager.cancel_active()
         await profile_browser_manager.close_active()

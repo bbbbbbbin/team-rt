@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from backend.config import get_settings
 from backend.crypto import dt_to_iso, generate_totp, get_crypto, utcnow
 from backend.database import SessionLocal
-from backend.models import Account, BrowserProfile, LoginTask, SiwcPoolAccount, Team
+from backend.models import Account, BrowserProfile, LoginTask, SiwcPoolAccount, SiwcTask, Team, TeamMember
 from backend.services.browser_engine import cloak_spawn_args, ensure_cloak_binary, use_cloak_browser
 from backend.services.profile_service import (
     SLIM_BROWSER_ARGS,
@@ -53,6 +53,7 @@ SIWC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 SIWC_REVOKE_URL = "https://auth.openai.com/api/accounts/oauth/revoke"
 SIWC_MODELS_URL = "https://api.openai.com/v1/models"
 SIWC_RESPONSES_URL = "https://api.openai.com/v1/responses"
+CHATGPT_WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 SIWC_RESOURCE = "https://api.openai.com/v1"
 SIWC_SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 SIWC_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
@@ -483,6 +484,213 @@ def probe_siwc_responses_sync(
         "reply": "".join(reply_chunks).strip()[:120],
         "input_tokens": int(usage.get("input_tokens") or 0),
         "output_tokens": int(usage.get("output_tokens") or 0),
+        "ratelimit_headers": extract_ratelimit_headers(dict(resp.headers)),
+    }
+
+
+def extract_ratelimit_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    """Capture any upstream OpenAI rate-limit / quota / usage response headers."""
+    if not headers:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in headers.items():
+        kl = str(k).lower()
+        if any(tok in kl for tok in ("ratelimit", "quota", "usage", "retry-after", "x-codex", "chatgpt-")):
+            out[kl] = str(v)
+    return out
+
+
+def fetch_wham_usage_sync(
+    *,
+    chatgpt_access_token: str,
+    workspace_id: str | None = None,
+    proxy_url: str = "",
+    impersonate: str = "chrome131",
+) -> dict[str, Any]:
+    """Fetch 5h primary & 7d secondary ChatGPT plan usage windows from /backend-api/wham/usage."""
+    proxies = normalize_proxy_for_curl(proxy_url)
+    hdrs = {
+        "Authorization": f"Bearer {chatgpt_access_token}",
+        "Accept": "application/json",
+    }
+    if workspace_id and workspace_id.strip():
+        hdrs["ChatGPT-Account-Id"] = workspace_id.strip()
+    try:
+        resp = curl_requests.get(
+            CHATGPT_WHAM_USAGE_URL,
+            headers=hdrs,
+            proxies=proxies,
+            impersonate=impersonate or "chrome131",
+            timeout=25,
+        )
+    except Exception as exc:
+        raise SiwcUpstreamError(f"拉取额度 wham/usage 网络失败: {exc}", status_code=502, category="retryable") from exc
+    if resp.status_code != 200:
+        raise classify_siwc_error(resp.status_code, resp.text, resp.headers.get("retry-after"))
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise SiwcUpstreamError("wham/usage 返回格式异常", status_code=502, category="retryable")
+    rl = data.get("rate_limit") or {}
+    pw = rl.get("primary_window") or {}
+    sw = rl.get("secondary_window") or {}
+    return {
+        "allowed": bool(rl.get("allowed", True)),
+        "limit_reached": bool(rl.get("limit_reached", False)),
+        "primary_used_pct": int(pw["used_percent"]) if pw.get("used_percent") is not None else None,
+        "primary_reset_at": _epoch_to_naive_utc(pw.get("reset_at")),
+        "secondary_used_pct": int(sw["used_percent"]) if sw.get("used_percent") is not None else None,
+        "secondary_reset_at": _epoch_to_naive_utc(sw.get("reset_at")),
+        "plan_type": data.get("plan_type"),
+        "workspace_id": data.get("account_id") or workspace_id,
+    }
+
+
+def resolve_pool_workspace_id(db: Session, pool_acc: SiwcPoolAccount) -> str | None:
+    if pool_acc.workspace_id and pool_acc.workspace_id.strip():
+        return pool_acc.workspace_id.strip()
+    if pool_acc.workspace_name:
+        t = db.query(Team).filter(Team.name == pool_acc.workspace_name).first()
+        if t and t.account_id:
+            return t.account_id
+    if pool_acc.account_id:
+        own = db.query(Team).filter(Team.owner_account_id == pool_acc.account_id).first()
+        if own and own.account_id:
+            return own.account_id
+        linked = db.get(Account, pool_acc.account_id)
+        if linked and linked.chatgpt_account_id:
+            return linked.chatgpt_account_id
+    return None
+
+
+async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str, Any]:
+    """Refresh 5h/7d ChatGPT plan quota windows for a SIWC pool account via linked ChatGPT AT."""
+    pool_acc = db.get(SiwcPoolAccount, pool_account_id)
+    if pool_acc is None:
+        return {"ok": False, "reason": "not_found"}
+
+    ws_id = resolve_pool_workspace_id(db, pool_acc)
+    if ws_id and not pool_acc.workspace_id:
+        pool_acc.workspace_id = ws_id
+
+    if not pool_acc.account_id:
+        return {
+            "ok": False,
+            "supported": False,
+            "reason": "独立手动接入账号未关联主库 ChatGPT Token，仅展示网关实时消费与上游限流头",
+        }
+
+    linked = db.get(Account, pool_acc.account_id)
+    if linked is None:
+        return {"ok": False, "supported": False, "reason": "关联的主库账号已不存在"}
+
+    crypto = get_crypto()
+    now = utcnow()
+    chatgpt_at = crypto.decrypt(linked.access_token_enc) if linked.access_token_enc else None
+    if (not chatgpt_at or (linked.at_expires_at and linked.at_expires_at <= now + timedelta(minutes=2))) and (
+        linked.refresh_token_enc or linked.session_token_enc
+    ):
+        try:
+            from backend.services.token_service import refresh_account_token
+
+            await refresh_account_token(db, linked.id, prefer="auto", force=False)
+            db.refresh(linked)
+            chatgpt_at = crypto.decrypt(linked.access_token_enc) if linked.access_token_enc else None
+        except Exception as exc:
+            logger.debug("sync_pool_account_quota refresh linked acc=%s failed: %s", linked.id, exc)
+
+    if not chatgpt_at:
+        return {"ok": False, "supported": False, "reason": "关联主库账号暂无有效 ChatGPT AT（需先在主控台获取/刷新 AT）"}
+
+    runtime = get_runtime_settings(db)
+    use_px = pool_acc.use_proxy
+    ov, hint, reg = resolve_pool_account_proxy_context(db, pool_acc) if use_px else (None, "", None)
+
+    try:
+        if use_px:
+            async with open_runtime_proxy(runtime, account_proxy_url=ov, account_hint=hint, region_override=reg) as (proxy_url, _):
+                qdata = await asyncio.to_thread(
+                    fetch_wham_usage_sync,
+                    chatgpt_access_token=chatgpt_at,
+                    workspace_id=ws_id,
+                    proxy_url=proxy_url or "",
+                    impersonate=runtime.default_impersonate or "chrome131",
+                )
+        else:
+            qdata = await asyncio.to_thread(
+                fetch_wham_usage_sync,
+                chatgpt_access_token=chatgpt_at,
+                workspace_id=ws_id,
+                proxy_url="",
+                impersonate=runtime.default_impersonate or "chrome131",
+            )
+    except SiwcUpstreamError as exc:
+        # One fallback attempt if linked AT was revoked but linked account still has RT/ST
+        if exc.category == "reauth" and (linked.refresh_token_enc or linked.session_token_enc):
+            try:
+                from backend.services.token_service import refresh_account_token
+
+                await refresh_account_token(db, linked.id, prefer="auto", force=True)
+                db.refresh(linked)
+                new_at = crypto.decrypt(linked.access_token_enc) if linked.access_token_enc else None
+                if new_at:
+                    async with open_runtime_proxy(runtime, account_proxy_url=ov, account_hint=hint, region_override=reg) as (proxy_url, _):
+                        qdata = await asyncio.to_thread(
+                            fetch_wham_usage_sync,
+                            chatgpt_access_token=new_at,
+                            workspace_id=ws_id,
+                            proxy_url=(proxy_url or "") if use_px else "",
+                            impersonate=runtime.default_impersonate or "chrome131",
+                        )
+                else:
+                    return {"ok": False, "reason": str(exc)}
+            except Exception as exc2:
+                return {"ok": False, "reason": str(exc2)}
+        else:
+            return {"ok": False, "reason": str(exc)}
+
+    now = utcnow()
+    pool_acc = db.get(SiwcPoolAccount, pool_account_id)
+    if pool_acc is None:
+        return {"ok": False, "reason": "not_found"}
+
+    if qdata.get("workspace_id"):
+        pool_acc.workspace_id = str(qdata["workspace_id"])
+    pool_acc.quota_primary_used_pct = qdata["primary_used_pct"]
+    pool_acc.quota_primary_reset_at = qdata["primary_reset_at"]
+    pool_acc.quota_secondary_used_pct = qdata["secondary_used_pct"]
+    pool_acc.quota_secondary_reset_at = qdata["secondary_reset_at"]
+    limit_reached = bool(
+        qdata["limit_reached"]
+        or (qdata["primary_used_pct"] is not None and qdata["primary_used_pct"] >= 100)
+        or (qdata["secondary_used_pct"] is not None and qdata["secondary_used_pct"] >= 100)
+    )
+    pool_acc.quota_limit_reached = limit_reached
+    pool_acc.quota_source = "wham"
+    pool_acc.quota_synced_at = now
+
+    if limit_reached and pool_acc.status == "ready":
+        reset_target = qdata["primary_reset_at"] or qdata["secondary_reset_at"] or (now + timedelta(minutes=30))
+        if reset_target > now:
+            pool_acc.status = "cooling"
+            pool_acc.cooldown_until = reset_target
+            pool_acc.last_error_code = "quota_limit_reached"
+            pool_acc.last_error = "5h/7d 套餐额度窗口已满，自动冷却至重置时间"
+    elif (not limit_reached) and pool_acc.status == "cooling" and pool_acc.last_error_code == "quota_limit_reached":
+        pool_acc.status = "ready"
+        pool_acc.cooldown_until = None
+        pool_acc.last_error_code = None
+        pool_acc.last_error = None
+
+    pool_acc.updated_at = now
+    db.commit()
+    return {
+        "ok": True,
+        "pool_account_id": pool_account_id,
+        "primary_used_pct": pool_acc.quota_primary_used_pct,
+        "primary_reset_at": dt_to_iso(pool_acc.quota_primary_reset_at),
+        "secondary_used_pct": pool_acc.quota_secondary_used_pct,
+        "secondary_reset_at": dt_to_iso(pool_acc.quota_secondary_reset_at),
+        "limit_reached": pool_acc.quota_limit_reached,
     }
 
 
@@ -762,6 +970,8 @@ async def probe_pool_account(
         pool_acc.last_probe_at = now
         pool_acc.last_probe_model = probe["model"]
         pool_acc.last_probe_latency_ms = probe["latency_ms"]
+        if probe.get("ratelimit_headers"):
+            pool_acc.upstream_ratelimit_json = json.dumps(probe["ratelimit_headers"], ensure_ascii=False)
         pool_acc.consecutive_errors = 0
         pool_acc.last_error = None
         pool_acc.last_error_code = None
@@ -771,6 +981,13 @@ async def probe_pool_account(
         pool_acc.updated_at = now
         db.commit()
 
+    # Best-effort quota sync after probe succeeds
+    quota_res: dict[str, Any] | None = None
+    try:
+        quota_res = await sync_pool_account_quota(db, pool_account_id)
+    except Exception:
+        quota_res = None
+
     return {
         "ok": True,
         "pool_account_id": pool_account_id,
@@ -779,6 +996,7 @@ async def probe_pool_account(
         "probe_model": probe["model"],
         "latency_ms": probe["latency_ms"],
         "reply": probe["reply"],
+        "quota": quota_res,
     }
 
 
@@ -789,6 +1007,7 @@ def upsert_siwc_pool_account(
     issued_client_id: str,
     account_id: int | None = None,
     workspace_name: str | None = None,
+    workspace_id: str | None = None,
     group_name: str = "default",
     label: str | None = None,
     ext_agent_host_id: str | None = None,
@@ -850,6 +1069,12 @@ def upsert_siwc_pool_account(
             existing.ext_agent_host_id = ext_agent_host_id.strip()
 
     apply_siwc_token_bundle(existing, token_data, issued_client_id=issued_client_id)
+    if workspace_id and workspace_id.strip():
+        existing.workspace_id = workspace_id.strip()
+    elif not existing.workspace_id:
+        ws_resolved = resolve_pool_workspace_id(db, existing)
+        if ws_resolved:
+            existing.workspace_id = ws_resolved
     existing.last_error = None
     existing.last_error_code = None
     existing.cooldown_until = None
@@ -1346,6 +1571,16 @@ class SiwcBrowserJobManager:
                     self._state["status"] = "succeeded"
                     self._state["needs_human_reason"] = None
                     self._state["result"] = {"oss_enabled": True, "workspace_name": team_name}
+                    # Persist Team.siwc_oss_enabled flag
+                    target_team = (
+                        db.query(Team).filter(Team.account_id == ws_id).first()
+                        if ws_id
+                        else (db.query(Team).filter(Team.owner_account_id == account_id).first())
+                    )
+                    if target_team is not None:
+                        target_team.siwc_oss_enabled = True
+                        target_team.siwc_oss_updated_at = utcnow()
+                        db.commit()
                     write_log(db, "system", f"SIWC: 已为 {team_name or acc.email} 开启 External access → OSS 开关", target=acc.email)
                 else:
                     self._state["status"] = "failed"
@@ -1601,3 +1836,348 @@ class SiwcBrowserJobManager:
 
 
 siwc_browser_manager = SiwcBrowserJobManager()
+
+
+# ---------------------------------------------------------------------------
+# Persistent Sequential SIWC / OSS Task Queue (SQLite-backed `siwc_tasks`)
+# ---------------------------------------------------------------------------
+
+class SiwcTaskQueue:
+    """Background sequential worker for batch native-CloakBrowser OSS & SIWC tasks."""
+
+    def __init__(self) -> None:
+        self._worker_task: asyncio.Task[Any] | None = None
+        self._wake_event: asyncio.Event | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._current_task_id: int | None = None
+
+    def start(self) -> None:
+        if self._worker_task is not None and not self._worker_task.done():
+            return
+        self._recover_interrupted_tasks()
+        self._wake_event = asyncio.Event()
+        self._stop_event = asyncio.Event()
+        self._worker_task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._wake_event is not None:
+            self._wake_event.set()
+        await siwc_browser_manager.cancel_active()
+        if self._worker_task is not None and not self._worker_task.done():
+            self._worker_task.cancel()
+            try:
+                await asyncio.wait_for(self._worker_task, timeout=6)
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._worker_task = None
+        self._current_task_id = None
+
+    def wake(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    @staticmethod
+    def _recover_interrupted_tasks() -> None:
+        db = SessionLocal()
+        try:
+            stale = db.query(SiwcTask).filter(SiwcTask.status.in_(["running", "needs_human"])).all()
+            now = utcnow()
+            for t in stale:
+                t.status = "failed"
+                t.message = "服务重启中断，可点击重试继续"
+                t.finished_at = now
+                t.updated_at = now
+            if stale:
+                db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+
+    def enqueue(
+        self,
+        db: Session,
+        *,
+        account_id: int,
+        task_type: str = "siwc_auth",
+        team_id: int | None = None,
+        workspace_name: str | None = None,
+        group_name: str = "default",
+        label: str | None = None,
+        agent_name_hint: str = SIWC_DEFAULT_AGENT_NAME,
+    ) -> tuple[SiwcTask, bool]:
+        """Enqueue a SiwcTask. Returns (task, created_new)."""
+        if task_type not in {"oss_enable", "siwc_auth", "oss_and_siwc"}:
+            raise ValueError(f"不支持的任务类型: {task_type}")
+        acc = db.get(Account, account_id)
+        if acc is None:
+            raise ValueError(f"账号 #{account_id} 不存在")
+
+        ws_clean = (workspace_name or "").strip() or None
+        resolved_team_id = team_id
+        if resolved_team_id:
+            tm = db.get(Team, resolved_team_id)
+            if tm and not ws_clean:
+                ws_clean = tm.name
+        elif ws_clean:
+            tm = db.query(Team).filter(Team.name == ws_clean).first()
+            if tm:
+                resolved_team_id = tm.id
+        else:
+            own_t = db.query(Team).filter(Team.owner_account_id == account_id).first()
+            if own_t:
+                resolved_team_id = own_t.id
+                ws_clean = own_t.name
+
+        # Deduplicate already-queued/active identical task
+        dup_q = db.query(SiwcTask).filter(
+            SiwcTask.account_id == account_id,
+            SiwcTask.task_type == task_type,
+            SiwcTask.status.in_(["queued", "running", "needs_human"]),
+        )
+        if ws_clean:
+            dup = dup_q.filter(SiwcTask.workspace_name == ws_clean).first()
+        else:
+            dup = dup_q.first()
+        if dup is not None:
+            return dup, False
+
+        task = SiwcTask(
+            account_id=account_id,
+            team_id=resolved_team_id,
+            task_type=task_type,
+            workspace_name=ws_clean,
+            group_name=(group_name or "default").strip() or "default",
+            label=(label or "").strip() or None,
+            agent_name_hint=(agent_name_hint or SIWC_DEFAULT_AGENT_NAME).strip()[:64],
+            status="queued",
+            message="已加入队列，等待原生 CloakBrowser 顺序执行",
+            logs_json="[]",
+        )
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        self.wake()
+        return task, True
+
+    async def cancel_task(self, db: Session, task_id: int) -> SiwcTask:
+        task = db.get(SiwcTask, task_id)
+        if task is None:
+            raise ValueError(f"任务 #{task_id} 不存在")
+        if task.status == "queued":
+            task.status = "cancelled"
+            task.message = "已从队列取消"
+            task.finished_at = utcnow()
+            task.updated_at = utcnow()
+            db.commit()
+            db.refresh(task)
+            return task
+        if task.status in {"running", "needs_human"} and self._current_task_id == task.id:
+            await siwc_browser_manager.cancel_active()
+            db.refresh(task)
+            if task.status in {"running", "needs_human"}:
+                task.status = "cancelled"
+                task.message = "已手动取消"
+                task.finished_at = utcnow()
+                task.updated_at = utcnow()
+                db.commit()
+                db.refresh(task)
+        return task
+
+    def retry_task(self, db: Session, task_id: int) -> SiwcTask:
+        task = db.get(SiwcTask, task_id)
+        if task is None:
+            raise ValueError(f"任务 #{task_id} 不存在")
+        if task.status in {"running", "needs_human"}:
+            raise ValueError("任务正在运行中，无法重试")
+        task.status = "queued"
+        task.message = "已重新入队等待执行"
+        task.started_at = None
+        task.finished_at = None
+        task.result_summary = None
+        task.updated_at = utcnow()
+        db.commit()
+        db.refresh(task)
+        self.wake()
+        return task
+
+    async def _mirror_job_to_task(self, task_id: int, prefix: str = "") -> dict[str, Any]:
+        """Poll siwc_browser_manager until its current job finishes, mirroring logs & status to SiwcTask."""
+        while True:
+            st = siwc_browser_manager.get_status()
+            job = st.get("job") or {}
+            j_status = job.get("status") or "running"
+            logs = list(job.get("logs") or [])
+            db = SessionLocal()
+            try:
+                row = db.get(SiwcTask, task_id)
+                if row is not None:
+                    if j_status in {"running", "needs_human"}:
+                        row.status = j_status
+                        row.message = (
+                            job.get("needs_human_reason")
+                            if j_status == "needs_human"
+                            else (f"{prefix}{logs[-1]}" if logs else f"{prefix}正在执行...")
+                        )
+                    # Keep merged logs up to 80 lines
+                    try:
+                        prev_logs = json.loads(row.logs_json or "[]")
+                    except Exception:
+                        prev_logs = []
+                    merged = prev_logs[:]
+                    for line in logs:
+                        tagged = f"{prefix}{line}"
+                        if tagged not in merged:
+                            merged.append(tagged)
+                    row.logs_json = json.dumps(merged[-80:], ensure_ascii=False)
+                    row.updated_at = utcnow()
+                    db.commit()
+            finally:
+                db.close()
+
+            if not st.get("active"):
+                return job
+            await asyncio.sleep(1.5)
+
+    async def _run_one(self, task_id: int) -> None:
+        self._current_task_id = task_id
+        db = SessionLocal()
+        try:
+            task = db.get(SiwcTask, task_id)
+            if task is None or task.status != "queued":
+                return
+            task.status = "running"
+            task.started_at = utcnow()
+            task.message = "正在启动原生 CloakBrowser..."
+            task.updated_at = utcnow()
+            db.commit()
+
+            acc_id = task.account_id
+            team_id = task.team_id
+            ws_name = task.workspace_name
+            group_name = task.group_name
+            label = task.label
+            agent_hint = task.agent_name_hint
+            ttype = task.task_type
+        finally:
+            db.close()
+
+        try:
+            # Stage 1: OSS Enable (for oss_enable or oss_and_siwc)
+            if ttype in {"oss_enable", "oss_and_siwc"}:
+                s_db = SessionLocal()
+                try:
+                    await siwc_browser_manager.start_oss_enable_job(
+                        s_db, account_id=acc_id, team_id=team_id
+                    )
+                finally:
+                    s_db.close()
+                oss_job = await self._mirror_job_to_task(task_id, prefix="[OSS] " if ttype == "oss_and_siwc" else "")
+                if oss_job.get("status") == "cancelled":
+                    self._finish_task(task_id, "cancelled", "任务已取消")
+                    return
+                if oss_job.get("status") != "succeeded":
+                    self._finish_task(task_id, "failed", oss_job.get("error") or "开启 OSS 开关失败")
+                    return
+                if ttype == "oss_enable":
+                    self._finish_task(task_id, "succeeded", f"已成功开启 {ws_name or 'Team'} OSS 开关 ✅", summary="OSS 已开启")
+                    return
+                await asyncio.sleep(1.5)
+
+            # Stage 2: SIWC Auth + Probe + Quota Sync (for siwc_auth or oss_and_siwc)
+            s_db2 = SessionLocal()
+            try:
+                await siwc_browser_manager.start_auto_siwc_auth_job(
+                    s_db2,
+                    account_id=acc_id,
+                    workspace_name=ws_name,
+                    group_name=group_name,
+                    label=label,
+                    agent_name_hint=agent_hint,
+                )
+            finally:
+                s_db2.close()
+            siwc_job = await self._mirror_job_to_task(task_id, prefix="[SIWC] " if ttype == "oss_and_siwc" else "")
+            if siwc_job.get("status") == "cancelled":
+                self._finish_task(task_id, "cancelled", "任务已取消")
+                return
+            if siwc_job.get("status") != "succeeded":
+                self._finish_task(task_id, "failed", siwc_job.get("error") or "SIWC 授权失败")
+                return
+
+            res = siwc_job.get("result") or {}
+            pid = res.get("pool_account_id")
+            probe = res.get("probe") or {}
+            if probe.get("ok"):
+                summary = f"入池 #{pid} 就绪 ✅ ({probe.get('models_count')} 模型, {probe.get('probe_model')} {probe.get('latency_ms')}ms)"
+            else:
+                summary = f"已入池 #{pid} 但探活={probe.get('status')} ({probe.get('error_code') or probe.get('error')})"
+            self._finish_task(task_id, "succeeded", summary, pool_account_id=pid, summary=summary)
+        except Exception as exc:
+            logger.exception("SiwcTask #%s failed", task_id)
+            self._finish_task(task_id, "failed", str(exc))
+        finally:
+            self._current_task_id = None
+
+    @staticmethod
+    def _finish_task(
+        task_id: int,
+        status: str,
+        message: str,
+        *,
+        pool_account_id: int | None = None,
+        summary: str | None = None,
+    ) -> None:
+        db = SessionLocal()
+        try:
+            row = db.get(SiwcTask, task_id)
+            if row is not None:
+                row.status = status
+                row.message = message[:500]
+                if pool_account_id is not None:
+                    row.result_pool_account_id = pool_account_id
+                if summary is not None:
+                    row.result_summary = summary[:500]
+                row.finished_at = utcnow()
+                row.updated_at = utcnow()
+                db.commit()
+        finally:
+            db.close()
+
+    async def _loop(self) -> None:
+        assert self._wake_event is not None and self._stop_event is not None
+        while not self._stop_event.is_set():
+            next_id: int | None = None
+            busy = False
+            db = SessionLocal()
+            try:
+                if db.query(LoginTask).filter(LoginTask.status.in_(["running", "needs_human"])).count() > 0:
+                    busy = True
+                elif siwc_browser_manager.get_status().get("active"):
+                    busy = True
+                else:
+                    row = (
+                        db.query(SiwcTask)
+                        .filter(SiwcTask.status == "queued")
+                        .order_by(SiwcTask.id.asc())
+                        .first()
+                    )
+                    if row is not None:
+                        next_id = row.id
+            finally:
+                db.close()
+
+            if next_id is not None:
+                await self._run_one(next_id)
+                continue
+
+            self._wake_event.clear()
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=3.0 if busy else 10.0)
+            except asyncio.TimeoutError:
+                pass
+
+
+siwc_task_queue = SiwcTaskQueue()

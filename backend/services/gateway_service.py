@@ -27,6 +27,7 @@ from backend.services.siwc_service import (
     SiwcUpstreamError,
     classify_siwc_error,
     ensure_valid_siwc_access_token,
+    extract_ratelimit_headers,
     parse_cached_models,
     resolve_pool_account_proxy_context,
 )
@@ -634,6 +635,7 @@ def _record_success_and_log(
     failover_attempts: int = 1,
     error_code: str | None = None,
     error_message: str | None = None,
+    ratelimit_headers: dict[str, str] | None = None,
 ) -> None:
     db = SessionLocal()
     try:
@@ -646,6 +648,8 @@ def _record_success_and_log(
                 acc.total_output_tokens = (acc.total_output_tokens or 0) + output_tokens
                 acc.consecutive_errors = 0
                 acc.last_used_at = now
+                if ratelimit_headers:
+                    acc.upstream_ratelimit_json = json.dumps(ratelimit_headers, ensure_ascii=False)
                 if acc.status == "cooling":
                     acc.status = "ready"
                     acc.cooldown_until = None
@@ -696,11 +700,13 @@ class OpenedGatewayStream:
         proxy_cm: Any | None,
         sticky_key: str | None,
         sticky_ttl_seconds: int,
+        ratelimit_headers: dict[str, str] | None = None,
     ) -> None:
         self.pool_account_id = pool_account_id
         self.pool_label = pool_label
         self.line_iter = line_iter
         self.failover_attempts = failover_attempts
+        self.ratelimit_headers = ratelimit_headers or {}
         self._proxy_cm = proxy_cm
         self._sticky_key = sticky_key
         self._sticky_ttl_seconds = sticky_ttl_seconds
@@ -810,6 +816,7 @@ async def open_gateway_responses_stream(
                     raise
 
             scheduler_state.set_sticky(sticky_key, pid, sticky_ttl_seconds)
+            rl_headers = extract_ratelimit_headers(_hdrs or {})
             return OpenedGatewayStream(
                 pool_account_id=pid,
                 pool_label=plabel,
@@ -818,6 +825,7 @@ async def open_gateway_responses_stream(
                 proxy_cm=proxy_cm,
                 sticky_key=sticky_key,
                 sticky_ttl_seconds=sticky_ttl_seconds,
+                ratelimit_headers=rl_headers,
             )
 
         except SiwcUpstreamError as exc:

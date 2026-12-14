@@ -11,7 +11,7 @@ from backend.database import SessionLocal
 from backend.models import Account, DeletedAccount, SiwcPoolAccount
 from backend.services.backup_service import create_sqlite_backup
 from backend.services.settings_service import get_runtime_settings, write_log
-from backend.services.siwc_service import ensure_valid_siwc_access_token
+from backend.services.siwc_service import ensure_valid_siwc_access_token, sync_pool_account_quota
 from backend.services.token_service import refresh_account_token
 
 logger = logging.getLogger(__name__)
@@ -144,6 +144,38 @@ class RefreshScheduler:
                         wdb.close()
 
             await asyncio.gather(*(_refresh_siwc(pid) for pid in siwc_due_ids))
+
+        # Best-effort periodic 5h/7d quota sync for linked SIWC pool accounts (> 15 min stale)
+        q_db = SessionLocal()
+        try:
+            q_cutoff = utcnow() - timedelta(minutes=15)
+            quota_due_ids = [
+                p.id
+                for p in q_db.query(SiwcPoolAccount)
+                .filter(
+                    SiwcPoolAccount.account_id.isnot(None),
+                    SiwcPoolAccount.status.in_(["ready", "cooling"]),
+                )
+                .all()
+                if p.quota_synced_at is None or p.quota_synced_at <= q_cutoff
+            ]
+        finally:
+            q_db.close()
+
+        if quota_due_ids:
+            q_sem = asyncio.Semaphore(3)
+
+            async def _sync_quota(pid: int) -> None:
+                async with q_sem:
+                    wdb = SessionLocal()
+                    try:
+                        await sync_pool_account_quota(wdb, pid)
+                    except Exception:
+                        pass
+                    finally:
+                        wdb.close()
+
+            await asyncio.gather(*(_sync_quota(pid) for pid in quota_due_ids))
 
         return {"checked": len(due_ids), "refreshed": refreshed, "failed": failed}
 

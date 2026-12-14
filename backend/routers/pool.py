@@ -8,13 +8,14 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.crypto import dt_to_iso, get_crypto, utcnow
 from backend.database import SessionLocal, get_db
-from backend.models import Account, GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, Team, TeamMember
+from backend.models import Account, GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcTask, Team, TeamMember
 from backend.routers.auth import require_admin
 from backend.services.gateway_service import (
     aggregate_pool_models,
@@ -40,6 +41,8 @@ from backend.services.siwc_service import (
     resolve_pool_account_proxy_context,
     revoke_siwc_token_sync,
     siwc_browser_manager,
+    siwc_task_queue,
+    sync_pool_account_quota,
     upsert_siwc_pool_account,
 )
 
@@ -110,6 +113,31 @@ class ProbeBatchRequest(BaseModel):
     model: str | None = None
 
 
+class QuotaBatchRequest(BaseModel):
+    pool_account_ids: list[int] | None = None
+
+
+class PoolAccountBatchRequest(BaseModel):
+    action: str  # set_group | enable | disable | reset_cooldown | delete | clean_ineligible
+    pool_account_ids: list[int] | None = None
+    group_name: str | None = None
+    revoke: bool = True
+
+
+class SiwcTaskItemRequest(BaseModel):
+    account_id: int
+    team_id: int | None = None
+    workspace_name: str | None = None
+    group_name: str = "default"
+    label: str | None = None
+
+
+class SiwcTaskEnqueueRequest(BaseModel):
+    task_type: str = "siwc_auth"  # oss_enable | siwc_auth | oss_and_siwc
+    items: list[SiwcTaskItemRequest] = Field(default_factory=list)
+    agent_name_hint: str = SIWC_DEFAULT_AGENT_NAME
+
+
 class GatewayKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     group_name: str = ""
@@ -149,12 +177,21 @@ def _serialize_pool_account(acc: SiwcPoolAccount) -> dict[str, Any]:
     models = parse_cached_models(acc)
     listed_models = [m["slug"] for m in models if m.get("visibility") == "list"]
     inflight = scheduler_state.get_inflight(acc.id)
+    upstream_rl: dict[str, str] = {}
+    if acc.upstream_ratelimit_json:
+        try:
+            parsed_rl = json.loads(acc.upstream_ratelimit_json)
+            if isinstance(parsed_rl, dict):
+                upstream_rl = parsed_rl
+        except Exception:
+            pass
     return {
         "id": acc.id,
         "account_id": acc.account_id,
         "label": acc.label,
         "siwc_email": acc.siwc_email,
         "workspace_name": acc.workspace_name,
+        "workspace_id": acc.workspace_id,
         "subject": acc.subject,
         "group_name": acc.group_name,
         "client_id": acc.client_id,
@@ -168,6 +205,14 @@ def _serialize_pool_account(acc: SiwcPoolAccount) -> dict[str, Any]:
         "listed_models": listed_models,
         "models": models,
         "models_synced_at": dt_to_iso(acc.models_synced_at),
+        "quota_primary_used_pct": acc.quota_primary_used_pct,
+        "quota_primary_reset_at": dt_to_iso(acc.quota_primary_reset_at),
+        "quota_secondary_used_pct": acc.quota_secondary_used_pct,
+        "quota_secondary_reset_at": dt_to_iso(acc.quota_secondary_reset_at),
+        "quota_limit_reached": bool(acc.quota_limit_reached),
+        "quota_source": acc.quota_source,
+        "quota_synced_at": dt_to_iso(acc.quota_synced_at),
+        "upstream_ratelimit": upstream_rl,
         "use_proxy": bool(acc.use_proxy),
         "proxy_url": acc.proxy_url,
         "weight": acc.weight,
@@ -189,6 +234,36 @@ def _serialize_pool_account(acc: SiwcPoolAccount) -> dict[str, Any]:
         "last_used_at": dt_to_iso(acc.last_used_at),
         "created_at": dt_to_iso(acc.created_at),
         "updated_at": dt_to_iso(acc.updated_at),
+    }
+
+
+def _serialize_siwc_task(task: SiwcTask, email_map: dict[int, str] | None = None) -> dict[str, Any]:
+    logs: list[str] = []
+    if task.logs_json:
+        try:
+            parsed = json.loads(task.logs_json)
+            if isinstance(parsed, list):
+                logs = [str(x) for x in parsed]
+        except Exception:
+            pass
+    return {
+        "id": task.id,
+        "account_id": task.account_id,
+        "email": (email_map or {}).get(task.account_id, f"#{task.account_id}"),
+        "team_id": task.team_id,
+        "task_type": task.task_type,
+        "workspace_name": task.workspace_name,
+        "group_name": task.group_name,
+        "label": task.label,
+        "status": task.status,
+        "message": task.message,
+        "logs": logs,
+        "result_pool_account_id": task.result_pool_account_id,
+        "result_summary": task.result_summary,
+        "created_at": dt_to_iso(task.created_at),
+        "started_at": dt_to_iso(task.started_at),
+        "finished_at": dt_to_iso(task.finished_at),
+        "updated_at": dt_to_iso(task.updated_at),
     }
 
 
@@ -242,6 +317,18 @@ def pool_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
     keys_enabled = db.query(func.count(GatewayApiKey.id)).filter(GatewayApiKey.enabled.is_(True)).scalar() or 0
     models = aggregate_pool_models(db)
 
+    # Quota summary across synced active accounts
+    prim_vals = [r.quota_primary_used_pct for r in rows if r.quota_primary_used_pct is not None and r.status in {"ready", "cooling"}]
+    sec_vals = [r.quota_secondary_used_pct for r in rows if r.quota_secondary_used_pct is not None and r.status in {"ready", "cooling"}]
+    limited_cnt = sum(1 for r in rows if r.quota_limit_reached and r.status in {"ready", "cooling"})
+
+    # Task queue counts
+    t_rows = db.query(SiwcTask.status, func.count(SiwcTask.id)).group_by(SiwcTask.status).all()
+    t_counts = {"queued": 0, "running": 0, "needs_human": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+    for st_key, cnt in t_rows:
+        t_counts[str(st_key)] = int(cnt or 0)
+    t_counts["active_total"] = t_counts["queued"] + t_counts["running"] + t_counts["needs_human"]
+
     return {
         "counts": counts,
         "groups": sorted(groups) or ["default"],
@@ -250,6 +337,13 @@ def pool_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         "inflight_total": sum(scheduler_state.snapshot_inflight().values()),
         "models_count": len(models),
         "models": models,
+        "quota": {
+            "synced_count": len(prim_vals),
+            "limited_count": limited_cnt,
+            "avg_primary_remaining_pct": round(sum(max(0, 100 - v) for v in prim_vals) / len(prim_vals), 1) if prim_vals else None,
+            "avg_secondary_remaining_pct": round(sum(max(0, 100 - v) for v in sec_vals) / len(sec_vals), 1) if sec_vals else None,
+        },
+        "tasks": t_counts,
         "stats_24h": {
             "requests": req_24h,
             "success": ok_24h,
@@ -449,6 +543,154 @@ def reset_pool_account_cooldown(
     return {"ok": True, "account": _serialize_pool_account(acc)}
 
 
+@router.post("/accounts/{pool_id}/sync-quota")
+async def sync_single_pool_account_quota(
+    pool_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    acc = db.get(SiwcPoolAccount, pool_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="号池账号不存在")
+    res = await sync_pool_account_quota(db, pool_id)
+    acc = db.get(SiwcPoolAccount, pool_id)
+    return {**res, "account": _serialize_pool_account(acc) if acc else None}
+
+
+@router.post("/accounts/sync-quota-all")
+async def sync_batch_pool_accounts_quota(
+    payload: QuotaBatchRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if payload and payload.pool_account_ids:
+        ids = list(dict.fromkeys(payload.pool_account_ids))
+    else:
+        ids = [
+            r.id
+            for r in db.query(SiwcPoolAccount)
+            .filter(SiwcPoolAccount.account_id.isnot(None), SiwcPoolAccount.status != "disabled")
+            .all()
+        ]
+    sem = asyncio.Semaphore(3)
+
+    async def _one(pid: int) -> dict[str, Any]:
+        async with sem:
+            wdb = SessionLocal()
+            try:
+                return await sync_pool_account_quota(wdb, pid)
+            except Exception as exc:
+                return {"ok": False, "pool_account_id": pid, "reason": str(exc)}
+            finally:
+                wdb.close()
+
+    results = await asyncio.gather(*(_one(pid) for pid in ids))
+    ok_cnt = sum(1 for r in results if r.get("ok"))
+    return {"total": len(results), "succeeded": ok_cnt, "failed": len(results) - ok_cnt, "results": results}
+
+
+@router.post("/accounts/batch")
+async def batch_operate_pool_accounts(
+    payload: PoolAccountBatchRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    action = (payload.action or "").strip().lower()
+    valid_actions = {"set_group", "enable", "disable", "reset_cooldown", "delete", "clean_ineligible"}
+    if action not in valid_actions:
+        raise HTTPException(status_code=400, detail=f"不支持的批量操作: {action}")
+
+    if action == "clean_ineligible":
+        q = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.status == "ineligible")
+        if payload.pool_account_ids:
+            q = q.filter(SiwcPoolAccount.id.in_(payload.pool_account_ids))
+        targets = q.all()
+    else:
+        if not payload.pool_account_ids:
+            raise HTTPException(status_code=400, detail="请先勾选至少一个号池账号")
+        targets = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.id.in_(payload.pool_account_ids)).all()
+
+    now = utcnow()
+    affected = 0
+    revoked_count = 0
+
+    if action == "set_group":
+        grp = (payload.group_name or "").strip() or "default"
+        for acc in targets:
+            acc.group_name = grp
+            acc.updated_at = now
+            affected += 1
+        db.commit()
+    elif action == "enable":
+        for acc in targets:
+            acc.status = "ready"
+            acc.cooldown_until = None
+            acc.updated_at = now
+            affected += 1
+        db.commit()
+    elif action == "disable":
+        for acc in targets:
+            acc.status = "disabled"
+            acc.cooldown_until = None
+            acc.updated_at = now
+            affected += 1
+        db.commit()
+    elif action == "reset_cooldown":
+        for acc in targets:
+            acc.cooldown_until = None
+            acc.consecutive_errors = 0
+            acc.last_error = None
+            acc.last_error_code = None
+            if acc.status in {"cooling", "ineligible"}:
+                acc.status = "ready"
+            acc.updated_at = now
+            affected += 1
+        db.commit()
+    elif action in {"delete", "clean_ineligible"}:
+        if payload.revoke and targets:
+            runtime = get_runtime_settings(db)
+            crypto = get_crypto()
+            sem = asyncio.Semaphore(3)
+            revoke_items: list[tuple[str, str, bool, str | None, str, str | None]] = []
+            for acc in targets:
+                if acc.refresh_token_enc:
+                    rt = crypto.decrypt(acc.refresh_token_enc)
+                    if rt:
+                        ov, hint, reg = resolve_pool_account_proxy_context(db, acc)
+                        revoke_items.append((acc.client_id, rt, bool(acc.use_proxy), ov, hint, reg))
+
+            async def _rev(item: tuple[str, str, bool, str | None, str, str | None]) -> bool:
+                cid, rt, use_px, ov, hint, reg = item
+                async with sem:
+                    try:
+                        if use_px:
+                            async with open_runtime_proxy(runtime, account_proxy_url=ov, account_hint=hint, region_override=reg) as (proxy_url, _):
+                                return await asyncio.to_thread(
+                                    revoke_siwc_token_sync,
+                                    client_id=cid,
+                                    token=rt,
+                                    proxy_url=proxy_url or "",
+                                    impersonate=runtime.default_impersonate or "chrome131",
+                                )
+                        return await asyncio.to_thread(
+                            revoke_siwc_token_sync,
+                            client_id=cid,
+                            token=rt,
+                            proxy_url="",
+                            impersonate=runtime.default_impersonate or "chrome131",
+                        )
+                    except Exception:
+                        return False
+
+            rev_results = await asyncio.gather(*(_rev(it) for it in revoke_items))
+            revoked_count = sum(1 for ok in rev_results if ok)
+
+        for acc in targets:
+            db.delete(acc)
+            affected += 1
+        db.commit()
+        write_log(db, "system", f"SIWC 号池批量操作 {action}: 影响 {affected} 条 (revoked={revoked_count})")
+
+    return {"ok": True, "action": action, "affected": affected, "revoked": revoked_count}
+
+
 # ---------------------------------------------------------------------------
 # SIWC OAuth Onboarding (Manual & Native CloakBrowser Auto) + OSS Toggle
 # ---------------------------------------------------------------------------
@@ -571,16 +813,25 @@ async def auto_siwc_start(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        return await siwc_browser_manager.start_auto_siwc_auth_job(
+        task, created = siwc_task_queue.enqueue(
             db,
             account_id=payload.account_id,
+            task_type="siwc_auth",
             workspace_name=payload.workspace_name,
             group_name=payload.group_name,
             label=payload.label,
             agent_name_hint=payload.agent_name_hint,
         )
+        acc = db.get(Account, payload.account_id)
+        emap = {acc.id: acc.email} if acc else {}
+        return {
+            "ok": True,
+            "created": created,
+            "task": _serialize_siwc_task(task, emap),
+            "browser_job": siwc_browser_manager.get_status(),
+        }
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/oss/enable")
@@ -589,13 +840,148 @@ async def enable_team_oss(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        return await siwc_browser_manager.start_oss_enable_job(
+        task, created = siwc_task_queue.enqueue(
             db,
             account_id=payload.account_id,
+            task_type="oss_enable",
             team_id=payload.team_id,
         )
+        acc = db.get(Account, payload.account_id)
+        emap = {acc.id: acc.email} if acc else {}
+        return {
+            "ok": True,
+            "created": created,
+            "task": _serialize_siwc_task(task, emap),
+            "browser_job": siwc_browser_manager.get_status(),
+        }
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/tasks")
+def list_siwc_tasks(
+    status: str = Query(default=""),
+    limit: int = Query(default=100, ge=1, le=300),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    t_rows = db.query(SiwcTask.status, func.count(SiwcTask.id)).group_by(SiwcTask.status).all()
+    counts = {"queued": 0, "running": 0, "needs_human": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+    for st_key, cnt in t_rows:
+        counts[str(st_key)] = int(cnt or 0)
+    counts["active_total"] = counts["queued"] + counts["running"] + counts["needs_human"]
+
+    q = db.query(SiwcTask)
+    st_f = status.strip()
+    if st_f == "active":
+        q = q.filter(SiwcTask.status.in_(["queued", "running", "needs_human"]))
+    elif st_f:
+        q = q.filter(SiwcTask.status == st_f)
+    rows = q.order_by(SiwcTask.id.desc()).limit(limit).all()
+
+    acc_ids = {r.account_id for r in rows}
+    email_map = (
+        {a.id: a.email for a in db.query(Account.id, Account.email).filter(Account.id.in_(acc_ids)).all()}
+        if acc_ids
+        else {}
+    )
+    return {
+        "counts": counts,
+        "items": [_serialize_siwc_task(r, email_map) for r in rows],
+        "browser_job": siwc_browser_manager.get_status(),
+    }
+
+
+@router.post("/tasks/enqueue")
+def enqueue_siwc_tasks(
+    payload: SiwcTaskEnqueueRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if payload.task_type not in {"oss_enable", "siwc_auth", "oss_and_siwc"}:
+        raise HTTPException(status_code=400, detail=f"不支持的任务类型: {payload.task_type}")
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="请至少选择一个账号加入队列")
+
+    created_cnt = 0
+    dedup_cnt = 0
+    errors: list[str] = []
+    tasks: list[SiwcTask] = []
+    for item in payload.items:
+        try:
+            task, created = siwc_task_queue.enqueue(
+                db,
+                account_id=item.account_id,
+                task_type=payload.task_type,
+                team_id=item.team_id,
+                workspace_name=item.workspace_name,
+                group_name=item.group_name,
+                label=item.label,
+                agent_name_hint=payload.agent_name_hint,
+            )
+            tasks.append(task)
+            if created:
+                created_cnt += 1
+            else:
+                dedup_cnt += 1
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    acc_ids = {t.account_id for t in tasks}
+    email_map = (
+        {a.id: a.email for a in db.query(Account.id, Account.email).filter(Account.id.in_(acc_ids)).all()}
+        if acc_ids
+        else {}
+    )
+    return {
+        "ok": True,
+        "enqueued": created_cnt,
+        "deduped": dedup_cnt,
+        "errors": errors,
+        "tasks": [_serialize_siwc_task(t, email_map) for t in tasks],
+    }
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_siwc_task(task_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    try:
+        task = await siwc_task_queue.cancel_task(db, task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    acc = db.get(Account, task.account_id)
+    return {"ok": True, "task": _serialize_siwc_task(task, {acc.id: acc.email} if acc else {})}
+
+
+@router.post("/tasks/{task_id}/retry")
+def retry_siwc_task(task_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    try:
+        task = siwc_task_queue.retry_task(db, task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    acc = db.get(Account, task.account_id)
+    return {"ok": True, "task": _serialize_siwc_task(task, {acc.id: acc.email} if acc else {})}
+
+
+@router.post("/tasks/cancel-queued")
+def cancel_all_queued_siwc_tasks(db: Session = Depends(get_db)) -> dict[str, Any]:
+    now = utcnow()
+    rows = db.query(SiwcTask).filter(SiwcTask.status == "queued").all()
+    for r in rows:
+        r.status = "cancelled"
+        r.message = "批量取消排队任务"
+        r.finished_at = now
+        r.updated_at = now
+    db.commit()
+    return {"ok": True, "cancelled": len(rows)}
+
+
+@router.delete("/tasks/finished")
+def clear_finished_siwc_tasks(db: Session = Depends(get_db)) -> dict[str, Any]:
+    deleted = (
+        db.query(SiwcTask)
+        .filter(SiwcTask.status.in_(["succeeded", "failed", "cancelled"]))
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"ok": True, "deleted": int(deleted or 0)}
 
 
 @router.get("/browser-job")
@@ -623,7 +1009,13 @@ def list_eligible_team_accounts(
     for t in teams_q:
         team_by_id[t.id] = t
         team_by_owner.setdefault(t.owner_account_id, []).append(
-            {"team_id": t.id, "name": t.name, "seats": f"{t.seats_in_use}/{t.seats_entitled}"}
+            {
+                "team_id": t.id,
+                "name": t.name,
+                "seats": f"{t.seats_in_use}/{t.seats_entitled}",
+                "siwc_oss_enabled": t.siwc_oss_enabled,
+                "siwc_oss_updated_at": dt_to_iso(t.siwc_oss_updated_at),
+            }
         )
 
     members_by_email: dict[str, list[dict[str, Any]]] = {}
@@ -631,7 +1023,12 @@ def list_eligible_team_accounts(
         t = team_by_id.get(m.team_id)
         if t:
             members_by_email.setdefault(m.email.lower(), []).append(
-                {"team_id": t.id, "name": t.name, "role": m.role}
+                {
+                    "team_id": t.id,
+                    "name": t.name,
+                    "role": m.role,
+                    "siwc_oss_enabled": t.siwc_oss_enabled,
+                }
             )
 
     pooled_acc_ids = {
@@ -665,7 +1062,8 @@ def list_eligible_team_accounts(
                 "has_totp": bool(a.totp_secret_enc),
                 "in_pool": a.id in pooled_acc_ids,
                 "owned_teams": owned,
-                "member_teams": joined[:6],
+                "member_teams": joined[:8],
+                "workspace_options": ws_names,
                 "default_workspace": ws_names[0] if ws_names else None,
             }
         )
@@ -822,6 +1220,7 @@ async def pool_playground(
         input_tokens=agg["input_tokens"],
         output_tokens=agg["output_tokens"],
         failover_attempts=stream_handle.failover_attempts,
+        ratelimit_headers=stream_handle.ratelimit_headers,
     )
     return {
         "ok": True,
@@ -834,6 +1233,141 @@ async def pool_playground(
         "input_tokens": agg["input_tokens"],
         "output_tokens": agg["output_tokens"],
     }
+
+
+@router.post("/playground/stream")
+async def pool_playground_stream(payload: PlaygroundRequest):
+    """Streaming SSE playground for live token preview in /pool."""
+    t0 = time.perf_counter()
+    model = payload.model.strip()
+    prompt = payload.prompt.strip()
+    if not model or not prompt:
+        raise HTTPException(status_code=400, detail="模型和提示词不能为空")
+
+    messages: list[dict[str, Any]] = []
+    if payload.system_prompt and payload.system_prompt.strip():
+        messages.append({"role": "system", "content": payload.system_prompt.strip()})
+    messages.append({"role": "user", "content": prompt})
+
+    req_body: dict[str, Any] = {"model": model, "messages": messages}
+    if payload.reasoning_effort and payload.reasoning_effort.strip():
+        req_body["reasoning_effort"] = payload.reasoning_effort.strip()
+    upstream_payload = chat_completions_to_responses_payload(req_body, model)
+
+    try:
+        stream_handle = await open_gateway_responses_stream(
+            payload=upstream_payload,
+            group_name=payload.group_name,
+            strategy="least_inflight",
+            use_account_proxy=True,
+            forced_pool_account_id=payload.pool_account_id,
+        )
+    except SiwcUpstreamError as exc:
+        el = int((time.perf_counter() - t0) * 1000)
+        record_gateway_outcome(
+            api_key_id=None,
+            pool_account_id=payload.pool_account_id,
+            endpoint=f"/playground/{payload.api_mode}",
+            requested_model=model,
+            upstream_model=model,
+            stream=True,
+            status_code=exc.status_code,
+            latency_ms=el,
+            error_code=exc.code or exc.category,
+            error_message=str(exc),
+        )
+        raise HTTPException(status_code=exc.status_code, detail=f"[{exc.code or exc.category}] {exc}") from exc
+
+    async def _sse():
+        in_tok = 0
+        out_tok = 0
+        status_code = 200
+        err_code = None
+        err_msg = None
+        try:
+            meta = {
+                "pool_account_id": stream_handle.pool_account_id,
+                "pool_label": stream_handle.pool_label,
+                "model": model,
+                "api_mode": payload.api_mode,
+                "failover_attempts": stream_handle.failover_attempts,
+            }
+            yield f"event: meta\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n".encode("utf-8")
+
+            async for line in stream_handle.line_iter:
+                if not line.startswith("data: "):
+                    continue
+                raw = line[6:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    continue
+                etype = ev.get("type")
+                if etype == "response.output_text.delta":
+                    delta = str(ev.get("delta") or "")
+                    if delta:
+                        yield f"event: delta\ndata: {json.dumps({'text': delta}, ensure_ascii=False)}\n\n".encode("utf-8")
+                elif etype == "response.reasoning_summary_text.delta":
+                    rdelta = str(ev.get("delta") or "")
+                    if rdelta:
+                        yield f"event: reasoning\ndata: {json.dumps({'text': rdelta}, ensure_ascii=False)}\n\n".encode("utf-8")
+                elif etype == "response.completed":
+                    u = (ev.get("response") or {}).get("usage") or {}
+                    in_tok = int(u.get("input_tokens") or 0)
+                    out_tok = int(u.get("output_tokens") or 0)
+                elif etype in {"error", "response.failed"}:
+                    err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
+                    status_code = 502
+                    err_code = str(err.get("code") or "stream_error")
+                    err_msg = str(err.get("message") or "Upstream stream error")
+                    yield f"event: error\ndata: {json.dumps({'code': err_code, 'message': err_msg}, ensure_ascii=False)}\n\n".encode("utf-8")
+
+            el = int((time.perf_counter() - t0) * 1000)
+            done_obj = {
+                "latency_ms": el,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "pool_account_id": stream_handle.pool_account_id,
+                "pool_label": stream_handle.pool_label,
+                "failover_attempts": stream_handle.failover_attempts,
+            }
+            yield f"event: done\ndata: {json.dumps(done_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+        except Exception as exc:
+            status_code = 502
+            err_code = "stream_interrupted"
+            err_msg = str(exc)
+            yield f"event: error\ndata: {json.dumps({'code': err_code, 'message': err_msg}, ensure_ascii=False)}\n\n".encode("utf-8")
+        finally:
+            await stream_handle.close()
+            el = int((time.perf_counter() - t0) * 1000)
+            record_gateway_outcome(
+                api_key_id=None,
+                pool_account_id=stream_handle.pool_account_id,
+                endpoint=f"/playground/{payload.api_mode}",
+                requested_model=model,
+                upstream_model=model,
+                stream=True,
+                status_code=status_code,
+                latency_ms=el,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                failover_attempts=stream_handle.failover_attempts,
+                error_code=err_code,
+                error_message=err_msg,
+                ratelimit_headers=stream_handle.ratelimit_headers,
+            )
+
+    return StreamingResponse(
+        _sse(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Content-Encoding": "identity",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/logs")

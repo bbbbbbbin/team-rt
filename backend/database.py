@@ -98,6 +98,8 @@ def _ensure_schema_compat() -> None:
                 ("remote_created_at", "DATETIME"),
                 ("seat_price_amount", "VARCHAR(32)"),
                 ("seat_price_currency", "VARCHAR(16)"),
+                ("siwc_oss_enabled", "BOOLEAN"),
+                ("siwc_oss_updated_at", "DATETIME"),
             )
             if col not in team_cols
         ]
@@ -175,6 +177,29 @@ def _ensure_schema_compat() -> None:
                                 """
                             )
                         )
+
+
+    if "siwc_pool_accounts" in tables:
+        spa_cols = {c["name"] for c in insp.get_columns("siwc_pool_accounts")}
+        missing_spa_cols = [
+            (col, sql_def)
+            for col, sql_def in (
+                ("workspace_id", "VARCHAR(128)"),
+                ("quota_primary_used_pct", "INTEGER"),
+                ("quota_primary_reset_at", "DATETIME"),
+                ("quota_secondary_used_pct", "INTEGER"),
+                ("quota_secondary_reset_at", "DATETIME"),
+                ("quota_limit_reached", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("quota_source", "VARCHAR(32)"),
+                ("quota_synced_at", "DATETIME"),
+                ("upstream_ratelimit_json", "TEXT"),
+            )
+            if col not in spa_cols
+        ]
+        if missing_spa_cols:
+            with engine.begin() as conn:
+                for col, sql_def in missing_spa_cols:
+                    conn.execute(text(f"ALTER TABLE siwc_pool_accounts ADD COLUMN {col} {sql_def}"))
 
 
 def init_db() -> None:

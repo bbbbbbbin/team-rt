@@ -86,6 +86,8 @@ class Team(Base):
     remote_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     seat_price_amount: Mapped[str | None] = mapped_column(String(32), nullable=True)
     seat_price_currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    siwc_oss_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    siwc_oss_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -301,6 +303,17 @@ class SiwcPoolAccount(Base):
     last_probe_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_probe_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
+    # Real-time ChatGPT plan quota windows (5h primary + 7d secondary from wham/usage & upstream headers)
+    workspace_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    quota_primary_used_pct: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    quota_primary_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    quota_secondary_used_pct: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    quota_secondary_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    quota_limit_reached: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    quota_source: Mapped[str | None] = mapped_column(String(32), nullable=True)  # wham | headers | none
+    quota_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    upstream_ratelimit_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     total_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_errors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -361,3 +374,35 @@ class GatewayRequestLog(Base):
     input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class SiwcTask(Base):
+    """Persistent sequential task queue for native CloakBrowser OSS toggle & SIWC onboarding."""
+
+    __tablename__ = "siwc_tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    team_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # oss_enable | siwc_auth | oss_and_siwc
+    task_type: Mapped[str] = mapped_column(String(32), default="siwc_auth", nullable=False)
+    workspace_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    group_name: Mapped[str] = mapped_column(String(64), default="default", nullable=False)
+    label: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    agent_name_hint: Mapped[str] = mapped_column(String(64), default="Team-RT Pool", nullable=False)
+
+    # queued | running | needs_human | succeeded | failed | cancelled
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False, index=True)
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    logs_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_pool_account_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
