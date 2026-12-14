@@ -1277,7 +1277,31 @@ class SiwcBrowserJobManager:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     @staticmethod
+    async def _is_clickable(loc: Any) -> bool:
+        try:
+            if await loc.count() <= 0 or not await loc.is_visible() or not await loc.is_enabled():
+                return False
+            if (await loc.get_attribute("aria-busy") or "").lower() == "true":
+                return False
+            if (await loc.get_attribute("aria-disabled") or "").lower() == "true":
+                return False
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    async def _safe_click(cls, loc: Any, timeout_ms: int = 5000) -> bool:
+        if not await cls._is_clickable(loc):
+            return False
+        try:
+            await loc.click(timeout=timeout_ms)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
     async def _try_auto_auth_step(
+        cls,
         page: Any,
         *,
         email: str,
@@ -1305,19 +1329,26 @@ class SiwcBrowserJobManager:
         if "authentication error" in title.lower() or "restricts access" in body_txt.lower():
             return None, "该 Team 尚未开启 External access → OSS 开关，请先为母号开启 OSS 开关"
 
+        # If a button/control is already submitting (aria-busy="true"), wait quietly for navigation
+        try:
+            if await page.locator("[aria-busy='true']").count() > 0:
+                return None, None
+        except Exception:
+            return None, None
+
         if "choose-an-account" in cur:
             btn = page.locator(f"button:has-text('{email}'), button:has-text('Select account')").first
-            if await btn.count() > 0 and await btn.is_visible():
-                await btn.click()
-                await asyncio.sleep(2)
+            if await cls._safe_click(btn):
+                await asyncio.sleep(2.5)
                 return "自动选择已登录账号", None
+            return None, None
 
         em_in = page.locator("input[type='email'], input[name='email'], input[name='username']").first
         if await em_in.count() > 0 and await em_in.is_visible() and "/password" not in cur:
             pw_vis = await page.locator("input[type='password']").count() > 0 and await page.locator("input[type='password']").first.is_visible()
             if not pw_vis and email:
-                await em_in.fill(email)
-                await page.locator("button[type='submit'], button:has-text('Continue')").first.click()
+                await em_in.fill(email, timeout=5000)
+                await cls._safe_click(page.locator("button[type='submit'], button:has-text('Continue')").first)
                 await asyncio.sleep(2)
                 return "自动填写邮箱并继续", None
 
@@ -1325,8 +1356,8 @@ class SiwcBrowserJobManager:
         if await pw_in.count() > 0 and await pw_in.is_visible():
             if not pwd_plain:
                 return None, "账号未保存密码，请在 noVNC 手动输入密码"
-            await pw_in.fill(pwd_plain)
-            await page.locator("button[type='submit'], button:has-text('Continue')").first.click()
+            await pw_in.fill(pwd_plain, timeout=5000)
+            await cls._safe_click(page.locator("button[type='submit'], button:has-text('Continue')").first)
             await asyncio.sleep(2.5)
             return "自动填写密码并提交", None
 
@@ -1339,18 +1370,15 @@ class SiwcBrowserJobManager:
                 if info["remaining"] < 4:
                     await asyncio.sleep(info["remaining"] + 1)
                     info = generate_totp(totp_plain)
-                await code_in.fill(info["code"])
-                sub = page.locator("button[type='submit'], button:has-text('Continue')").first
-                if await sub.count() > 0 and await sub.is_visible():
-                    await sub.click()
+                await code_in.fill(info["code"], timeout=5000)
+                await cls._safe_click(page.locator("button[type='submit'], button:has-text('Continue')").first)
                 await asyncio.sleep(2.5)
                 return "自动生成并填写 2FA 验证码", None
 
         if "workspace" in cur.lower() or "choose a workspace" in body_txt.lower():
             if workspace_name:
                 wloc = page.locator(f"button:has-text('{workspace_name}'), [role='radio']:has-text('{workspace_name}')").first
-                if await wloc.count() > 0 and await wloc.is_visible():
-                    await wloc.click()
+                if await cls._safe_click(wloc):
                     await asyncio.sleep(2)
                     return f"自动选择工作区 {workspace_name}", None
             # Prefer first non-Personal workspace if no exact name provided
@@ -1358,15 +1386,14 @@ class SiwcBrowserJobManager:
             for i in range(min(await btns.count(), 12)):
                 txt = (await btns.nth(i).inner_text()).strip()
                 if txt and "personal" not in txt.lower() and not any(k in txt.lower() for k in ("continue", "cancel", "sign out", "privacy", "terms")):
-                    await btns.nth(i).click()
-                    await asyncio.sleep(2)
-                    return f"自动选择 Team 工作区 ({txt[:32]})", None
+                    if await cls._safe_click(btns.nth(i)):
+                        await asyncio.sleep(2)
+                        return f"自动选择 Team 工作区 ({txt[:32]})", None
 
         if allow_consent and ("sign-in-with-chatgpt" in cur.lower() or "consent" in cur.lower()):
             for bt in ("Allow", "Approve", "Authorize", "Continue", "Accept"):
                 loc = page.locator(f"button:has-text('{bt}')").first
-                if await loc.count() > 0 and await loc.is_visible() and await loc.is_enabled():
-                    await loc.click()
+                if await cls._safe_click(loc):
                     await asyncio.sleep(2.5)
                     return f"自动确认授权 ({bt})", None
 
@@ -1462,14 +1489,17 @@ class SiwcBrowserJobManager:
                         continue
 
                     if "auth.openai.com" in cur:
-                        act, human_reason = await self._try_auto_auth_step(
-                            page,
-                            email=acc.email,
-                            pwd_plain=pwd_plain,
-                            totp_plain=totp_plain,
-                            workspace_name=team_name,
-                            allow_consent=True,
-                        )
+                        try:
+                            act, human_reason = await self._try_auto_auth_step(
+                                page,
+                                email=acc.email,
+                                pwd_plain=pwd_plain,
+                                totp_plain=totp_plain,
+                                workspace_name=team_name,
+                                allow_consent=True,
+                            )
+                        except Exception:
+                            continue
                         if act:
                             if self._state:
                                 self._state["status"] = "running"
@@ -1484,29 +1514,33 @@ class SiwcBrowserJobManager:
                         continue
 
                     if "admin.openai.com/auth/tenant-picker" in cur:
-                        if team_name:
-                            tbtn = page.locator(f"button:has-text('{team_name}'), a:has-text('{team_name}'), [role='button']:has-text('{team_name}')").first
-                            if await tbtn.count() > 0 and await tbtn.is_visible():
-                                await tbtn.click()
-                                self._append_log(f"自动点选租户 {team_name}")
-                                await asyncio.sleep(3)
-                                continue
-                        btns = page.locator("main button, [role='button'], button")
-                        for i in range(min(await btns.count(), 12)):
-                            bt = (await btns.nth(i).inner_text()).strip()
-                            if bt and not any(k in bt.lower() for k in ("sign out", "log out", "logout", "privacy", "terms", "help", "another")):
-                                await btns.nth(i).click()
-                                self._append_log(f"自动点选租户 ({bt[:32]})")
-                                await asyncio.sleep(3)
-                                break
+                        try:
+                            if team_name:
+                                tbtn = page.locator(f"button:has-text('{team_name}'), a:has-text('{team_name}'), [role='button']:has-text('{team_name}')").first
+                                if await self._safe_click(tbtn):
+                                    self._append_log(f"自动点选租户 {team_name}")
+                                    await asyncio.sleep(3)
+                                    continue
+                            btns = page.locator("main button, [role='button'], button")
+                            for i in range(min(await btns.count(), 12)):
+                                bt = (await btns.nth(i).inner_text()).strip()
+                                if bt and not any(k in bt.lower() for k in ("sign out", "log out", "logout", "privacy", "terms", "help", "another")):
+                                    if await self._safe_click(btns.nth(i)):
+                                        self._append_log(f"自动点选租户 ({bt[:32]})")
+                                        await asyncio.sleep(3)
+                                        break
+                        except Exception:
+                            pass
                         continue
 
                     if "admin.openai.com/auth/logout" in cur or "admin.openai.com/auth/login" in cur:
-                        li = page.locator("button:has-text('Log in'), a:has-text('Log in')").first
-                        if await li.count() > 0 and await li.is_visible():
-                            await li.click()
-                            self._append_log("点击 admin.openai.com Log in")
-                            await asyncio.sleep(2.5)
+                        try:
+                            li = page.locator("button:has-text('Log in'), a:has-text('Log in')").first
+                            if await self._safe_click(li):
+                                self._append_log("点击 admin.openai.com Log in")
+                                await asyncio.sleep(2.5)
+                        except Exception:
+                            pass
                         continue
 
                     if "admin.openai.com" in cur and "/auth/" not in cur:
@@ -1514,41 +1548,44 @@ class SiwcBrowserJobManager:
                             self._state["status"] = "running"
                             self._state["needs_human_reason"] = None
                         last_human_msg = None
-                        res = await page.evaluate(
-                            """async (wsId) => {
-                                try {
-                                    let g = await fetch('/api/external-access/apps/dynamic_agent', { credentials: 'include' });
-                                    if ((g.status === 401 || g.status === 403) && wsId) {
-                                        await fetch('/auth/workspace-token', {
-                                            method: 'POST', credentials: 'include',
-                                            headers: {'Content-Type': 'application/json'},
-                                            body: JSON.stringify({ workspaceId: wsId, forceExchange: false })
+                        try:
+                            res = await page.evaluate(
+                                """async (wsId) => {
+                                    try {
+                                        let g = await fetch('/api/external-access/apps/dynamic_agent', { credentials: 'include' });
+                                        if ((g.status === 401 || g.status === 403) && wsId) {
+                                            await fetch('/auth/workspace-token', {
+                                                method: 'POST', credentials: 'include',
+                                                headers: {'Content-Type': 'application/json'},
+                                                body: JSON.stringify({ workspaceId: wsId, forceExchange: false })
+                                            });
+                                            g = await fetch('/api/external-access/apps/dynamic_agent', { credentials: 'include' });
+                                        }
+                                        const txt = await g.text();
+                                        if (!g.ok) return { stage: 'get_fail', status: g.status, text: txt.slice(0, 300) };
+                                        const data = JSON.parse(txt);
+                                        const ca = (data.permissions || []).find(x => x.name === 'chatgpt_allowance');
+                                        if (ca && ca.allowed === true) {
+                                            return { stage: 'already_allowed', generation: data.generation };
+                                        }
+                                        const pr = await fetch('/api/external-access/apps/dynamic_agent', {
+                                            method: 'PATCH', credentials: 'include',
+                                            headers: { 'Content-Type': 'application/json' },
+                                            body: JSON.stringify({
+                                                expected_generation: data.generation,
+                                                registration_revision: data.registration_revision,
+                                                permissions: { chatgpt_allowance: true }
+                                            })
                                         });
-                                        g = await fetch('/api/external-access/apps/dynamic_agent', { credentials: 'include' });
+                                        return { stage: 'patched', status: pr.status, text: (await pr.text()).slice(0, 400) };
+                                    } catch (e) {
+                                        return { stage: 'exception', err: String(e) };
                                     }
-                                    const txt = await g.text();
-                                    if (!g.ok) return { stage: 'get_fail', status: g.status, text: txt.slice(0, 300) };
-                                    const data = JSON.parse(txt);
-                                    const ca = (data.permissions || []).find(x => x.name === 'chatgpt_allowance');
-                                    if (ca && ca.allowed === true) {
-                                        return { stage: 'already_allowed', generation: data.generation };
-                                    }
-                                    const pr = await fetch('/api/external-access/apps/dynamic_agent', {
-                                        method: 'PATCH', credentials: 'include',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({
-                                            expected_generation: data.generation,
-                                            registration_revision: data.registration_revision,
-                                            permissions: { chatgpt_allowance: true }
-                                        })
-                                    });
-                                    return { stage: 'patched', status: pr.status, text: (await pr.text()).slice(0, 400) };
-                                } catch (e) {
-                                    return { stage: 'exception', err: String(e) };
-                                }
-                            }""",
-                            ws_id,
-                        )
+                                }""",
+                                ws_id,
+                            )
+                        except Exception:
+                            continue
                         if res.get("stage") == "already_allowed":
                             enabled = True
                             self._append_log("OSS 开关 (chatgpt_allowance) 已处于开启状态 ✅")
