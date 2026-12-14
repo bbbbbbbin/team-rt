@@ -8,9 +8,10 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from backend.crypto import utcnow
 from backend.database import SessionLocal
-from backend.models import Account, DeletedAccount
+from backend.models import Account, DeletedAccount, SiwcPoolAccount
 from backend.services.backup_service import create_sqlite_backup
 from backend.services.settings_service import get_runtime_settings, write_log
+from backend.services.siwc_service import ensure_valid_siwc_access_token
 from backend.services.token_service import refresh_account_token
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,39 @@ class RefreshScheduler:
         outcomes = await asyncio.gather(*(_refresh_one(acc_id) for acc_id in due_ids))
         refreshed = sum(1 for ok in outcomes if ok)
         failed = len(outcomes) - refreshed
+
+        # Also pre-refresh SIWC pool accounts that have passed earliest_refresh_at
+        siwc_db = SessionLocal()
+        try:
+            now = utcnow()
+            siwc_due_ids = [
+                p.id
+                for p in siwc_db.query(SiwcPoolAccount)
+                .filter(
+                    SiwcPoolAccount.refresh_token_enc.isnot(None),
+                    SiwcPoolAccount.status.in_(["ready", "cooling"]),
+                )
+                .all()
+                if (p.earliest_refresh_at is not None and now >= p.earliest_refresh_at)
+                or (p.at_expires_at is not None and p.at_expires_at <= now + timedelta(minutes=6))
+            ]
+        finally:
+            siwc_db.close()
+
+        if siwc_due_ids:
+            siwc_sem = asyncio.Semaphore(3)
+
+            async def _refresh_siwc(pid: int) -> None:
+                async with siwc_sem:
+                    wdb = SessionLocal()
+                    try:
+                        await ensure_valid_siwc_access_token(wdb, pid, force_refresh=False)
+                    except Exception:
+                        pass
+                    finally:
+                        wdb.close()
+
+            await asyncio.gather(*(_refresh_siwc(pid) for pid in siwc_due_ids))
 
         return {"checked": len(due_ids), "refreshed": refreshed, "failed": failed}
 

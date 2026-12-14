@@ -248,3 +248,116 @@ class DeletedAccount(Base):
 
     deleted_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     deleted_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class SiwcPoolAccount(Base):
+    """Official Sign-in-with-ChatGPT (SIWC) credential entry in the standalone /pool gateway."""
+
+    __tablename__ = "siwc_pool_accounts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    label: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    siwc_email: Mapped[str] = mapped_column(String(255), default="", nullable=False, index=True)
+    workspace_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    subject: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
+    group_name: Mapped[str] = mapped_column(String(64), default="default", nullable=False, index=True)
+
+    # Dynamic OAuth client registration identity (MUST reuse issued oaiapp_* client_id)
+    client_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    ext_agent_host_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    scopes: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    # Fernet-encrypted SIWC token bundle
+    access_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    refresh_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    id_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    at_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    earliest_refresh_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_refresh_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # Live model catalog synced from GET https://api.openai.com/v1/models
+    cached_models_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    models_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # Optional proxy isolation settings
+    use_proxy: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    proxy_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    # Scheduling weights & health state
+    weight: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    # ready | cooling | ineligible | reauth_required | disabled
+    status: Mapped[str] = mapped_column(String(32), default="ready", nullable=False, index=True)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    consecutive_errors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    last_probe_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_probe_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_probe_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    total_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_errors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class GatewayApiKey(Base):
+    """Bearer API key (sk-tr-...) for calling the OpenAI-compatible SIWC gateway."""
+
+    __tablename__ = "gateway_api_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    key_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    group_name: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    # least_inflight | round_robin | priority
+    strategy: Mapped[str] = mapped_column(String(32), default="least_inflight", nullable=False)
+    sticky_ttl_seconds: Mapped[int] = mapped_column(Integer, default=600, nullable=False)
+    use_account_proxy: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    model_aliases_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rpm_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+
+    total_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class GatewayRequestLog(Base):
+    """Recent API gateway invocation audit log (non-sensitive metadata & token usage)."""
+
+    __tablename__ = "gateway_request_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    api_key_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("gateway_api_keys.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    pool_account_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("siwc_pool_accounts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    endpoint: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    upstream_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    stream: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    status_code: Mapped[int] = mapped_column(Integer, default=200, nullable=False, index=True)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failover_attempts: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)

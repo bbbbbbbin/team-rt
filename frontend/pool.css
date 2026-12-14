@@ -1,0 +1,655 @@
+.pool-body {
+  min-height: 100vh;
+  background: radial-gradient(circle at 12% 0%, rgba(16, 185, 129, 0.08), transparent 36%),
+              radial-gradient(circle at 88% 4%, rgba(34, 211, 238, 0.08), transparent 36%),
+              var(--bg-canvas);
+}
+
+.pool-shell {
+  max-width: 1460px;
+  margin: 0 auto;
+  padding: 18px 24px 48px;
+}
+
+.pool-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  margin-bottom: 16px;
+}
+
+.pool-topbar-left,
+.pool-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pool-driver-badge {
+  font-size: 12px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  font-weight: 600;
+}
+
+.pool-endpoint-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+}
+
+.pool-endpoint-pill code {
+  color: var(--cyan);
+}
+
+.pool-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.pool-kpi-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+}
+
+.pool-kpi-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+.pool-kpi-value {
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.pool-kpi-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pool-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+
+.pool-tab {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  padding: 9px 16px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.pool-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.pool-tab.active {
+  background: var(--emerald-soft);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: var(--emerald);
+}
+
+.pool-panel {
+  display: none;
+}
+
+.pool-panel.active {
+  display: block;
+}
+
+.pool-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.pool-toolbar-left,
+.pool-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pool-input,
+.pool-select {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 7px 11px;
+  font-size: 13px;
+  min-width: 170px;
+}
+
+.pool-input-sm {
+  min-width: 100px;
+  width: 112px;
+}
+
+.pool-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+}
+
+.pool-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.pool-card-head h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+
+.pool-card-head p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.pool-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 16px;
+}
+
+.pool-two-col-keys {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.pool-inline-controls {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.pool-inline-controls .pool-input {
+  flex: 1 1 180px;
+}
+
+.pool-eligible-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 520px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.pool-eligible-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.pool-eligible-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.pool-eligible-email {
+  font-weight: 600;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pool-eligible-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.pool-eligible-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pool-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.pool-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pool-split-row,
+.pool-copy-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.pool-copy-row input {
+  flex: 1;
+}
+
+.pool-step-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.pool-manual-step2 {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pool-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.pool-checkbox-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--emerald);
+}
+
+.pool-table-wrap {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow-x: auto;
+}
+
+.pool-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.pool-table th {
+  text-align: left;
+  padding: 11px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.pool-table td {
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(36, 48, 64, 0.55);
+  vertical-align: middle;
+}
+
+.pool-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.pool-table tbody tr:hover {
+  background: rgba(30, 39, 54, 0.45);
+}
+
+.pool-empty {
+  text-align: center;
+  color: var(--text-muted);
+  padding: 36px 16px !important;
+}
+
+.pool-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.pool-badge-ready {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.pool-badge-cooling,
+.pool-badge-needs_human {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.pool-badge-ineligible,
+.pool-badge-reauth_required,
+.pool-badge-failed {
+  background: var(--crimson-soft);
+  color: var(--crimson);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.pool-badge-disabled,
+.pool-badge-cancelled {
+  background: rgba(110, 125, 145, 0.16);
+  color: var(--text-secondary);
+  border-color: var(--border);
+}
+
+.pool-badge-cyan,
+.pool-badge-running {
+  background: var(--cyan-soft);
+  color: var(--cyan);
+  border-color: rgba(34, 211, 238, 0.35);
+}
+
+.pool-job-card {
+  background: var(--bg-surface);
+  border: 1px solid rgba(34, 211, 238, 0.4);
+  border-radius: var(--radius-lg);
+  padding: 14px 18px;
+  margin-bottom: 16px;
+}
+
+.pool-job-card.needs-human {
+  border-color: rgba(245, 158, 11, 0.65);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25);
+}
+
+.pool-job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pool-job-title-row,
+.pool-job-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pool-job-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--cyan);
+}
+
+.pool-human-banner {
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.pool-job-logs {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+
+.pool-secret-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  background: var(--emerald-soft);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  border-radius: var(--radius-lg);
+}
+
+.pool-secret-banner code {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 3px 8px;
+  background: var(--bg-canvas);
+  border-radius: var(--radius-sm);
+  color: var(--emerald);
+  word-break: break-all;
+}
+
+.pool-snippet-block {
+  margin-bottom: 12px;
+}
+
+.pool-snippet-block:last-child {
+  margin-bottom: 0;
+}
+
+.pool-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.pool-code {
+  margin: 0;
+  padding: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  color: #cbd5e1;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.pool-pg-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.pool-pg-inputs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pool-pg-output {
+  margin: 14px 0 0;
+  padding: 14px 16px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.pool-row-actions {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.pool-err-hint {
+  font-size: 11.5px;
+  color: var(--crimson);
+  margin-top: 3px;
+  max-width: 280px;
+  word-break: break-word;
+}
+
+.pool-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(4, 7, 11, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.pool-modal-card {
+  width: 100%;
+  max-width: 560px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+}
+
+.pool-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.pool-modal-head h3 {
+  margin: 0;
+}
+
+.pool-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.pool-toast-host {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pool-toast {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 13px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.pool-toast.ok {
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+.pool-toast.err {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fecaca;
+}
+
+.text-right {
+  text-align: right;
+}
+
+.nav-item-link {
+  text-decoration: none;
+}
+
+.badge-emerald {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+@media (max-width: 1120px) {
+  .pool-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pool-two-col,
+  .pool-two-col-keys,
+  .pool-pg-controls {
+    grid-template-columns: 1fr;
+  }
+}

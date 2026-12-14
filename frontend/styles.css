@@ -237,6 +237,8 @@ code {
 
 .badge-cyan { background: var(--cyan-soft); color: var(--cyan); }
 .badge-amber { background: var(--amber-soft); color: var(--amber); }
+.badge-emerald { background: var(--emerald-soft); color: var(--emerald); }
+.nav-item-link { text-decoration: none; }
 
 .sidebar-footer {
   border-top: 1px solid var(--border);

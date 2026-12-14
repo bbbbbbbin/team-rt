@@ -13,10 +13,11 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import get_settings
 from backend.database import init_db
-from backend.routers import accounts, auth, exports, login_tasks, novnc_proxy, profiles, settings, teams
+from backend.routers import accounts, auth, exports, gateway, login_tasks, novnc_proxy, pool, profiles, settings, teams
 from backend.services.login_worker import login_queue
 from backend.services.profile_service import profile_browser_manager
 from backend.services.scheduler import refresh_scheduler
+from backend.services.siwc_service import siwc_browser_manager
 from backend.version import get_build_info
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -39,6 +40,7 @@ async def lifespan(_app: FastAPI):
     finally:
         refresh_scheduler.stop()
         await login_queue.stop()
+        await siwc_browser_manager.cancel_active()
         await profile_browser_manager.close_active()
 
 
@@ -80,6 +82,8 @@ def create_app() -> FastAPI:
     app.include_router(exports.router)
     app.include_router(settings.router)
     app.include_router(novnc_proxy.router)
+    app.include_router(pool.router)
+    app.include_router(gateway.router)
 
     if FRONTEND_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
@@ -90,6 +94,13 @@ def create_app() -> FastAPI:
             html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
             # Auto-bust browser cache for styles.css & app.js on every code change
             html = re.sub(r"(/static/(?:styles\.css|app\.js))\?v=[^\"']+", rf"\1?v={build}", html)
+            return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
+        @app.get("/pool", include_in_schema=False)
+        def serve_pool() -> HTMLResponse:
+            build = get_build_info()["build"]
+            html = (FRONTEND_DIR / "pool.html").read_text(encoding="utf-8")
+            html = re.sub(r"(/static/(?:styles\.css|pool\.css|pool\.js))\?v=[^\"']+", rf"\1?v={build}", html)
             return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
     return app

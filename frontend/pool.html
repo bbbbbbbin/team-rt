@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SIWC 号池网关 · Team-RT</title>
+  <link rel="stylesheet" href="/static/styles.css?v=1" />
+  <link rel="stylesheet" href="/static/pool.css?v=1" />
+</head>
+<body class="pool-body">
+  <!-- Admin Password Gate (reuses /api/auth/login) -->
+  <div id="poolAdminGate" class="gate-overlay hidden">
+    <div class="gate-card">
+      <div class="brand-mark">
+        <span class="brand-dot"></span>
+        <span>SIWC POOL GATEWAY</span>
+      </div>
+      <h2>管理员验证</h2>
+      <p class="muted">当前实例已启用后台密码保护，解锁后进入 SIWC 官方号池与反代网关。</p>
+      <form id="poolAdminLoginForm">
+        <label class="field">
+          <span>后台密码</span>
+          <input type="password" id="poolAdminPasswordInput" placeholder="输入管理密码" required autocomplete="current-password" />
+        </label>
+        <div id="poolAdminLoginError" class="error-inline hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">解锁网关控制台</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Host -->
+  <div id="poolToastHost" class="pool-toast-host"></div>
+
+  <!-- Main Standalone Pool Shell -->
+  <div id="poolShell" class="pool-shell">
+    <header class="pool-topbar">
+      <div class="pool-topbar-left">
+        <div class="brand-mark">
+          <span class="brand-dot"></span>
+          <span>SIWC 号池网关</span>
+        </div>
+        <span class="pool-driver-badge">官方 Sign in with ChatGPT</span>
+        <span class="version-pill mono" id="poolVersionPill">v1.0</span>
+      </div>
+      <div class="pool-topbar-right">
+        <div class="pool-endpoint-pill">
+          <span class="muted">Base URL</span>
+          <code id="poolBaseUrlText" class="mono">/v1</code>
+          <button type="button" class="btn btn-xs btn-ghost" id="btnCopyBaseUrl">复制</button>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshPoolAll">↻ 刷新</button>
+        <a href="/" class="btn btn-sm btn-ghost">← 返回主控台</a>
+      </div>
+    </header>
+
+    <!-- Live KPI Strip -->
+    <section class="pool-kpi-grid">
+      <div class="pool-kpi-card">
+        <div class="pool-kpi-label">就绪号池</div>
+        <div class="pool-kpi-value mono text-emerald" id="kpiReadyCount">0 / 0</div>
+        <div class="pool-kpi-sub" id="kpiInflightSub">当前并发 0</div>
+      </div>
+      <div class="pool-kpi-card">
+        <div class="pool-kpi-label">冷却 / 无资格 / 待重登</div>
+        <div class="pool-kpi-value mono" id="kpiHealthBreakdown">0 / 0 / 0</div>
+        <div class="pool-kpi-sub">自动过滤 ineligible 账号</div>
+      </div>
+      <div class="pool-kpi-card">
+        <div class="pool-kpi-label">池内可用模型</div>
+        <div class="pool-kpi-value mono text-cyan" id="kpiModelCount">0</div>
+        <div class="pool-kpi-sub" id="kpiModelSample">等待同步 /v1/models</div>
+      </div>
+      <div class="pool-kpi-card">
+        <div class="pool-kpi-label">网关 API Key</div>
+        <div class="pool-kpi-value mono" id="kpiKeyCount">0 / 0</div>
+        <div class="pool-kpi-sub">支持 /v1/responses 与 /v1/chat/completions</div>
+      </div>
+      <div class="pool-kpi-card">
+        <div class="pool-kpi-label">24h 调用 / 成功率</div>
+        <div class="pool-kpi-value mono" id="kpiReq24h">0 · 100%</div>
+        <div class="pool-kpi-sub mono" id="kpiTok24h">0 in · 0 out · 0ms</div>
+      </div>
+    </section>
+
+    <!-- Primary Tab Navigation -->
+    <nav class="pool-tabs" role="tablist">
+      <button type="button" class="pool-tab active" data-tab="accounts">◈ 号池账号管理</button>
+      <button type="button" class="pool-tab" data-tab="onboard">⚡ SIWC 授权 &amp; OSS 开关</button>
+      <button type="button" class="pool-tab" data-tab="keys">🔑 API Key 与路由</button>
+      <button type="button" class="pool-tab" data-tab="playground">▶ 在线测试台 &amp; 日志</button>
+    </nav>
+
+    <!-- TAB 1: Pool Accounts -->
+    <main class="pool-content">
+      <section id="tab-accounts" class="pool-panel active">
+        <div class="pool-toolbar">
+          <div class="pool-toolbar-left">
+            <input type="text" id="accSearchInput" class="pool-input" placeholder="搜索标签 / 邮箱 / 空间 / 分组 / client_id..." />
+            <select id="accGroupFilter" class="pool-select">
+              <option value="">全部分组</option>
+            </select>
+            <select id="accStatusFilter" class="pool-select">
+              <option value="">全部状态</option>
+              <option value="ready">就绪 (ready)</option>
+              <option value="cooling">冷却中 (cooling)</option>
+              <option value="ineligible">无资格 (ineligible)</option>
+              <option value="reauth_required">待重登 (reauth_required)</option>
+              <option value="disabled">已停用 (disabled)</option>
+            </select>
+          </div>
+          <div class="pool-toolbar-right">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnProbeAllPool">🩺 批量真实探活</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnJumpOnboard">+ 接入新 SIWC 账号</button>
+          </div>
+        </div>
+
+        <div class="pool-table-wrap">
+          <table class="pool-table">
+            <thead>
+              <tr>
+                <th>号池账号 / 空间</th>
+                <th>状态</th>
+                <th>分组 / 调度 / 代理</th>
+                <th>模型 &amp; 探活</th>
+                <th>调用统计 / Token</th>
+                <th>AT 到期</th>
+                <th class="text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="poolAccountsTbody">
+              <tr><td colspan="7" class="pool-empty">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 2: SIWC Onboarding & OSS Toggle -->
+      <section id="tab-onboard" class="pool-panel">
+        <!-- Live Native CloakBrowser Job Monitor -->
+        <div id="browserJobCard" class="pool-job-card hidden">
+          <div class="pool-job-head">
+            <div class="pool-job-title-row">
+              <span class="pool-job-dot" id="browserJobDot"></span>
+              <strong id="browserJobTitle">原生 CloakBrowser 任务</strong>
+              <span class="pool-badge" id="browserJobStatusBadge">running</span>
+            </div>
+            <div class="pool-job-actions">
+              <a href="/novnc/vnc.html?autoconnect=true&resize=scale" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" id="btnOpenNoVnc">🖥 打开 noVNC 实时画面 ↗</a>
+              <button type="button" class="btn btn-sm btn-danger" id="btnCancelBrowserJob">停止任务</button>
+            </div>
+          </div>
+          <div id="browserJobHumanBanner" class="pool-human-banner hidden"></div>
+          <pre id="browserJobLogs" class="pool-job-logs mono"></pre>
+        </div>
+
+        <div class="pool-two-col">
+          <!-- Left: Native CloakBrowser 1-Click from Team-RT -->
+          <div class="pool-card">
+            <div class="pool-card-head">
+              <div>
+                <h3>从 Team-RT 一键自动接入（原生 CloakBrowser）</h3>
+                <p class="muted">默认全自动执行（自动登录 / 2FA / 选空间 / 开 OSS / SIWC 授权 + 真实探活）；遇人机验证或邮箱码时自动挂起转 noVNC 手动接管。</p>
+              </div>
+            </div>
+            <div class="pool-inline-controls">
+              <input type="text" id="eligibleSearchInput" class="pool-input" placeholder="搜索邮箱 / 空间名 / 账号ID..." />
+              <select id="eligibleRoleFilter" class="pool-select">
+                <option value="">全部角色</option>
+                <option value="owner">仅母号 (owner)</option>
+                <option value="member">仅子号 (member)</option>
+              </select>
+              <input type="text" id="autoDefaultGroup" class="pool-input pool-input-sm" value="default" placeholder="入池分组" title="自动 SIWC 入池的目标分组" />
+              <button type="button" class="btn btn-sm btn-secondary" id="btnSearchEligible">查询</button>
+            </div>
+            <div class="pool-eligible-list" id="eligibleAccountsList">
+              <div class="pool-empty">加载 Team-RT 账号列表中...</div>
+            </div>
+          </div>
+
+          <!-- Right: Manual Official SIWC OAuth (Any Plus / Pro / External Team) -->
+          <div class="pool-card">
+            <div class="pool-card-head">
+              <div>
+                <h3>手动官方 SIWC 接入（支持任意 Plus / Pro / 外部 Team）</h3>
+                <p class="muted">生成官方 `auth.openai.com` PKCE + 动态客户端注册链接，在任意浏览器完成登录后粘贴回调 URL 即可换 Token 并探活入池。</p>
+              </div>
+            </div>
+
+            <div class="pool-form-grid">
+              <label class="field">
+                <span>自定义标签（可选）</span>
+                <input type="text" id="manualLabel" placeholder="例如：个人 Plus 主号 / Team1795622670 母号" />
+              </label>
+              <label class="field">
+                <span>所属分组</span>
+                <input type="text" id="manualGroup" value="default" placeholder="default" />
+              </label>
+              <label class="field">
+                <span>工作区备注（可选）</span>
+                <input type="text" id="manualWorkspace" placeholder="例如：Team1795622670 或 Plus" />
+              </label>
+              <label class="field">
+                <span>Agent 名称提示 / 回调端口</span>
+                <div class="pool-split-row">
+                  <input type="text" id="manualAgentHint" value="Team-RT Pool" />
+                  <input type="number" id="manualPort" value="1455" min="1024" max="65535" style="width:96px" />
+                </div>
+              </label>
+            </div>
+
+            <div class="pool-step-actions">
+              <button type="button" class="btn btn-primary" id="btnManualStart">① 生成官方 SIWC 授权链接</button>
+            </div>
+
+            <div id="manualStep2Box" class="pool-manual-step2 hidden">
+              <label class="field">
+                <span>官方授权链接（在新标签页或本机浏览器中打开并完成同意授权）</span>
+                <div class="pool-copy-row">
+                  <input type="text" id="manualAuthUrlInput" class="mono" readonly />
+                  <button type="button" class="btn btn-sm btn-secondary" id="btnCopyManualUrl">复制</button>
+                  <a id="btnOpenManualUrl" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">打开 ↗</a>
+                </div>
+              </label>
+              <label class="field">
+                <span>② 粘贴授权后跳转的完整回调 URL（`http://127.0.0.1:.../auth/callback?code=...&amp;client_id=...`）</span>
+                <textarea id="manualCallbackInput" rows="3" class="mono" placeholder="浏览器提示无法访问 127.0.0.1 时，直接把地址栏整段 URL 复制粘贴到这里..."></textarea>
+              </label>
+              <div class="pool-step-actions">
+                <button type="button" class="btn btn-primary" id="btnManualComplete">② 换取 Token 并真实探活入池</button>
+                <span class="muted" id="manualStatusText"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: API Keys & Routing -->
+      <section id="tab-keys" class="pool-panel">
+        <div id="newKeyBanner" class="pool-secret-banner hidden">
+          <div>
+            <strong>新 API Key 已生成（明文仅展示这一次，请立即保存）：</strong>
+            <code id="newKeyPlaintext" class="mono"></code>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="btnCopyNewKey">复制 Key</button>
+        </div>
+
+        <div class="pool-two-col pool-two-col-keys">
+          <div class="pool-card">
+            <div class="pool-card-head">
+              <div>
+                <h3>创建网关 API Key</h3>
+                <p class="muted">兼容所有 OpenAI SDK / Cursor / Cherry Studio / OpenWebUI / Codex 客户端。</p>
+              </div>
+            </div>
+            <form id="createKeyForm" class="pool-form-stack">
+              <label class="field">
+                <span>Key 名称</span>
+                <input type="text" id="keyNameInput" placeholder="例如：主力编程 / Cherry Studio" required />
+              </label>
+              <div class="pool-form-grid">
+                <label class="field">
+                  <span>路由分组（留空=全部）</span>
+                  <input type="text" id="keyGroupInput" placeholder="留空或填 default" />
+                </label>
+                <label class="field">
+                  <span>调度策略</span>
+                  <select id="keyStrategySelect">
+                    <option value="least_inflight">最小并发加权 (推荐)</option>
+                    <option value="round_robin">轮询 (round_robin)</option>
+                    <option value="priority">优先级优先 (priority)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>粘性会话 TTL（秒）</span>
+                  <input type="number" id="keyStickyInput" value="600" min="0" max="86400" />
+                </label>
+                <label class="field">
+                  <span>每分钟限流 RPM（0=不限）</span>
+                  <input type="number" id="keyRpmInput" value="0" min="0" max="10000" />
+                </label>
+              </div>
+              <label class="pool-checkbox-row">
+                <input type="checkbox" id="keyUseProxyCheck" checked />
+                <span>按号池账号隔离出口代理（推荐，避免多号同 IP 串联风控）</span>
+              </label>
+              <label class="field">
+                <span>模型别名映射 JSON（可选，例如将常用模型名映射到实测 SIWC 模型）</span>
+                <textarea id="keyAliasesInput" rows="3" class="mono" placeholder='{"gpt-5": "gpt-6.2-sol", "default": "gpt-6.3-astra"}'></textarea>
+              </label>
+              <button type="submit" class="btn btn-primary">+ 生成 API Key</button>
+            </form>
+          </div>
+
+          <div class="pool-card">
+            <div class="pool-card-head">
+              <div>
+                <h3>客户端接入示例</h3>
+                <p class="muted">将下面 `YOUR_API_KEY` 替换为左侧生成的 `sk-tr-...` 即可直接调用。</p>
+              </div>
+            </div>
+            <div class="pool-snippet-block">
+              <div class="pool-snippet-head">
+                <span>Chat Completions (`POST /v1/chat/completions`)</span>
+                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetChatCurl">复制</button>
+              </div>
+              <pre id="snippetChatCurl" class="pool-code mono"></pre>
+            </div>
+            <div class="pool-snippet-block">
+              <div class="pool-snippet-head">
+                <span>Native Responses (`POST /v1/responses`)</span>
+                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetRespCurl">复制</button>
+              </div>
+              <pre id="snippetRespCurl" class="pool-code mono"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="pool-table-wrap" style="margin-top:16px">
+          <table class="pool-table">
+            <thead>
+              <tr>
+                <th>名称 / 前缀</th>
+                <th>状态</th>
+                <th>分组 / 策略 / 粘性</th>
+                <th>代理隔离 / RPM</th>
+                <th>模型别名</th>
+                <th>调用 / Token</th>
+                <th class="text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="gatewayKeysTbody">
+              <tr><td colspan="7" class="pool-empty">暂无 API Key</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 4: Playground & Request Logs -->
+      <section id="tab-playground" class="pool-panel">
+        <div class="pool-card">
+          <div class="pool-card-head">
+            <div>
+              <h3>在线测试台（直连真实 SIWC 号池路由）</h3>
+              <p class="muted">用于即时验证号池调度、模型可用性与响应延迟，不需要先建外部客户端。</p>
+            </div>
+          </div>
+          <div class="pool-pg-controls">
+            <label class="field">
+              <span>模型</span>
+              <input type="text" id="pgModelInput" list="pgModelList" placeholder="如 gpt-6.2-sol" />
+              <datalist id="pgModelList"></datalist>
+            </label>
+            <label class="field">
+              <span>目标号池账号（可选）</span>
+              <select id="pgAccountSelect">
+                <option value="">自动路由调度</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>路由分组</span>
+              <input type="text" id="pgGroupInput" placeholder="留空=全部" />
+            </label>
+            <label class="field">
+              <span>推理档位（可选）</span>
+              <select id="pgEffortSelect">
+                <option value="">默认</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </label>
+          </div>
+          <div class="pool-pg-inputs">
+            <label class="field">
+              <span>System Prompt（可选）</span>
+              <input type="text" id="pgSystemInput" placeholder="例如：You are a concise assistant." />
+            </label>
+            <label class="field">
+              <span>测试提示词</span>
+              <textarea id="pgPromptInput" rows="3" placeholder="输入测试内容，例如：用一句话介绍你自己并回复 OK">Reply with OK and your model readiness.</textarea>
+            </label>
+          </div>
+          <div class="pool-step-actions">
+            <button type="button" class="btn btn-primary" id="btnRunPlayground">▶ 发送测试请求</button>
+            <span class="mono muted" id="pgMetaLine"></span>
+          </div>
+          <pre id="pgOutputBox" class="pool-pg-output hidden"></pre>
+        </div>
+
+        <div class="pool-card" style="margin-top:16px">
+          <div class="pool-toolbar" style="margin-bottom:10px">
+            <div class="pool-toolbar-left">
+              <h3 style="margin:0">最近调用日志</h3>
+              <select id="logStatusFilter" class="pool-select">
+                <option value="">全部状态</option>
+                <option value="ok">仅成功 (2xx)</option>
+                <option value="error">仅失败 (4xx/5xx)</option>
+              </select>
+            </div>
+            <div class="pool-toolbar-right">
+              <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshLogs">↻ 刷新日志</button>
+            </div>
+          </div>
+          <div class="pool-table-wrap">
+            <table class="pool-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>来源 Key</th>
+                  <th>命中号池</th>
+                  <th>接口 / 模型</th>
+                  <th>状态 / 重试</th>
+                  <th>耗时</th>
+                  <th>Token (in/out)</th>
+                  <th>备注</th>
+                </tr>
+              </thead>
+              <tbody id="gatewayLogsTbody">
+                <tr><td colspan="8" class="pool-empty">暂无调用记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Edit Pool Account Modal -->
+  <div id="editPoolModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card">
+      <div class="pool-modal-head">
+        <h3 id="editPoolModalTitle">编辑号池账号</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseEditModal">✕</button>
+      </div>
+      <form id="editPoolForm" class="pool-form-stack">
+        <input type="hidden" id="editPoolId" />
+        <div class="pool-form-grid">
+          <label class="field">
+            <span>标签</span>
+            <input type="text" id="editPoolLabel" />
+          </label>
+          <label class="field">
+            <span>分组</span>
+            <input type="text" id="editPoolGroup" />
+          </label>
+          <label class="field">
+            <span>权重 (1-100)</span>
+            <input type="number" id="editPoolWeight" min="1" max="100" />
+          </label>
+          <label class="field">
+            <span>优先级 (越小越优先)</span>
+            <input type="number" id="editPoolPriority" min="1" max="1000" />
+          </label>
+          <label class="field">
+            <span>最大并发</span>
+            <input type="number" id="editPoolMaxConc" min="1" max="50" />
+          </label>
+          <label class="field">
+            <span>启用状态</span>
+            <select id="editPoolStatus">
+              <option value="ready">启用 (ready)</option>
+              <option value="disabled">停用 (disabled)</option>
+            </select>
+          </label>
+        </div>
+        <label class="pool-checkbox-row">
+          <input type="checkbox" id="editPoolUseProxy" />
+          <span>启用出口代理隔离</span>
+        </label>
+        <label class="field">
+          <span>自定义代理覆写（留空则自动复用关联账号代理 / 全局代理）</span>
+          <input type="text" id="editPoolProxyUrl" placeholder="http://user:pass@host:port 或 socks5://..." />
+        </label>
+        <div class="pool-modal-footer">
+          <button type="button" class="btn btn-secondary" id="btnCancelEditModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/pool.js?v=1"></script>
+</body>
+</html>
