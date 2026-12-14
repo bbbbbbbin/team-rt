@@ -74,6 +74,7 @@ class AccountOut(BaseModel):
     has_totp: bool = False
     totp_rotated: bool = False
     totp_rotated_at: str | None = None
+    has_recovery_codes: bool = False
     has_at: bool = False
     has_rt: bool = False
     has_st: bool = False
@@ -97,6 +98,13 @@ class AccountOut(BaseModel):
     pending_in_teams: list[dict[str, Any]] = Field(default_factory=list)
     owned_teams: list[dict[str, Any]] = Field(default_factory=list)
     owned_team_count: int = 0
+    co_owner_emails: list[str] = Field(default_factory=list)
+    team_member_emails: list[str] = Field(default_factory=list)
+    active_space_count: int = 0
+    dual_owner_status: str = "none"  # yes | no | none
+    exit_region: str | None = None
+    last_exit_ip: str | None = None
+    proxy_session_nonce: int = 0
     nearest_team_expiry: str | None = None
     has_banned_team: bool = False
     created_at: str
@@ -204,6 +212,11 @@ class TeamOut(BaseModel):
     owner_auth_status: str
     owner_has_at: bool
     owner_has_rt: bool
+    owner_label: str | None = None
+    owner_notes: str | None = None
+    owner_has_totp: bool = False
+    owner_totp_rotated: bool = False
+    owner_has_recovery_codes: bool = False
     account_id: str
     name: str
     plan_type: str
@@ -217,6 +230,8 @@ class TeamOut(BaseModel):
     has_dual_owner: bool = False
     co_owner_emails: list[str] = Field(default_factory=list)
     pending_owner_emails: list[str] = Field(default_factory=list)
+    member_emails: list[str] = Field(default_factory=list)
+    pending_invite_emails: list[str] = Field(default_factory=list)
     active_until: str | None = None
     renewal_date: str | None = None
     workspace_created_at: str | None = None
@@ -374,14 +389,31 @@ class ExportRequest(BaseModel):
         "cpa_zip",
     ] = "rt_only"
     role: Literal["all", "owner", "member"] = "all"
+    # Unified account-level filters
+    account_search: str = ""
+    auth_status: str = "all"
+    totp_status: Literal["all", "rotated", "unrotated", "has", "none", "has_recovery"] = "all"
+    label: str = "all"
+    email_domain: str = "all"
+    at_status: Literal["all", "valid", "expired", "missing"] = "all"
+    has_st: bool | None = None
+    created_from: str = ""
+    created_to: str = ""
+    # Unified team/space-level filters
     team_id: int | None = None
     team_ids: list[int] | None = None
-    team_status: Literal["all", "active", "expired", "deactivated"] = "all"
-    team_expiry: Literal["all", "expired", "3d", "7d", "15d", "30d"] = "all"
+    team_status: Literal["all", "active", "expired", "deactivated", "attention"] = "all"
+    team_expiry: Literal["all", "expired", "3d", "7d", "15d", "30d", "missing"] = "all"
+    expiry_from: str = ""
+    expiry_to: str = ""
+    team_created_from: str = ""
+    team_created_to: str = ""
     team_search: str = ""
     co_owner_email: str = ""
     member_account_id: int | None = None
-    dual_owner: Literal["all", "yes", "no"] = "all"
+    has_seats: bool | None = None
+    pending_invites: Literal["all", "yes", "no"] = "all"
+    dual_owner: Literal["all", "yes", "no", "no_incl_pending"] = "all"
     space_count: Literal["all", "none", "single", "multi"] = "all"
     workspace_role: Literal[
         "all",
@@ -391,6 +423,7 @@ class ExportRequest(BaseModel):
         "account-admin",
         "standard-user",
     ] = "all"
+    sort_by: Literal["default", "created_desc", "email_asc", "team_exp_asc", "team_exp_desc"] = "default"
     exclude_banned: bool = False
     account_ids: list[int] | None = None
     only_with_rt: bool = True
@@ -480,6 +513,11 @@ class BrowserProfileOut(BaseModel):
     email: str
     account_role: str
     auth_status: str
+    label: str | None = None
+    has_totp: bool = False
+    totp_rotated: bool = False
+    owned_team_count: int = 0
+    team_names: list[str] = Field(default_factory=list)
     has_at: bool = False
     has_rt: bool = False
     has_st: bool = False

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Team-RT · ChatGPT Team 席位与 RT/AT 管理器</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <!-- Optional Admin Password Gate -->
@@ -163,16 +163,22 @@
               <button type="button" class="seg-btn" data-team-status="deactivated">⛔ 空间已封禁</button>
               <button type="button" class="seg-btn" data-team-status="attention">过期 / 异常</button>
             </div>
-            <select id="teamSeatsFilter" class="input-compact" title="按剩余空位筛选">
-              <option value="all" selected>空位：全部</option>
-              <option value="avail">有空位 (&gt;0)</option>
-              <option value="full">已满 (0)</option>
-            </select>
             <select id="teamDualOwnerFilter" class="input-compact" title="按空间所有者人数筛选">
               <option value="all" selected>所有者：全部</option>
               <option value="no">无双所有者 (&lt;2)</option>
               <option value="no_incl_pending">含待邀仍无双所有者</option>
               <option value="yes">已配双所有者 (≥2)</option>
+            </select>
+            <select id="teamOwnerTotpFilter" class="input-compact" title="按母号 2FA 状态筛选">
+              <option value="all" selected>母号 2FA：全部</option>
+              <option value="rotated">🔒 已改 2FA</option>
+              <option value="unrotated">未改 2FA</option>
+              <option value="has">有 2FA</option>
+              <option value="none">无 2FA</option>
+              <option value="has_recovery">有恢复码</option>
+            </select>
+            <select id="teamLabelFilter" class="input-compact" title="按母号标签 / 批次筛选">
+              <option value="all" selected>标签：全部</option>
             </select>
             <select id="teamExpiryFilter" class="input-compact" title="按账单 / 到期日期筛选">
               <option value="all" selected>到期日：全部</option>
@@ -186,14 +192,14 @@
             <div class="toolbar-spacer"></div>
             <div class="filter-status-cluster">
               <span id="teamFilterCount" class="filter-count-pill mono">共 0 个车队</span>
-              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnExportFilteredTeams" title="一键跳转导出中心，导出当前筛选出的空间母号（账号----密码----2FA）">⇪ 导出当前空间</button>
-              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnResetTeamFilters">↺ 重置筛选</button>
+              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnExportFilteredTeams" title="一键跳转导出中心，导出当前筛选出的空间账号">⇪ 导出当前筛选</button>
+              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnResetTeamFilters">↺ 重置</button>
             </div>
           </div>
 
           <div class="toolbar accounts-filter-row accounts-filter-row-sub">
-            <input type="search" id="teamSearch" class="input-compact search-box" placeholder="搜索空间名 / 母号 / 子所有者 / Account ID..." />
-            <input type="search" id="teamCoOwnerFilter" list="teamCoOwnerList" class="input-compact co-owner-filter-input" placeholder="筛选子所有者邮箱（含手填）..." title="按子所有者邮箱筛选空间（支持手填外部邮箱与本地子号，含已加入和待接受邀请）" />
+            <input type="search" id="teamSearch" class="input-compact search-box search-box-wide" placeholder="搜空间名 / 母号 / 子账号 / 待邀邮箱 / 标签 / 备注（空格=且，-词=排除，支持粘贴多行邮箱）" />
+            <input type="search" id="teamCoOwnerFilter" list="teamCoOwnerList" class="input-compact co-owner-filter-input" placeholder="筛选子所有者邮箱..." title="按子所有者邮箱筛选空间（支持手填外部邮箱与本地子号，含已加入和待接受邀请）" />
             <datalist id="teamCoOwnerList"></datalist>
             <select id="teamSortSelect" class="input-compact" title="调整 Team 卡片排序方式">
               <option value="default" selected>排序：默认（最新）</option>
@@ -205,7 +211,69 @@
               <option value="price_desc">排序：单席费最高优先</option>
               <option value="name_asc">排序：名称 A→Z</option>
             </select>
+            <button type="button" class="btn btn-ghost btn-xs adv-toggle-btn" id="btnToggleTeamAdvFilters" title="展开/收起更多高级筛选条件">⚙ 更多筛选 <span id="teamAdvCountBadge" class="pill pill-cyan mono hidden">0</span></button>
           </div>
+
+          <div id="teamAdvFilters" class="adv-filter-panel hidden">
+            <label class="adv-field">
+              <span>席位 / 待邀状态</span>
+              <select id="teamSeatsFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="avail">有空位 (&gt;0)</option>
+                <option value="full">已满 (0)</option>
+                <option value="has_pending">⏳ 有待接受邀请</option>
+                <option value="no_pending">无待接受邀请</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>母号认证状态</span>
+              <select id="teamOwnerAuthFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="active">有效 (active)</option>
+                <option value="banned">⛔ 已封禁 (banned)</option>
+                <option value="attention">需处理（未登/过期/异常/封禁）</option>
+                <option value="unverified">未登录 (unverified)</option>
+                <option value="expired">已过期 (expired)</option>
+                <option value="error">异常 (error)</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>账单单席费</span>
+              <select id="teamPriceFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="has">已获取单席费</option>
+                <option value="none">未查询单席费</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>建车时间快捷</span>
+              <select id="teamCreatedPreset" class="input-compact">
+                <option value="all" selected>不限时间</option>
+                <option value="today">今天</option>
+                <option value="3d">近 3 天</option>
+                <option value="7d">近 7 天</option>
+                <option value="30d">近 30 天</option>
+              </select>
+            </label>
+            <div class="adv-field adv-field-span2">
+              <span>到期 / 账单自定义区间</span>
+              <div class="date-range-pair">
+                <input type="date" id="teamExpiryFrom" class="input-compact mono" title="到期日起始（含）" />
+                <span class="muted">~</span>
+                <input type="date" id="teamExpiryTo" class="input-compact mono" title="到期日截止（含）" />
+              </div>
+            </div>
+            <div class="adv-field adv-field-span2">
+              <span>建车日期自定义区间</span>
+              <div class="date-range-pair">
+                <input type="date" id="teamCreatedFrom" class="input-compact mono" title="建车日起始（含）" />
+                <span class="muted">~</span>
+                <input type="date" id="teamCreatedTo" class="input-compact mono" title="建车日截止（含）" />
+              </div>
+            </div>
+          </div>
+
+          <div id="teamActiveChips" class="active-filter-chips hidden"></div>
         </div>
 
         <div id="teamsGrid" class="teams-grid"></div>
@@ -292,10 +360,13 @@
                 <strong id="calDetailTitle">请选择日期</strong>
                 <span class="pill pill-cyan mono" id="calDetailBadge">0 空间</span>
               </div>
-              <span class="muted text-xs" id="calDetailSub"></span>
+              <div style="display:flex;gap:8px;align-items:center">
+                <span class="muted text-xs" id="calDetailSub"></span>
+                <button type="button" class="btn btn-secondary btn-xs hidden" id="btnExportCalDayTeams" title="一键导出当日全部空间的账号">⇪ 导出当日</button>
+              </div>
             </div>
             <div style="margin-bottom:10px">
-              <input type="search" id="calDaySearch" class="input-compact" style="width:100%" placeholder="筛选当日空间名 / 母号 / 子所有者..." />
+              <input type="search" id="calDaySearch" class="input-compact" style="width:100%" placeholder="搜当日空间名 / 母号 / 子账号 / 待邀邮箱 / 标签（支持 -排除）..." />
             </div>
             <div id="calDayList" class="cal-day-list"></div>
           </div>
@@ -334,6 +405,17 @@
               <option value="error">异常 (error)</option>
               <option value="in_progress">登录中 / 待人工</option>
             </select>
+            <select id="accountTotpFilter" class="input-compact" title="按 2FA 密钥与换绑状态筛选">
+              <option value="all" selected>2FA：全部</option>
+              <option value="rotated">🔒 已改 2FA</option>
+              <option value="unrotated">未改 2FA（原 2FA）</option>
+              <option value="has">有 2FA</option>
+              <option value="none">无 2FA</option>
+              <option value="has_recovery">有恢复码</option>
+            </select>
+            <select id="accountLabelFilter" class="input-compact" title="按账号标签 / 导入批次筛选">
+              <option value="all" selected>标签：全部</option>
+            </select>
             <select id="accountTeamFilter" class="input-compact" title="按母号/子号是否关联车队筛选">
               <option value="all" selected>车队：全部</option>
               <option value="has_pending_invites">⏳ 有待接受邀请</option>
@@ -343,40 +425,16 @@
               <option value="owner_no_team">母号：无车队</option>
               <option value="has_banned_team">⛔ 关联空间已封禁</option>
             </select>
-            <select id="accountExpiryFilter" class="input-compact" title="按关联车队账单 / 到期日筛选">
-              <option value="all" selected>到期日：全部</option>
-              <option value="expired">已过期</option>
-              <option value="3d">3 天内到期</option>
-              <option value="7d">7 天内到期</option>
-              <option value="15d">15 天内到期</option>
-              <option value="30d">30 天内到期</option>
-              <option value="none">无车队 / 无到期日</option>
-            </select>
-            <select id="accountRtFilter" class="input-compact" title="按 Refresh Token 状态筛选">
-              <option value="all" selected>RT：全部</option>
-              <option value="yes">已有 RT</option>
-              <option value="no">未拿 RT</option>
-            </select>
-            <select id="accountAtFilter" class="input-compact" title="按 Access Token 有效性筛选">
-              <option value="all" selected>AT：全部</option>
-              <option value="valid">AT 有效</option>
-              <option value="expired">AT 已过期</option>
-              <option value="missing">无 AT</option>
-            </select>
-            <select id="accountStFilter" class="input-compact" title="按 Web Session Token 状态筛选">
-              <option value="all" selected>ST：全部</option>
-              <option value="yes">已有 ST</option>
-              <option value="no">无 ST</option>
-            </select>
             <div class="toolbar-spacer"></div>
             <div class="filter-status-cluster">
               <span id="accountFilterCount" class="filter-count-pill mono">共 0 个账号</span>
-              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnResetAccountFilters">↺ 重置筛选</button>
+              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnExportFilteredAccounts" title="将当前筛选命中的账号一键带入导出中心">⇪ 导出当前筛选</button>
+              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnResetAccountFilters">↺ 重置</button>
             </div>
           </div>
 
           <div class="toolbar accounts-filter-row accounts-filter-row-sub">
-            <input type="search" id="accountSearch" class="input-compact search-box" placeholder="搜索邮箱 / 空间名 / 标签 / 备注 / Account ID..." />
+            <input type="search" id="accountSearch" class="input-compact search-box search-box-wide" placeholder="搜邮箱 / 子账号 / 空间名 / 标签 / 备注 / IP（空格=且，-词=排除，支持粘贴批量邮箱）" />
             <select id="accountSortSelect" class="input-compact" title="调整账号列表排序方式">
               <option value="default" selected>排序：默认（角色 + 最新）</option>
               <option value="team_exp_asc">排序：车队到期最早</option>
@@ -387,10 +445,11 @@
               <option value="email_asc">排序：邮箱 A→Z</option>
             </select>
             <select id="loginModeSelect" class="input-compact" title="点击「▶ 登录」或「批量登录」时的默认登录模式">
-              <option value="auto" selected>默认模式：智能（母号Web / 子号OAuth）</option>
-              <option value="session_only">默认模式：仅 Web（AT+ST，免手机）</option>
-              <option value="oauth_and_session">默认模式：OAuth + Web（RT+AT+ST）</option>
+              <option value="auto" selected>登录模式：智能（母Web / 子OAuth）</option>
+              <option value="session_only">登录模式：仅 Web（AT+ST）</option>
+              <option value="oauth_and_session">登录模式：OAuth + Web（RT+AT+ST）</option>
             </select>
+            <button type="button" class="btn btn-ghost btn-xs adv-toggle-btn" id="btnToggleAccAdvFilters" title="展开/收起 Token、域名、双所有者、日期等高级筛选">⚙ 更多筛选 <span id="accountAdvCountBadge" class="pill pill-cyan mono hidden">0</span></button>
             <div class="toolbar-spacer"></div>
             <div id="accountBatchBar" class="batch-actions hidden">
               <span class="muted">已选 <strong id="selectedAccCount" class="mono">0</strong></span>
@@ -402,6 +461,118 @@
               <button class="btn btn-ghost btn-xs" id="btnClearSelectedAccounts" title="取消全部已选">✕</button>
             </div>
           </div>
+
+          <div id="accountAdvFilters" class="adv-filter-panel hidden">
+            <label class="adv-field">
+              <span>RT 状态</span>
+              <select id="accountRtFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="yes">已有 RT</option>
+                <option value="no">未拿 RT</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>AT 有效性</span>
+              <select id="accountAtFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="valid">AT 有效</option>
+                <option value="expired">AT 已过期</option>
+                <option value="missing">无 AT</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>Web Session (ST)</span>
+              <select id="accountStFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="yes">已有 ST</option>
+                <option value="no">无 ST</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>邮箱域名</span>
+              <select id="accountDomainFilter" class="input-compact">
+                <option value="all" selected>全部域名</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>关联车队双所有者</span>
+              <select id="accountDualOwnerFilter" class="input-compact">
+                <option value="all" selected>不限</option>
+                <option value="yes">👑 已有双所有者</option>
+                <option value="no">单所有者 (&lt;2)</option>
+                <option value="none">无活跃车队</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>活跃空间数量</span>
+              <select id="accountSpaceCountFilter" class="input-compact">
+                <option value="all" selected>不限</option>
+                <option value="multi">多空间 (≥2 车)</option>
+                <option value="single">单空间 (1 车)</option>
+                <option value="none">未入空间 (0 车)</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>代理配置</span>
+              <select id="accountProxyModeFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="custom">已配独立代理</option>
+                <option value="global">走全局 / 动态代理</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>接码链接 / 备注</span>
+              <select id="accountWebmailFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="yes">含接码 / 网址</option>
+                <option value="no">无网址</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>车队到期预设</span>
+              <select id="accountExpiryFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="expired">已过期</option>
+                <option value="3d">3 天内到期</option>
+                <option value="7d">7 天内到期</option>
+                <option value="15d">15 天内到期</option>
+                <option value="30d">30 天内到期</option>
+                <option value="none">无车队 / 无到期日</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>按子所有者筛</span>
+              <input type="search" id="accountCoOwnerFilter" list="teamCoOwnerList" class="input-compact" placeholder="输入子所有者邮箱..." />
+            </label>
+            <label class="adv-field">
+              <span>导入时间快捷</span>
+              <select id="accountCreatedPreset" class="input-compact">
+                <option value="all" selected>不限</option>
+                <option value="today">今天导入</option>
+                <option value="3d">近 3 天</option>
+                <option value="7d">近 7 天</option>
+                <option value="30d">近 30 天</option>
+              </select>
+            </label>
+            <div class="adv-field">
+              <span>导入日期区间</span>
+              <div class="date-range-pair">
+                <input type="date" id="accountCreatedFrom" class="input-compact mono" title="导入起始日" />
+                <span class="muted">~</span>
+                <input type="date" id="accountCreatedTo" class="input-compact mono" title="导入截止日" />
+              </div>
+            </div>
+            <div class="adv-field adv-field-span2">
+              <span>车队到期自定义区间</span>
+              <div class="date-range-pair">
+                <input type="date" id="accountExpiryFrom" class="input-compact mono" title="到期起始日" />
+                <span class="muted">~</span>
+                <input type="date" id="accountExpiryTo" class="input-compact mono" title="到期截止日" />
+              </div>
+            </div>
+          </div>
+
+          <div id="accountActiveChips" class="active-filter-chips hidden"></div>
         </div>
 
         <div class="table-wrap">
@@ -461,18 +632,86 @@
           </div>
         </div>
 
-        <div class="toolbar">
-          <div class="segmented" id="profileRoleFilter">
-            <button class="seg-btn active" data-role="all">全部</button>
-            <button class="seg-btn" data-role="owner">母号 (Owner)</button>
-            <button class="seg-btn" data-role="member">自有子号 (Member)</button>
+        <div class="accounts-filter-bar">
+          <div class="toolbar accounts-filter-row">
+            <div class="segmented" id="profileRoleFilter">
+              <button class="seg-btn active" data-role="all">全部</button>
+              <button class="seg-btn" data-role="owner">母号 (Owner)</button>
+              <button class="seg-btn" data-role="member">自有子号 (Member)</button>
+            </div>
+            <select id="profileAuthFilter" class="input-compact" title="按登录状态筛选">
+              <option value="all" selected>状态：全部</option>
+              <option value="active">有效 (active)</option>
+              <option value="banned">⛔ 已封禁</option>
+              <option value="attention">需处理（未登/过期/异常）</option>
+              <option value="unverified">未登录</option>
+            </select>
+            <select id="profileRegionFilter" class="input-compact" title="按出口区域筛选">
+              <option value="all" selected>出口区域：全部</option>
+            </select>
+            <select id="profileProxyFilter" class="input-compact" title="按代理与 IP 探测状态筛选">
+              <option value="all" selected>代理 / IP：全部</option>
+              <option value="probed">已测出口 IP</option>
+              <option value="unprobed">未测出口 IP</option>
+              <option value="custom">独立代理覆写</option>
+              <option value="global">全局 / 动态代理</option>
+            </select>
+            <div class="toolbar-spacer"></div>
+            <div class="filter-status-cluster">
+              <span id="profileFilterCount" class="filter-count-pill mono">共 0 个环境</span>
+              <button type="button" class="btn btn-secondary btn-xs hidden" id="btnResetProfileFilters">↺ 重置</button>
+            </div>
           </div>
-          <input type="search" id="profileSearch" class="input-compact search-box" placeholder="搜索邮箱 / 环境名 / 出口 IP..." />
-          <div class="toolbar-spacer"></div>
-          <div class="filter-status-cluster">
-            <span id="profileFilterCount" class="filter-count-pill mono">共 0 个环境</span>
-            <button type="button" class="btn btn-secondary btn-xs hidden" id="btnResetProfileFilters">↺ 重置筛选</button>
+
+          <div class="toolbar accounts-filter-row accounts-filter-row-sub">
+            <input type="search" id="profileSearch" class="input-compact search-box search-box-wide" placeholder="搜邮箱 / 环境名 / 出口 IP / 地区 / 空间名 / 标签（支持 -排除 和批量粘贴）" />
+            <select id="profileSortSelect" class="input-compact" title="排序方式">
+              <option value="default" selected>排序：默认（角色 + 最新）</option>
+              <option value="cache_desc">排序：缓存占用从大到小</option>
+              <option value="used_desc">排序：最近使用优先</option>
+              <option value="session_desc">排序：换 IP 次数从多到少</option>
+              <option value="email_asc">排序：邮箱 A→Z</option>
+            </select>
+            <button type="button" class="btn btn-ghost btn-xs adv-toggle-btn" id="btnToggleProfileAdvFilters">⚙ 更多筛选 <span id="profileAdvCountBadge" class="pill pill-cyan mono hidden">0</span></button>
           </div>
+
+          <div id="profileAdvFilters" class="adv-filter-panel hidden">
+            <label class="adv-field">
+              <span>浏览器引擎</span>
+              <select id="profileEngineFilter" class="input-compact">
+                <option value="all" selected>全部引擎</option>
+                <option value="chrome">Chrome</option>
+                <option value="chromium">Chromium</option>
+                <option value="cdp">外部 CDP</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>账号标签</span>
+              <select id="profileLabelFilter" class="input-compact">
+                <option value="all" selected>全部标签</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>2FA 状态</span>
+              <select id="profileTotpFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="rotated">🔒 已改 2FA</option>
+                <option value="unrotated">未改 2FA</option>
+                <option value="has">有 2FA</option>
+                <option value="none">无 2FA</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>本地缓存状态</span>
+              <select id="profileCacheFilter" class="input-compact">
+                <option value="all" selected>全部</option>
+                <option value="has">已有本地缓存</option>
+                <option value="none">无缓存（未启动过）</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="profileActiveChips" class="active-filter-chips hidden"></div>
         </div>
 
         <div class="table-wrap">
@@ -543,132 +782,285 @@
         <div class="view-header">
           <div>
             <h1>RT / AT / CPA 导出中心</h1>
-            <p class="muted">按母号、自有子号或指定 Team 筛选，一键复制或批量导出 Refresh Token 及 CLIProxyAPI (CPA) 凭证。</p>
+            <p class="muted">全维度组合筛选导出：支持账号条件、2FA/标签/域名、日期区间、子账号反查空间、批量粘贴邮箱，一键预览与导出。</p>
+          </div>
+          <div class="header-actions">
+            <button type="button" class="btn btn-ghost" id="btnResetExportFilters">↺ 重置全部条件</button>
           </div>
         </div>
 
-        <div class="export-layout">
-          <div class="panel export-controls">
-            <div class="panel-head" style="margin-bottom:4px">
-              <h3 style="margin:0">导出条件</h3>
-              <button type="button" class="btn btn-ghost btn-xs" id="btnResetExportFilters">↺ 重置条件</button>
-            </div>
-            <label class="field">
-              <span>账号角色筛选</span>
-              <select id="exportRole">
-                <option value="member" selected>仅自有子号 (Member)</option>
-                <option value="owner">仅母号 (Owner)</option>
-                <option value="all">全部账号（母号 + 子号）</option>
-              </select>
-            </label>
-            <div class="field-grid-2">
-              <label class="field">
-                <span>双所有者空间筛选</span>
-                <select id="exportDualOwner" title="按账号所在 Team 是否已配置双所有者筛选">
-                  <option value="all" selected>不限</option>
-                  <option value="yes">👑 仅双所有者空间（≥2所有者）</option>
-                  <option value="no">仅单所有者空间（&lt;2所有者）</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>账号关联空间数</span>
-                <select id="exportSpaceCount" title="按单个账号当前挂靠的活跃空间数量筛选">
-                  <option value="all" selected>不限空间数</option>
-                  <option value="multi">多空间（≥2 车 / 如 1号10车）</option>
-                  <option value="single">单空间（仅 1 车）</option>
-                  <option value="none">未入空间（0 车空闲）</option>
-                </select>
-              </label>
-            </div>
-            <label class="field">
-              <span>子号 / 账号空间角色与归属</span>
-              <select id="exportWorkspaceRole" title="按账号在 Team 空间内的入车状态或具体角色筛选">
-                <option value="all" selected>不限空间角色</option>
-                <option value="in_space">已入空间（成员 / 所有者）</option>
-                <option value="not_in_space">未入空间（空闲账号）</option>
-                <option value="account-owner">👑 空间所有者 (account-owner)</option>
-                <option value="account-admin">空间管理员 (account-admin)</option>
-                <option value="standard-user">普通空间成员 (standard-user)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>按子所有者邮箱筛选（支持手填外部邮箱 &amp; 本地子号）</span>
-              <input type="search" id="exportCoOwnerEmail" list="exportCoOwnerList" class="input-compact" placeholder="输入或选择子所有者邮箱（如 co-owner@example.com）..." />
-              <datalist id="exportCoOwnerList"></datalist>
-              <span class="muted text-xs">同时匹配已加入与待接受邀请的子所有者；导出对应空间母号请将上方角色选为「仅母号」或「全部账号」。</span>
-            </label>
-            <label class="field">
-              <span>按指定子号关联空间筛选（可选 · 导出该子号名下全部空间的母号/成员）</span>
-              <select id="exportMemberAccountId">
-                <option value="">不限子号空间组</option>
-              </select>
-            </label>
-            <div class="export-space-box">
-              <div class="export-space-head">
-                <span class="text-xs">
-                  <strong>空间筛选与多选</strong>
-                  <span class="muted"> · 已勾选 <strong id="exportSelectedTeamsCount" class="mono text-cyan">0</strong> / 匹配 <strong id="exportMatchedTeamsCount" class="mono">0</strong> 车</span>
-                </span>
-                <div style="display:flex;gap:4px">
-                  <button type="button" class="btn btn-secondary btn-xs" id="btnExportSelectAllTeams">全选匹配</button>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btnExportClearTeams">清空</button>
+        <div class="export-workbench">
+          <div class="export-filter-grid">
+            <!-- Card 1: Account Filters -->
+            <div class="panel export-card">
+              <div class="export-card-head">
+                <span class="export-card-badge">1</span>
+                <strong>账号维度筛选</strong>
+                <span class="muted text-xs">角色 · 认证 · 2FA · 标签</span>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>账号角色</span>
+                  <select id="exportRole">
+                    <option value="member" selected>仅自有子号 (Member)</option>
+                    <option value="owner">仅母号 (Owner)</option>
+                    <option value="all">全部账号（母号 + 子号）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>登录认证状态</span>
+                  <select id="exportAuthStatus">
+                    <option value="all" selected>全部状态</option>
+                    <option value="active">有效 (active)</option>
+                    <option value="unverified">未登录 (unverified)</option>
+                    <option value="expired">已过期 (expired)</option>
+                    <option value="error">异常 (error)</option>
+                    <option value="banned">⛔ 已封禁 (banned)</option>
+                    <option value="attention">需处理（未登/过期/异常/封禁）</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>2FA 状态</span>
+                  <select id="exportTotpStatus">
+                    <option value="all" selected>全部 2FA</option>
+                    <option value="rotated">🔒 线上已改 2FA</option>
+                    <option value="unrotated">未改 2FA（原 2FA）</option>
+                    <option value="has">有 2FA</option>
+                    <option value="none">无 2FA</option>
+                    <option value="has_recovery">有恢复码</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>账号标签 / 批次</span>
+                  <select id="exportLabel">
+                    <option value="all" selected>全部标签</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-grid-3">
+                <label class="field">
+                  <span>邮箱域名</span>
+                  <select id="exportEmailDomain">
+                    <option value="all" selected>全部域名</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>AT 状态</span>
+                  <select id="exportAtStatus">
+                    <option value="all" selected>不限</option>
+                    <option value="valid">有效</option>
+                    <option value="expired">已过期</option>
+                    <option value="missing">无 AT</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Web ST</span>
+                  <select id="exportHasSt">
+                    <option value="all" selected>不限</option>
+                    <option value="yes">已有 ST</option>
+                    <option value="no">无 ST</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field">
+                <span>账号导入日期区间</span>
+                <div class="date-range-pair">
+                  <input type="date" id="exportCreatedFrom" class="input-compact mono" title="导入起始日" />
+                  <span class="muted">~</span>
+                  <input type="date" id="exportCreatedTo" class="input-compact mono" title="导入截止日" />
                 </div>
               </div>
-              <input type="search" id="exportTeamSearch" class="input-compact" placeholder="搜索空间名 / 母号 / 子所有者 / Account ID..." />
-              <div class="field-grid-2">
-                <select id="exportTeamStatus" class="input-compact" title="按空间订阅/封禁状态筛选">
-                  <option value="all" selected>空间状态：全部</option>
-                  <option value="active">仅活跃 (active)</option>
-                  <option value="expired">已过期 (expired)</option>
-                  <option value="deactivated">⛔ 已封禁 (deactivated)</option>
-                </select>
-                <select id="exportTeamExpiry" class="input-compact" title="按空间账单/到期时间筛选">
-                  <option value="all" selected>空间到期：全部</option>
-                  <option value="expired">已过期</option>
-                  <option value="3d">3 天内到期</option>
-                  <option value="7d">7 天内到期</option>
-                  <option value="15d">15 天内到期</option>
-                  <option value="30d">30 天内到期</option>
-                </select>
-              </div>
-              <div id="exportTeamsList" class="sub-picker-list export-teams-list"></div>
-              <div class="muted text-xs">未勾选空间时按上方条件导出全部匹配空间；手动勾选后仅导出已勾选空间内的账号。</div>
+              <label class="field">
+                <span>账号精准搜 / 批量粘贴名单（仅匹配账号自身）</span>
+                <textarea id="exportAccountSearch" rows="2" class="export-search-textarea mono" placeholder="支持关键词、-排除词，或直接粘贴多行邮箱 / email----pass----2fa 名单..."></textarea>
+              </label>
             </div>
-            <label class="field">
-              <span>导出格式</span>
-              <select id="exportFormat">
-                <option value="email_pass_2fa" selected>账号----密码----2FA (email----pass----2fa)</option>
-                <option value="email_rt">邮箱----RT 文本 (email----rt)</option>
-                <option value="rt_only">纯 RT 列表 (每行一个 RT)</option>
-                <option value="email_only">纯邮箱列表 (每行一个邮箱，含仅 Web 账号)</option>
-                <option value="cpa_zip">CPA 批量打包 ZIP (每账号一个 codex-*.json)</option>
-                <option value="cpa_json">CPA JSON (CLIProxyAPI 格式)</option>
-                <option value="json">完整标准 JSON (含 AT/RT/ST/ID/空间)</option>
-              </select>
-            </label>
-            <label class="checkbox-field">
-              <input type="checkbox" id="exportOnlyWithRt" />
-              <span>仅导出已获取 RT 的账号（选 RT 格式时自动勾选）</span>
-            </label>
-            <label class="checkbox-field">
-              <input type="checkbox" id="exportExcludeBanned" checked />
-              <span>自动排除已封禁账号</span>
-            </label>
-            <div class="export-btns">
-              <button class="btn btn-secondary" id="btnPreviewExport">生成预览</button>
+
+            <!-- Card 2: Space / Team Attribute Filters -->
+            <div class="panel export-card">
+              <div class="export-card-head">
+                <span class="export-card-badge">2</span>
+                <strong>空间维度筛选</strong>
+                <span class="muted text-xs">车队状态 · 席位 · 到期 · 所有者</span>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>空间状态</span>
+                  <select id="exportTeamStatus">
+                    <option value="all" selected>全部空间</option>
+                    <option value="active">仅活跃 (active)</option>
+                    <option value="expired">已过期 (expired)</option>
+                    <option value="deactivated">⛔ 已封禁 (deactivated)</option>
+                    <option value="attention">过期 / 异常 / 封禁</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>双所有者筛选</span>
+                  <select id="exportDualOwner">
+                    <option value="all" selected>不限</option>
+                    <option value="yes">👑 已配双所有者 (≥2)</option>
+                    <option value="no">单所有者 (&lt;2)</option>
+                    <option value="no_incl_pending">含待邀仍无双所有者</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>空间剩余空位</span>
+                  <select id="exportHasSeats">
+                    <option value="all" selected>不限空位</option>
+                    <option value="yes">有空位 (&gt;0)</option>
+                    <option value="no">已满 (0)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>空间待接受邀请</span>
+                  <select id="exportPendingInvites">
+                    <option value="all" selected>不限</option>
+                    <option value="yes">⏳ 有待邀</option>
+                    <option value="no">无待邀</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>账号关联空间数</span>
+                  <select id="exportSpaceCount">
+                    <option value="all" selected>不限空间数</option>
+                    <option value="multi">多空间 (≥2 车)</option>
+                    <option value="single">单空间 (1 车)</option>
+                    <option value="none">未入空间 (0 车)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>空间内角色与归属</span>
+                  <select id="exportWorkspaceRole">
+                    <option value="all" selected>不限角色</option>
+                    <option value="in_space">已入空间</option>
+                    <option value="not_in_space">未入空间</option>
+                    <option value="account-owner">👑 所有者</option>
+                    <option value="account-admin">管理员</option>
+                    <option value="standard-user">普通成员</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>按子所有者邮箱筛选</span>
+                  <input type="search" id="exportCoOwnerEmail" list="exportCoOwnerList" class="input-compact" placeholder="输入或选择子所有者..." />
+                  <datalist id="exportCoOwnerList"></datalist>
+                </label>
+                <label class="field">
+                  <span>按指定子号空间组</span>
+                  <select id="exportMemberAccountId">
+                    <option value="">不限子号空间组</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>空间到期快捷</span>
+                  <select id="exportTeamExpiry">
+                    <option value="all" selected>全部到期日</option>
+                    <option value="expired">已过期</option>
+                    <option value="3d">3 天内到期</option>
+                    <option value="7d">7 天内到期</option>
+                    <option value="15d">15 天内到期</option>
+                    <option value="30d">30 天内到期</option>
+                    <option value="missing">未查精确账单</option>
+                  </select>
+                </label>
+                <div class="field">
+                  <span>到期自定义区间</span>
+                  <div class="date-range-pair">
+                    <input type="date" id="exportExpiryFrom" class="input-compact mono" title="空间到期起始日" />
+                    <span class="muted">~</span>
+                    <input type="date" id="exportExpiryTo" class="input-compact mono" title="空间到期截止日" />
+                  </div>
+                </div>
+              </div>
+              <div class="field">
+                <span>空间建车日期区间</span>
+                <div class="date-range-pair">
+                  <input type="date" id="exportTeamCreatedFrom" class="input-compact mono" title="建车起始日" />
+                  <span class="muted">~</span>
+                  <input type="date" id="exportTeamCreatedTo" class="input-compact mono" title="建车截止日" />
+                </div>
+              </div>
+            </div>
+
+            <!-- Card 3: Space Search & Multi-Select (with Sub-Account Search!) -->
+            <div class="panel export-card export-card-spaces">
+              <div class="export-card-head">
+                <span class="export-card-badge">3</span>
+                <strong>空间搜索与精准多选</strong>
+                <span class="muted text-xs" style="margin-left:auto">
+                  已选 <strong id="exportSelectedTeamsCount" class="mono text-cyan">0</strong> / 匹配 <strong id="exportMatchedTeamsCount" class="mono">0</strong> 车
+                </span>
+              </div>
+              <div class="export-space-toolbar">
+                <input type="search" id="exportTeamSearch" class="input-compact" style="flex:1" placeholder="搜空间名 / 母号 / 子账号 / 待邀邮箱 / 标签（支持批量粘贴）..." />
+                <button type="button" class="btn btn-secondary btn-xs" id="btnExportSelectAllTeams">全选</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnExportClearTeams">清空</button>
+              </div>
+              <div id="exportTeamsList" class="sub-picker-list export-teams-list-tall"></div>
+              <div class="muted text-xs">可搜任意子账号反查其所属车队；未勾选时导出所有匹配条件的空间，手动勾选后仅导出已勾选空间。</div>
+            </div>
+          </div>
+
+          <!-- Middle Sleek Action Bar -->
+          <div class="panel export-action-bar">
+            <div class="export-action-left">
+              <label class="export-inline-field">
+                <span class="muted text-xs">导出格式</span>
+                <select id="exportFormat" class="input-compact">
+                  <option value="email_pass_2fa" selected>账号----密码----2FA (email----pass----2fa)</option>
+                  <option value="email_rt">邮箱----RT 文本 (email----rt)</option>
+                  <option value="rt_only">纯 RT 列表 (每行一个 RT)</option>
+                  <option value="email_only">纯邮箱列表 (每行一个邮箱)</option>
+                  <option value="cpa_zip">CPA 批量打包 ZIP (codex-*.json)</option>
+                  <option value="cpa_json">CPA JSON (CLIProxyAPI)</option>
+                  <option value="json">完整标准 JSON (含 AT/RT/ST/空间)</option>
+                </select>
+              </label>
+              <label class="export-inline-field">
+                <span class="muted text-xs">导出排序</span>
+                <select id="exportSortBy" class="input-compact">
+                  <option value="default" selected>默认 (ID 顺序)</option>
+                  <option value="created_desc">最新导入优先</option>
+                  <option value="email_asc">邮箱 A→Z</option>
+                  <option value="team_exp_asc">车队到期最早优先</option>
+                  <option value="team_exp_desc">车队到期最晚优先</option>
+                </select>
+              </label>
+              <label class="checkbox-field export-inline-check">
+                <input type="checkbox" id="exportOnlyWithRt" />
+                <span>仅含 RT</span>
+              </label>
+              <label class="checkbox-field export-inline-check">
+                <input type="checkbox" id="exportExcludeBanned" checked />
+                <span>排除封禁</span>
+              </label>
+            </div>
+            <div class="export-action-right">
+              <span id="exportLiveCountBadge" class="filter-count-pill pill-cyan mono" title="根据当前筛选条件实时统计的命中账号数">预计命中 —</span>
+              <button class="btn btn-secondary" id="btnPreviewExport">👁 生成预览</button>
               <button class="btn btn-primary" id="btnDownloadExport">⬇ 下载导出文件</button>
             </div>
           </div>
 
+          <!-- Bottom Full-Width Preview Panel -->
           <div class="panel export-preview-panel">
             <div class="panel-head">
-              <div>
+              <div style="display:flex;align-items:center;gap:10px">
                 <strong>导出预览</strong>
                 <span class="muted text-xs" id="exportMeta">尚未生成</span>
               </div>
               <button class="btn btn-secondary btn-xs" id="btnCopyExportPreview">复制全部内容</button>
             </div>
-            <textarea id="exportPreviewText" class="code-area" readonly placeholder="点击左侧「生成预览」查看导出结果..."></textarea>
+            <textarea id="exportPreviewText" class="code-area" readonly placeholder="调整上方筛选条件后，点击「生成预览」查看导出结果..."></textarea>
           </div>
         </div>
       </section>
@@ -1641,6 +2033,6 @@
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

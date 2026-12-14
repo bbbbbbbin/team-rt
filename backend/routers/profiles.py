@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from backend.crypto import dt_to_iso, utcnow
 from backend.database import get_db
-from backend.models import Account, BrowserProfile, LoginTask
+from backend.models import Account, BrowserProfile, LoginTask, Team, TeamInvite, TeamMember
 from backend.routers.auth import require_admin
 from backend.schemas import (
     BrowserProfileBatchGenerateRequest,
@@ -40,6 +40,7 @@ from backend.services.profile_service import (
     rotate_profile_session_nonce,
     REGION_PROFILES,
 )
+from backend.services.search_utils import matches_smart_search, parse_smart_search
 from backend.services.settings_service import (
     can_rotate_account_proxy,
     get_runtime_settings,
@@ -58,6 +59,9 @@ def _serialize_profile(
     account: Account,
     profile: BrowserProfile,
     runtime: SettingsPayload,
+    *,
+    owned_team_count: int = 0,
+    team_names: list[str] | None = None,
 ) -> BrowserProfileOut:
     cache_exists, cache_mb = get_profile_disk_stats(account.id)
     eff_proxy = (
@@ -70,10 +74,15 @@ def _serialize_profile(
         account_id=account.id,
         email=account.email,
         account_role=account.role,
+        label=account.label,
         auth_status=account.auth_status,
+        has_totp=bool(account.totp_secret_enc),
+        totp_rotated=bool(account.totp_rotated_at is not None and account.totp_secret_enc),
         has_at=bool(account.access_token_enc),
         has_rt=bool(account.refresh_token_enc),
         has_st=bool(account.session_token_enc),
+        owned_team_count=owned_team_count,
+        team_names=list(team_names or []),
         profile_name=profile.profile_name,
         engine=profile.engine,
         cdp_url=profile.cdp_url,
@@ -104,21 +113,19 @@ def _serialize_profile(
 def list_profiles(
     role: str = Query(default="all"),
     search: str = Query(default=""),
+    auth_status: str = Query(default="all"),
+    engine: str = Query(default="all"),
+    exit_region: str = Query(default="all"),
+    label: str = Query(default="all"),
+    totp_status: str = Query(default="all"),
+    proxy_mode: str = Query(default="all"),
+    cache_status: str = Query(default="all"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     total_all = db.query(Account).count()
     q = db.query(Account)
     if role in {"owner", "member"}:
         q = q.filter(Account.role == role)
-    if search.strip():
-        like = f"%{search.strip().lower()}%"
-        q = q.outerjoin(BrowserProfile, BrowserProfile.account_id == Account.id).filter(
-            (Account.email.ilike(like))
-            | (Account.label.ilike(like))
-            | (Account.notes.ilike(like))
-            | (BrowserProfile.profile_name.ilike(like))
-            | (BrowserProfile.last_exit_ip.ilike(like))
-        )
     accounts = q.order_by(Account.role.desc(), Account.id.desc()).all()
     runtime = get_runtime_settings(db)
 
@@ -130,6 +137,46 @@ def list_profiles(
         .all()
     } if accounts else {}
 
+    teams = db.query(Team).all()
+    teams_by_id = {t.id: t for t in teams}
+    owned_count_by_acc: dict[int, int] = {}
+    team_names_by_acc: dict[int, set[str]] = {}
+    owned_tids_by_acc: dict[int, set[int]] = {}
+    for t in teams:
+        owned_count_by_acc[t.owner_account_id] = owned_count_by_acc.get(t.owner_account_id, 0) + 1
+        owned_tids_by_acc.setdefault(t.owner_account_id, set()).add(t.id)
+        if t.name:
+            team_names_by_acc.setdefault(t.owner_account_id, set()).add(t.name)
+
+    member_emails_by_tid: dict[int, set[str]] = {}
+    joined_names_by_email: dict[str, set[str]] = {}
+    for m_tid, m_email in db.query(TeamMember.team_id, TeamMember.email).all():
+        em = (m_email or "").strip().lower()
+        if not em:
+            continue
+        member_emails_by_tid.setdefault(m_tid, set()).add(em)
+        t = teams_by_id.get(m_tid)
+        if t and t.name:
+            joined_names_by_email.setdefault(em, set()).add(t.name)
+    for i_tid, i_email in db.query(TeamInvite.team_id, TeamInvite.email).all():
+        em = (i_email or "").strip().lower()
+        if not em:
+            continue
+        member_emails_by_tid.setdefault(i_tid, set()).add(em)
+        t = teams_by_id.get(i_tid)
+        if t and t.name:
+            joined_names_by_email.setdefault(em, set()).add(t.name)
+
+    auth_norm = (auth_status or "all").strip().lower()
+    eng_norm = (engine or "all").strip().lower()
+    reg_norm = (exit_region or "all").strip().upper()
+    lbl_norm = (label or "all").strip()
+    totp_norm = (totp_status or "all").strip().lower()
+    proxy_norm = (proxy_mode or "all").strip().lower()
+    cache_norm = (cache_status or "all").strip().lower()
+    s_mode, s_inc, _s_exc = parse_smart_search(search)
+    is_multi_batch = s_mode == "batch" and len(s_inc) >= 2
+
     created_any = False
     items: list[dict[str, Any]] = []
     for acc in accounts:
@@ -137,7 +184,88 @@ def list_profiles(
         if prof is None:
             prof = get_or_create_profile(db, acc, commit=False)
             created_any = True
-        items.append(_serialize_profile(db, acc, prof, runtime).model_dump())
+
+        em = acc.email.lower()
+        t_names = sorted(team_names_by_acc.get(acc.id, set()) | joined_names_by_email.get(em, set()))
+
+        if auth_norm in {"active", "unverified", "expired", "error", "banned", "logging_in", "needs_human"}:
+            if acc.auth_status != auth_norm:
+                continue
+        elif auth_norm == "attention":
+            if acc.auth_status not in {"unverified", "expired", "error", "banned"}:
+                continue
+
+        if eng_norm != "all" and (prof.engine or "").lower() != eng_norm:
+            continue
+
+        if reg_norm and reg_norm != "ALL":
+            p_reg = (prof.exit_region or "").strip().upper()
+            if reg_norm == "__NONE__":
+                if p_reg:
+                    continue
+            elif p_reg != reg_norm:
+                continue
+
+        if lbl_norm and lbl_norm.lower() != "all":
+            albl = (acc.label or "").strip()
+            if lbl_norm == "__none__":
+                if albl:
+                    continue
+            elif albl.lower() != lbl_norm.lower():
+                continue
+
+        has_totp = bool(acc.totp_secret_enc)
+        rotated = bool(acc.totp_rotated_at is not None and acc.totp_secret_enc)
+        if totp_norm == "rotated" and not rotated:
+            continue
+        elif totp_norm == "unrotated" and not (has_totp and not rotated):
+            continue
+        elif totp_norm == "has" and not has_totp:
+            continue
+        elif totp_norm == "none" and has_totp:
+            continue
+
+        has_custom_proxy = bool((prof.proxy_override or "").strip() or (acc.proxy_url or "").strip())
+        if proxy_norm == "custom" and not has_custom_proxy:
+            continue
+        elif proxy_norm == "global" and has_custom_proxy:
+            continue
+        elif proxy_norm == "probed" and not prof.last_exit_ip:
+            continue
+        elif proxy_norm == "unprobed" and prof.last_exit_ip:
+            continue
+
+        if search and search.strip():
+            hay_parts: list[str | None] = [
+                acc.email,
+                acc.label,
+                acc.notes,
+                prof.profile_name,
+                prof.notes,
+                prof.last_exit_ip,
+                prof.last_exit_location,
+                prof.exit_region,
+                *t_names,
+            ]
+            if not is_multi_batch:
+                for tid in owned_tids_by_acc.get(acc.id, set()):
+                    hay_parts.extend(member_emails_by_tid.get(tid, set()))
+            if not matches_smart_search(search, hay_parts):
+                continue
+
+        ser = _serialize_profile(
+            db,
+            acc,
+            prof,
+            runtime,
+            owned_team_count=owned_count_by_acc.get(acc.id, 0),
+            team_names=t_names,
+        )
+        if cache_norm == "has" and not ser.cache_exists:
+            continue
+        if cache_norm == "none" and ser.cache_exists:
+            continue
+        items.append(ser.model_dump())
 
     if created_any:
         db.commit()

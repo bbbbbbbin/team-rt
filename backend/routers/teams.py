@@ -32,6 +32,7 @@ from backend.schemas import (
     UpdateMemberRoleRequest,
 )
 from backend.services.ban_detection import detect_workspace_banned_reason
+from backend.services.search_utils import dt_matches_date_range, matches_smart_search
 from backend.services.settings_service import write_log
 from backend.services.sync_service import (
     fetch_team_billing_preview,
@@ -44,41 +45,78 @@ from backend.services.team_client import _parse_dt, format_currency_display, nor
 router = APIRouter(prefix="/api/teams", tags=["teams"], dependencies=[Depends(require_admin)])
 
 
-def _build_owner_details_maps(
+def _build_team_people_maps(
     db: Session,
     team_ids: list[int] | None = None,
     primary_owner_email_by_tid: dict[int, str] | None = None,
-) -> tuple[dict[int, int], dict[int, int], dict[int, list[str]], dict[int, list[str]]]:
-    mq = db.query(TeamMember.team_id, TeamMember.email).filter(TeamMember.role == "account-owner")
-    iq = db.query(TeamInvite.team_id, TeamInvite.email).filter(TeamInvite.role == "account-owner")
+) -> tuple[
+    dict[int, int],
+    dict[int, int],
+    dict[int, list[str]],
+    dict[int, list[str]],
+    dict[int, list[str]],
+    dict[int, list[str]],
+]:
+    mq = db.query(TeamMember.team_id, TeamMember.email, TeamMember.role)
+    iq = db.query(TeamInvite.team_id, TeamInvite.email, TeamInvite.role)
     if team_ids is not None:
         if not team_ids:
-            return {}, {}, {}, {}
+            return {}, {}, {}, {}, {}, {}
         mq = mq.filter(TeamMember.team_id.in_(team_ids))
         iq = iq.filter(TeamInvite.team_id.in_(team_ids))
 
     primary_map = primary_owner_email_by_tid or {}
     owners_count_map: dict[int, int] = {}
     co_owner_sets: dict[int, set[str]] = {}
-    for tid_raw, email_raw in mq.all():
+    member_sets: dict[int, set[str]] = {}
+    for tid_raw, email_raw, role_raw in mq.all():
         tid = int(tid_raw)
-        owners_count_map[tid] = owners_count_map.get(tid, 0) + 1
         em = (email_raw or "").strip().lower()
-        if em and em != primary_map.get(tid, ""):
-            co_owner_sets.setdefault(tid, set()).add(em)
+        if em:
+            member_sets.setdefault(tid, set()).add(em)
+        if (role_raw or "").strip().lower() == "account-owner":
+            owners_count_map[tid] = owners_count_map.get(tid, 0) + 1
+            if em and em != primary_map.get(tid, ""):
+                co_owner_sets.setdefault(tid, set()).add(em)
 
     pending_owners_count_map: dict[int, int] = {}
     pending_owner_sets: dict[int, set[str]] = {}
-    for tid_raw, email_raw in iq.all():
+    pending_invite_sets: dict[int, set[str]] = {}
+    for tid_raw, email_raw, role_raw in iq.all():
         tid = int(tid_raw)
-        pending_owners_count_map[tid] = pending_owners_count_map.get(tid, 0) + 1
         em = (email_raw or "").strip().lower()
         if em:
-            pending_owner_sets.setdefault(tid, set()).add(em)
+            pending_invite_sets.setdefault(tid, set()).add(em)
+        if (role_raw or "").strip().lower() == "account-owner":
+            pending_owners_count_map[tid] = pending_owners_count_map.get(tid, 0) + 1
+            if em:
+                pending_owner_sets.setdefault(tid, set()).add(em)
 
     co_owner_emails_map = {tid: sorted(ems) for tid, ems in co_owner_sets.items()}
     pending_owner_emails_map = {tid: sorted(ems) for tid, ems in pending_owner_sets.items()}
-    return owners_count_map, pending_owners_count_map, co_owner_emails_map, pending_owner_emails_map
+    member_emails_map = {tid: sorted(ems) for tid, ems in member_sets.items()}
+    pending_invite_emails_map = {tid: sorted(ems) for tid, ems in pending_invite_sets.items()}
+    return (
+        owners_count_map,
+        pending_owners_count_map,
+        co_owner_emails_map,
+        pending_owner_emails_map,
+        member_emails_map,
+        pending_invite_emails_map,
+    )
+
+
+def _build_owner_details_maps(
+    db: Session,
+    team_ids: list[int] | None = None,
+    primary_owner_email_by_tid: dict[int, str] | None = None,
+) -> tuple[dict[int, int], dict[int, int], dict[int, list[str]], dict[int, list[str]]]:
+    oc, poc, co_map, po_map, _, _ = _build_team_people_maps(
+        db,
+        team_ids=team_ids,
+        primary_owner_email_by_tid=primary_owner_email_by_tid,
+    )
+    return oc, poc, co_map, po_map
 
 
 def _build_owner_count_maps(db: Session, team_ids: list[int] | None = None) -> tuple[dict[int, int], dict[int, int]]:
@@ -106,6 +144,8 @@ def _serialize_team(
     pending_owner_invites_count: int = 0,
     co_owner_emails: list[str] | None = None,
     pending_owner_emails: list[str] | None = None,
+    member_emails: list[str] | None = None,
+    pending_invite_emails: list[str] | None = None,
     earliest_member_created_time: str | None = None,
 ) -> TeamOut:
     available = max(0, (team.seats_entitled or 0) - (team.seats_in_use or 0) - (team.pending_invites_count or 0))
@@ -117,6 +157,11 @@ def _serialize_team(
         owner_auth_status=owner.auth_status if owner else "error",
         owner_has_at=bool(owner and owner.access_token_enc),
         owner_has_rt=bool(owner and owner.refresh_token_enc),
+        owner_label=owner.label if owner else None,
+        owner_notes=owner.notes if owner else None,
+        owner_has_totp=bool(owner and owner.totp_secret_enc),
+        owner_totp_rotated=bool(owner and owner.totp_rotated_at is not None and owner.totp_secret_enc),
+        owner_has_recovery_codes=bool(owner and owner.totp_recovery_codes_enc),
         account_id=team.account_id,
         name=team.name,
         plan_type=team.plan_type,
@@ -130,6 +175,8 @@ def _serialize_team(
         has_dual_owner=(owners_count >= 2),
         co_owner_emails=list(co_owner_emails or []),
         pending_owner_emails=list(pending_owner_emails or []),
+        member_emails=list(member_emails or []),
+        pending_invite_emails=list(pending_invite_emails or []),
         active_until=dt_to_iso(team.active_until),
         renewal_date=dt_to_iso(team.renewal_date),
         workspace_created_at=dt_to_iso(ws_created_dt),
@@ -158,7 +205,16 @@ def list_teams(
     has_seats: bool | None = Query(default=None),
     dual_owner: str = Query(default="all"),
     expiry: str = Query(default="all"),
+    expiry_from: str = Query(default=""),
+    expiry_to: str = Query(default=""),
+    created_from: str = Query(default=""),
+    created_to: str = Query(default=""),
     co_owner: str = Query(default=""),
+    owner_auth_status: str = Query(default="all"),
+    owner_totp_status: str = Query(default="all"),
+    owner_label: str = Query(default="all"),
+    pending_invites: str = Query(default="all"),
+    has_price: bool | None = Query(default=None),
     search: str = Query(default=""),
     sort_by: str = Query(default="default"),
     db: Session = Depends(get_db),
@@ -166,6 +222,7 @@ def list_teams(
     teams = db.query(Team).order_by(Team.id.desc()).all()
     response.headers["X-Total-Count"] = str(len(teams))
     if not teams:
+        response.headers["X-Filtered-Count"] = "0"
         return []
 
     owners = {
@@ -177,7 +234,14 @@ def list_teams(
         for t in teams
         if t.owner_account_id in owners and owners[t.owner_account_id].email
     }
-    owners_map, pending_owners_map, co_owner_emails_map, pending_owner_emails_map = _build_owner_details_maps(
+    (
+        owners_map,
+        pending_owners_map,
+        co_owner_emails_map,
+        pending_owner_emails_map,
+        member_emails_map,
+        pending_invite_emails_map,
+    ) = _build_team_people_maps(
         db,
         [t.id for t in teams],
         primary_owner_email_by_tid=primary_email_by_tid,
@@ -189,16 +253,21 @@ def list_teams(
     dual_norm = (dual_owner or "all").strip().lower()
     exp_norm = (expiry or "all").strip().lower()
     co_owner_norm = (co_owner or "").strip().lower()
-    q_norm = (search or "").strip().lower()
+    own_auth_norm = (owner_auth_status or "all").strip().lower()
+    own_totp_norm = (owner_totp_status or "all").strip().lower()
+    own_label_norm = (owner_label or "all").strip()
+    pend_inv_norm = (pending_invites or "all").strip().lower()
     expiry_days_map = {"3d": 3, "7d": 7, "15d": 15, "30d": 30}
 
-    filtered: list[tuple[Team, Account | None, int, int, list[str], list[str]]] = []
+    filtered: list[tuple[Team, Account | None, int, int, list[str], list[str], list[str], list[str]]] = []
     for t in teams:
         own = owners.get(t.owner_account_id)
         oc = owners_map.get(t.id, 0)
         poc = pending_owners_map.get(t.id, 0)
         co_ems = co_owner_emails_map.get(t.id, [])
         pend_ems = pending_owner_emails_map.get(t.id, [])
+        mem_ems = member_emails_map.get(t.id, [])
+        inv_ems = pending_invite_emails_map.get(t.id, [])
         avail = max(0, (t.seats_entitled or 0) - (t.seats_in_use or 0) - (t.pending_invites_count or 0))
         sub_st = (t.subscription_status or "").lower()
 
@@ -206,9 +275,19 @@ def list_teams(
             if not any(co_owner_norm in em for em in (*co_ems, *pend_ems)):
                 continue
 
-        if q_norm:
-            hay = f"{t.name} {own.email if own else ''} {t.account_id} {' '.join(co_ems)} {' '.join(pend_ems)}".lower()
-            if q_norm not in hay:
+        if search and search.strip():
+            search_fields = [
+                t.name,
+                own.email if own else None,
+                own.label if own else None,
+                own.notes if own else None,
+                t.account_id,
+                *co_ems,
+                *pend_ems,
+                *mem_ems,
+                *inv_ems,
+            ]
+            if not matches_smart_search(search, search_fields):
                 continue
 
         if st_norm == "active" and sub_st != "active":
@@ -227,12 +306,55 @@ def list_teams(
         elif has_seats is False and avail > 0:
             continue
 
+        if pend_inv_norm == "yes" and not ((t.pending_invites_count or 0) > 0 or inv_ems):
+            continue
+        elif pend_inv_norm == "no" and ((t.pending_invites_count or 0) > 0 or inv_ems):
+            continue
+
+        if has_price is True and not t.seat_price_amount:
+            continue
+        elif has_price is False and t.seat_price_amount:
+            continue
+
         if dual_norm == "no" and oc >= 2:
             continue
         elif dual_norm == "no_incl_pending" and (oc + poc) >= 2:
             continue
         elif dual_norm == "yes" and oc < 2:
             continue
+
+        own_auth = (own.auth_status if own else "error") or "error"
+        if own_auth_norm in {"active", "unverified", "expired", "error", "banned", "logging_in", "needs_human"}:
+            if own_auth != own_auth_norm:
+                continue
+        elif own_auth_norm == "in_progress":
+            if own_auth not in {"logging_in", "needs_human"}:
+                continue
+        elif own_auth_norm == "attention":
+            if own_auth not in {"unverified", "expired", "error", "banned"}:
+                continue
+
+        own_has_totp = bool(own and own.totp_secret_enc)
+        own_rotated = bool(own and own.totp_rotated_at is not None and own.totp_secret_enc)
+        own_has_rec = bool(own and own.totp_recovery_codes_enc)
+        if own_totp_norm == "rotated" and not own_rotated:
+            continue
+        elif own_totp_norm == "unrotated" and not (own_has_totp and not own_rotated):
+            continue
+        elif own_totp_norm == "has" and not own_has_totp:
+            continue
+        elif own_totp_norm == "none" and own_has_totp:
+            continue
+        elif own_totp_norm == "has_recovery" and not own_has_rec:
+            continue
+
+        if own_label_norm and own_label_norm.lower() != "all":
+            lbl = (own.label or "").strip() if own else ""
+            if own_label_norm == "__none__":
+                if lbl:
+                    continue
+            elif lbl.lower() != own_label_norm.lower():
+                continue
 
         eff_exp = t.renewal_date or t.active_until
         if exp_norm == "expired":
@@ -246,7 +368,15 @@ def list_teams(
             if t.renewal_date is not None:
                 continue
 
-        filtered.append((t, own, oc, poc, co_ems, pend_ems))
+        if (expiry_from or expiry_to) and not dt_matches_date_range(eff_exp, expiry_from, expiry_to):
+            continue
+
+        if created_from or created_to:
+            ws_created_dt = t.remote_created_at or _parse_dt(earliest_ct_map.get(t.id)) or t.created_at
+            if not dt_matches_date_range(ws_created_dt, created_from, created_to):
+                continue
+
+        filtered.append((t, own, oc, poc, co_ems, pend_ems, mem_ems, inv_ems))
 
     sort_norm = (sort_by or "default").strip().lower()
     if sort_norm == "expiry_asc":
@@ -287,6 +417,7 @@ def list_teams(
     elif sort_norm == "name_asc":
         filtered.sort(key=lambda x: (x[0].name or "").lower())
 
+    response.headers["X-Filtered-Count"] = str(len(filtered))
     return [
         _serialize_team(
             t,
@@ -295,9 +426,11 @@ def list_teams(
             pending_owner_invites_count=poc,
             co_owner_emails=co_ems,
             pending_owner_emails=pend_ems,
+            member_emails=mem_ems,
+            pending_invite_emails=inv_ems,
             earliest_member_created_time=earliest_ct_map.get(t.id),
         )
-        for t, own, oc, poc, co_ems, pend_ems in filtered
+        for t, own, oc, poc, co_ems, pend_ems, mem_ems, inv_ems in filtered
     ]
 
 
@@ -370,7 +503,14 @@ def get_team_detail(team_id: int, db: Session = Depends(get_db)) -> TeamDetailOu
         raise HTTPException(status_code=404, detail="Team 不存在")
     owner = db.get(Account, team.owner_account_id)
     primary_map = {team.id: owner.email.strip().lower()} if (owner and owner.email) else {}
-    owners_map, pending_owners_map, co_owner_emails_map, pending_owner_emails_map = _build_owner_details_maps(
+    (
+        owners_map,
+        pending_owners_map,
+        co_owner_emails_map,
+        pending_owner_emails_map,
+        member_emails_map,
+        pending_invite_emails_map,
+    ) = _build_team_people_maps(
         db,
         [team.id],
         primary_owner_email_by_tid=primary_map,
@@ -383,6 +523,8 @@ def get_team_detail(team_id: int, db: Session = Depends(get_db)) -> TeamDetailOu
         pending_owner_invites_count=pending_owners_map.get(team.id, 0),
         co_owner_emails=co_owner_emails_map.get(team.id, []),
         pending_owner_emails=pending_owner_emails_map.get(team.id, []),
+        member_emails=member_emails_map.get(team.id, []),
+        pending_invite_emails=pending_invite_emails_map.get(team.id, []),
         earliest_member_created_time=earliest_ct_map.get(team.id),
     )
 

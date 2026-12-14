@@ -7,7 +7,17 @@
     teamStatusFilter: "all",
     teamSeatsFilter: "all",
     teamDualOwnerFilter: "all",
+    teamOwnerTotpFilter: "all",
+    teamOwnerAuthFilter: "all",
+    teamLabelFilter: "all",
+    teamPriceFilter: "all",
     teamExpiryFilter: "all",
+    teamExpiryFrom: "",
+    teamExpiryTo: "",
+    teamCreatedPreset: "all",
+    teamCreatedFrom: "",
+    teamCreatedTo: "",
+    teamAdvOpen: false,
     teamSortBy: "default",
     teamSearch: "",
     teamCoOwnerFilter: "",
@@ -21,6 +31,7 @@
     calMonth: new Date().getMonth() + 1,
     calSelectedDate: null,
     calDaySearch: "",
+    calDayFilteredTeamIds: [],
     calInitialized: false,
     allAccounts: [],
     accountsLoaded: false,
@@ -28,11 +39,25 @@
     accountsTotalCount: 0,
     accountRoleFilter: "all",
     accountAuthStatusFilter: "all",
+    accountTotpFilter: "all",
+    accountLabelFilter: "all",
+    accountDomainFilter: "all",
     accountTeamFilter: "all",
+    accountDualOwnerFilter: "all",
+    accountSpaceCountFilter: "all",
+    accountCoOwnerFilter: "",
+    accountProxyModeFilter: "all",
+    accountWebmailFilter: "all",
     accountExpiryFilter: "all",
+    accountExpiryFrom: "",
+    accountExpiryTo: "",
+    accountCreatedPreset: "all",
+    accountCreatedFrom: "",
+    accountCreatedTo: "",
     accountRtFilter: "all",
     accountAtFilter: "all",
     accountStFilter: "all",
+    accountAdvOpen: false,
     accountSortBy: "default",
     accountSearch: "",
     accountPage: 1,
@@ -43,12 +68,23 @@
     expandedAccountTeams: new Set(),
     exportMembersCache: [],
     exportSelectedTeamIds: new Set(),
+    exportCountSeq: 0,
+    exportCountTimer: null,
     allProfiles: [],
     profilesLoaded: false,
     profiles: [],
     profilesTotalCount: 0,
     profilesMeta: { chrome_installed: false, chrome_path: null, active_window: null },
     profileRoleFilter: "all",
+    profileAuthFilter: "all",
+    profileRegionFilter: "all",
+    profileProxyFilter: "all",
+    profileEngineFilter: "all",
+    profileLabelFilter: "all",
+    profileTotpFilter: "all",
+    profileCacheFilter: "all",
+    profileSortBy: "default",
+    profileAdvOpen: false,
     profileSearch: "",
     profilePage: 1,
     profilePageSize: 30,
@@ -95,6 +131,209 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  // ---------- Unified Smart Search & Filter Helpers ----------
+  const SMART_EMAIL_RE = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g;
+  const SMART_EMAIL_ONE_RE = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/;
+  const SMART_BATCH_SEP_RE = /[\r\n,;\uff0c\uff1b]+/;
+
+  function parseSmartSearch(rawQuery) {
+    const q = String(rawQuery || "").trim();
+    if (!q) return { mode: "empty", includes: [], excludes: [] };
+    const emailsFound = q.match(SMART_EMAIL_RE) || [];
+    const isBatch =
+      q.includes("\n") ||
+      q.includes("\r") ||
+      q.includes(",") ||
+      q.includes(";") ||
+      q.includes("\uff0c") ||
+      q.includes("\uff1b") ||
+      q.includes("----") ||
+      emailsFound.length >= 2;
+
+    const includes = [];
+    const excludes = [];
+    if (isBatch) {
+      const chunks = q.split(SMART_BATCH_SEP_RE).map((s) => s.trim()).filter(Boolean);
+      for (const chunk of chunks) {
+        const isExc = chunk.startsWith("-") && chunk.length > 1;
+        let body = isExc ? chunk.slice(1).trim() : chunk;
+        if (body.includes("----")) body = body.split("----", 1)[0].trim();
+        const m = body.match(SMART_EMAIL_ONE_RE);
+        const tok = (m ? m[0] : body).trim().toLowerCase();
+        if (!tok) continue;
+        if (isExc) excludes.push(tok);
+        else includes.push(tok);
+      }
+      if (!includes.length && !excludes.length) return { mode: "empty", includes: [], excludes: [] };
+      return {
+        mode: "batch",
+        includes: Array.from(new Set(includes)),
+        excludes: Array.from(new Set(excludes)),
+      };
+    }
+
+    for (const part of q.split(/\s+/)) {
+      const low = part.trim().toLowerCase();
+      if (!low) continue;
+      if (low.startsWith("-") && low.length > 1) excludes.push(low.slice(1));
+      else includes.push(low);
+    }
+    if (!includes.length && !excludes.length) return { mode: "empty", includes: [], excludes: [] };
+    return { mode: "and", includes, excludes };
+  }
+
+  function matchesSmartSearchParsed(parsed, fields) {
+    if (!parsed || parsed.mode === "empty") return true;
+    const hay = fields.filter((f) => f !== null && f !== undefined && f !== "").join(" ").toLowerCase();
+    if (parsed.excludes.length && parsed.excludes.some((exc) => hay.includes(exc))) return false;
+    if (!parsed.includes.length) return true;
+    if (parsed.mode === "batch") return parsed.includes.some((inc) => hay.includes(inc));
+    return parsed.includes.every((inc) => hay.includes(inc));
+  }
+
+  function matchesSmartSearch(rawQuery, fields) {
+    return matchesSmartSearchParsed(parseSmartSearch(rawQuery), fields);
+  }
+
+  function findMatchedSubEmails(rawQuery, emailList) {
+    const parsed = parseSmartSearch(rawQuery);
+    if (parsed.mode === "empty" || !parsed.includes.length || !Array.isArray(emailList) || !emailList.length) {
+      return [];
+    }
+    const hits = [];
+    for (const em of emailList) {
+      const low = String(em || "").toLowerCase();
+      if (!low) continue;
+      const ok = parsed.mode === "batch"
+        ? parsed.includes.some((inc) => low.includes(inc))
+        : parsed.includes.some((inc) => low.includes(inc));
+      if (ok) hits.push(em);
+      if (hits.length >= 3) break;
+    }
+    return hits;
+  }
+
+  function isoMatchesDateRange(iso, fromStr, toStr) {
+    const f = String(fromStr || "").trim();
+    const t = String(toStr || "").trim();
+    if (!f && !t) return true;
+    const key = toLocalDateKey(iso);
+    if (!key) return false;
+    if (f && key < f) return false;
+    if (t && key > t) return false;
+    return true;
+  }
+
+  function resolveDatePresetBounds(preset) {
+    if (!preset || preset === "all") return { from: "", to: "" };
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const to = fmt(now);
+    const daysBack = preset === "today" ? 0 : (preset === "3d" ? 2 : (preset === "7d" ? 6 : (preset === "30d" ? 29 : 0)));
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack);
+    return { from: fmt(start), to };
+  }
+
+  function matchesTotpFilter(hasTotp, totpRotated, hasRecovery, filterVal) {
+    if (!filterVal || filterVal === "all") return true;
+    if (filterVal === "rotated") return !!totpRotated;
+    if (filterVal === "unrotated") return !!hasTotp && !totpRotated;
+    if (filterVal === "has") return !!hasTotp;
+    if (filterVal === "none") return !hasTotp;
+    if (filterVal === "has_recovery") return !!hasRecovery;
+    return true;
+  }
+
+  function matchesAuthStatusFilter(authStatus, filterVal) {
+    if (!filterVal || filterVal === "all") return true;
+    const st = String(authStatus || "").toLowerCase();
+    if (filterVal === "in_progress") return st === "logging_in" || st === "needs_human";
+    if (filterVal === "attention") return ["unverified", "expired", "error", "banned"].includes(st);
+    return st === filterVal;
+  }
+
+  function renderActiveFilterChips(containerId, chips) {
+    const el = $(containerId);
+    if (!el) return;
+    if (!chips || !chips.length) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = chips.map((c) => (
+      `<span class="filter-chip"><span class="filter-chip-text" title="${escapeHtml(c.label)}">${escapeHtml(c.label)}</span><button type="button" class="filter-chip-x" data-clear-chip="${escapeHtml(c.key)}" title="移除此筛选">✕</button></span>`
+    )).join("");
+    el.classList.remove("hidden");
+  }
+
+  function refillSelectOptions(selectId, defaultLabel, items, { noneLabel = null } = {}) {
+    const sel = $(selectId);
+    if (!sel) return;
+    const cur = sel.value || "all";
+    const opts = [`<option value="all">${escapeHtml(defaultLabel)}</option>`];
+    if (noneLabel) {
+      opts.push(`<option value="__none__">${escapeHtml(noneLabel)}</option>`);
+    }
+    for (const item of items) {
+      opts.push(`<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    if (Array.from(sel.options).some((o) => o.value === cur)) {
+      sel.value = cur;
+    } else {
+      sel.value = "all";
+    }
+  }
+
+  function populateDynamicFilterOptions() {
+    // 1. Labels across accounts + teams
+    const accLabelCounts = new Map();
+    for (const a of (state.allAccounts || [])) {
+      const lbl = (a.label || "").trim();
+      if (lbl) accLabelCounts.set(lbl, (accLabelCounts.get(lbl) || 0) + 1);
+    }
+    const teamLabelCounts = new Map();
+    for (const t of (state.teams || [])) {
+      const lbl = (t.owner_label || "").trim();
+      if (lbl) teamLabelCounts.set(lbl, (teamLabelCounts.get(lbl) || 0) + 1);
+    }
+    const toSortedItems = (map, prefix = "") =>
+      Array.from(map.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([val, cnt]) => ({ value: val, label: `${prefix}${val} (${cnt})` }));
+
+    const accLabels = toSortedItems(accLabelCounts, "#");
+    const teamLabels = toSortedItems(teamLabelCounts.size ? teamLabelCounts : accLabelCounts, "#");
+    refillSelectOptions("accountLabelFilter", "标签：全部", accLabels, { noneLabel: "无标签" });
+    refillSelectOptions("exportLabel", "全部标签", accLabels, { noneLabel: "无标签" });
+    refillSelectOptions("profileLabelFilter", "全部标签", accLabels, { noneLabel: "无标签" });
+    refillSelectOptions("teamLabelFilter", "标签：全部", teamLabels, { noneLabel: "无标签" });
+
+    // 2. Email domains across accounts
+    const domCounts = new Map();
+    for (const a of (state.allAccounts || [])) {
+      const em = String(a.email || "");
+      const idx = em.lastIndexOf("@");
+      if (idx > 0) {
+        const dom = em.slice(idx + 1).toLowerCase();
+        domCounts.set(dom, (domCounts.get(dom) || 0) + 1);
+      }
+    }
+    const domItems = toSortedItems(domCounts, "@");
+    refillSelectOptions("accountDomainFilter", "全部域名", domItems);
+    refillSelectOptions("exportEmailDomain", "全部域名", domItems);
+
+    // 3. Exit regions across profiles
+    const regCounts = new Map();
+    for (const p of (state.allProfiles || [])) {
+      const reg = (p.exit_region || "").trim().toUpperCase();
+      if (reg) regCounts.set(reg, (regCounts.get(reg) || 0) + 1);
+    }
+    const regItems = toSortedItems(regCounts, "🌐 ");
+    refillSelectOptions("profileRegionFilter", "出口区域：全部", regItems, { noneLabel: "未指定区域" });
   }
 
   function paginateItems(items, page, pageSize) {
@@ -544,11 +783,26 @@
 
     const filtered = q
       ? entries.filter((x) => {
-        const coPart = [...(x.team.co_owner_emails || []), ...(x.team.pending_owner_emails || [])].join(" ");
-        const hay = `${x.team.name || ""} ${x.team.owner_email || ""} ${x.team.account_id || ""} ${coPart}`.toLowerCase();
-        return hay.includes(q);
+        const t = x.team;
+        return matchesSmartSearch(state.calDaySearch, [
+          t.name,
+          t.owner_email,
+          t.owner_label,
+          t.owner_notes,
+          t.account_id,
+          ...(t.co_owner_emails || []),
+          ...(t.pending_owner_emails || []),
+          ...(t.member_emails || []),
+          ...(t.pending_invite_emails || []),
+        ]);
       })
       : entries;
+
+    const uniqDayTeamIds = Array.from(new Set(filtered.map((x) => x.team.id)));
+    state.calDayFilteredTeamIds = uniqDayTeamIds;
+    if ($("btnExportCalDayTeams")) {
+      $("btnExportCalDayTeams").classList.toggle("hidden", uniqDayTeamIds.length === 0);
+    }
 
     if ($("calDetailBadge")) {
       $("calDetailBadge").textContent = `${filtered.length} 空间`;
@@ -737,9 +991,11 @@
       loadLogs();
       loadDbBackups().catch(() => {});
     } else if (viewName === "export") {
+      populateDynamicFilterOptions();
       populateExportTeams();
       populateExportMemberAccounts();
       loadCoOwners().catch(() => {});
+      scheduleExportLiveCount();
     } else if (viewName === "profiles") {
       if (state.profilesLoaded) {
         applyProfileFilters({ resetPage: false });
@@ -835,12 +1091,32 @@
     bar.classList.remove("hidden");
   }
 
+  function countActiveTeamAdvFilters() {
+    let n = 0;
+    if (state.teamSeatsFilter !== "all") n += 1;
+    if (state.teamOwnerAuthFilter !== "all") n += 1;
+    if (state.teamPriceFilter !== "all") n += 1;
+    if (state.teamCreatedPreset !== "all") n += 1;
+    if (state.teamExpiryFrom || state.teamExpiryTo) n += 1;
+    if (state.teamCreatedFrom || state.teamCreatedTo) n += 1;
+    return n;
+  }
+
   function hasActiveTeamFilters() {
     return (
       state.teamStatusFilter !== "all" ||
       state.teamSeatsFilter !== "all" ||
       state.teamDualOwnerFilter !== "all" ||
+      state.teamOwnerTotpFilter !== "all" ||
+      state.teamOwnerAuthFilter !== "all" ||
+      state.teamLabelFilter !== "all" ||
+      state.teamPriceFilter !== "all" ||
       state.teamExpiryFilter !== "all" ||
+      state.teamExpiryFrom !== "" ||
+      state.teamExpiryTo !== "" ||
+      state.teamCreatedPreset !== "all" ||
+      state.teamCreatedFrom !== "" ||
+      state.teamCreatedTo !== "" ||
       state.teamSortBy !== "default" ||
       state.teamSearch.trim() !== "" ||
       state.teamCoOwnerFilter.trim() !== ""
@@ -860,23 +1136,96 @@
     const expBtn = $("btnExportFilteredTeams");
     if (expBtn) expBtn.classList.toggle("hidden", !(active && shownCount > 0));
 
+    const advCnt = countActiveTeamAdvFilters();
+    const advBadge = $("teamAdvCountBadge");
+    if (advBadge) {
+      advBadge.textContent = advCnt;
+      advBadge.classList.toggle("hidden", advCnt <= 0);
+    }
+
     const mark = (id, isOn) => {
       const el = $(id);
       if (el) el.classList.toggle("is-filtered", !!isOn);
     };
     mark("teamSeatsFilter", state.teamSeatsFilter !== "all");
     mark("teamDualOwnerFilter", state.teamDualOwnerFilter !== "all");
+    mark("teamOwnerTotpFilter", state.teamOwnerTotpFilter !== "all");
+    mark("teamOwnerAuthFilter", state.teamOwnerAuthFilter !== "all");
+    mark("teamLabelFilter", state.teamLabelFilter !== "all");
+    mark("teamPriceFilter", state.teamPriceFilter !== "all");
     mark("teamExpiryFilter", state.teamExpiryFilter !== "all");
+    mark("teamCreatedPreset", state.teamCreatedPreset !== "all");
     mark("teamSortSelect", state.teamSortBy !== "default");
     mark("teamSearch", state.teamSearch.trim() !== "");
     mark("teamCoOwnerFilter", state.teamCoOwnerFilter.trim() !== "");
+
+    const chips = [];
+    const stNames = { active: "正常", deactivated: "空间已封禁", attention: "过期/异常" };
+    const dualNames = { no: "无双所有者", no_incl_pending: "含待邀仍单所有者", yes: "已配双所有者" };
+    const totpNames = { rotated: "已改2FA", unrotated: "未改2FA", has: "有2FA", none: "无2FA", has_recovery: "有恢复码" };
+    const seatNames = { avail: "有空位", full: "已满", has_pending: "有待邀", no_pending: "无待邀" };
+    const priceNames = { has: "已查单席费", none: "未查单席费" };
+    if (state.teamStatusFilter !== "all") chips.push({ key: "status", label: `状态: ${stNames[state.teamStatusFilter] || state.teamStatusFilter}` });
+    if (state.teamDualOwnerFilter !== "all") chips.push({ key: "dual", label: `所有者: ${dualNames[state.teamDualOwnerFilter] || state.teamDualOwnerFilter}` });
+    if (state.teamOwnerTotpFilter !== "all") chips.push({ key: "totp", label: `母号2FA: ${totpNames[state.teamOwnerTotpFilter] || state.teamOwnerTotpFilter}` });
+    if (state.teamOwnerAuthFilter !== "all") chips.push({ key: "ownAuth", label: `母号状态: ${state.teamOwnerAuthFilter}` });
+    if (state.teamLabelFilter !== "all") chips.push({ key: "label", label: `标签: ${state.teamLabelFilter === "__none__" ? "无标签" : `#${state.teamLabelFilter}`}` });
+    if (state.teamSeatsFilter !== "all") chips.push({ key: "seats", label: `席位: ${seatNames[state.teamSeatsFilter] || state.teamSeatsFilter}` });
+    if (state.teamPriceFilter !== "all") chips.push({ key: "price", label: `单席费: ${priceNames[state.teamPriceFilter] || state.teamPriceFilter}` });
+    if (state.teamExpiryFilter !== "all") chips.push({ key: "expiry", label: `到期: ${state.teamExpiryFilter}` });
+    if (state.teamExpiryFrom || state.teamExpiryTo) chips.push({ key: "expiryRange", label: `到期日: ${state.teamExpiryFrom || "*"}~${state.teamExpiryTo || "*"}` });
+    if (state.teamCreatedFrom || state.teamCreatedTo) chips.push({ key: "createdRange", label: `建车日: ${state.teamCreatedFrom || "*"}~${state.teamCreatedTo || "*"}` });
+    if (state.teamCoOwnerFilter.trim()) chips.push({ key: "coOwner", label: `子所有者: ${state.teamCoOwnerFilter.trim()}` });
+    if (state.teamSearch.trim()) {
+      const p = parseSmartSearch(state.teamSearch);
+      const lbl = p.mode === "batch" && p.includes.length >= 2
+        ? `批量搜索 (${p.includes.length} 项)`
+        : `搜索: ${state.teamSearch.trim().slice(0, 28)}`;
+      chips.push({ key: "search", label: lbl });
+    }
+    renderActiveFilterChips("teamActiveChips", chips);
+  }
+
+  function clearTeamFilterChip(key) {
+    if (key === "status") {
+      state.teamStatusFilter = "all";
+      $("teamStatusFilter")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.teamStatus === "all"));
+    } else if (key === "dual") { state.teamDualOwnerFilter = "all"; if ($("teamDualOwnerFilter")) $("teamDualOwnerFilter").value = "all"; }
+    else if (key === "totp") { state.teamOwnerTotpFilter = "all"; if ($("teamOwnerTotpFilter")) $("teamOwnerTotpFilter").value = "all"; }
+    else if (key === "ownAuth") { state.teamOwnerAuthFilter = "all"; if ($("teamOwnerAuthFilter")) $("teamOwnerAuthFilter").value = "all"; }
+    else if (key === "label") { state.teamLabelFilter = "all"; if ($("teamLabelFilter")) $("teamLabelFilter").value = "all"; }
+    else if (key === "seats") { state.teamSeatsFilter = "all"; if ($("teamSeatsFilter")) $("teamSeatsFilter").value = "all"; }
+    else if (key === "price") { state.teamPriceFilter = "all"; if ($("teamPriceFilter")) $("teamPriceFilter").value = "all"; }
+    else if (key === "expiry") { state.teamExpiryFilter = "all"; if ($("teamExpiryFilter")) $("teamExpiryFilter").value = "all"; }
+    else if (key === "expiryRange") {
+      state.teamExpiryFrom = ""; state.teamExpiryTo = "";
+      if ($("teamExpiryFrom")) $("teamExpiryFrom").value = "";
+      if ($("teamExpiryTo")) $("teamExpiryTo").value = "";
+    } else if (key === "createdRange") {
+      state.teamCreatedPreset = "all"; state.teamCreatedFrom = ""; state.teamCreatedTo = "";
+      if ($("teamCreatedPreset")) $("teamCreatedPreset").value = "all";
+      if ($("teamCreatedFrom")) $("teamCreatedFrom").value = "";
+      if ($("teamCreatedTo")) $("teamCreatedTo").value = "";
+    } else if (key === "coOwner") { state.teamCoOwnerFilter = ""; if ($("teamCoOwnerFilter")) $("teamCoOwnerFilter").value = ""; }
+    else if (key === "search") { state.teamSearch = ""; if ($("teamSearch")) $("teamSearch").value = ""; }
+    state.teamPage = 1;
+    renderTeams();
   }
 
   function resetTeamFilters(rerender = true) {
     state.teamStatusFilter = "all";
     state.teamSeatsFilter = "all";
     state.teamDualOwnerFilter = "all";
+    state.teamOwnerTotpFilter = "all";
+    state.teamOwnerAuthFilter = "all";
+    state.teamLabelFilter = "all";
+    state.teamPriceFilter = "all";
     state.teamExpiryFilter = "all";
+    state.teamExpiryFrom = "";
+    state.teamExpiryTo = "";
+    state.teamCreatedPreset = "all";
+    state.teamCreatedFrom = "";
+    state.teamCreatedTo = "";
     state.teamSortBy = "default";
     state.teamSearch = "";
     state.teamCoOwnerFilter = "";
@@ -886,7 +1235,16 @@
       .forEach((b) => b.classList.toggle("active", b.dataset.teamStatus === "all"));
     if ($("teamSeatsFilter")) $("teamSeatsFilter").value = "all";
     if ($("teamDualOwnerFilter")) $("teamDualOwnerFilter").value = "all";
+    if ($("teamOwnerTotpFilter")) $("teamOwnerTotpFilter").value = "all";
+    if ($("teamOwnerAuthFilter")) $("teamOwnerAuthFilter").value = "all";
+    if ($("teamLabelFilter")) $("teamLabelFilter").value = "all";
+    if ($("teamPriceFilter")) $("teamPriceFilter").value = "all";
     if ($("teamExpiryFilter")) $("teamExpiryFilter").value = "all";
+    if ($("teamExpiryFrom")) $("teamExpiryFrom").value = "";
+    if ($("teamExpiryTo")) $("teamExpiryTo").value = "";
+    if ($("teamCreatedPreset")) $("teamCreatedPreset").value = "all";
+    if ($("teamCreatedFrom")) $("teamCreatedFrom").value = "";
+    if ($("teamCreatedTo")) $("teamCreatedTo").value = "";
     if ($("teamSortSelect")) $("teamSortSelect").value = "default";
     if ($("teamSearch")) $("teamSearch").value = "";
     if ($("teamCoOwnerFilter")) $("teamCoOwnerFilter").value = "";
@@ -895,7 +1253,7 @@
 
   function getFilteredTeams() {
     const nowMs = Date.now();
-    const q = state.teamSearch.trim().toLowerCase();
+    const parsedSearch = parseSmartSearch(state.teamSearch);
     const coQ = state.teamCoOwnerFilter.trim().toLowerCase();
     const dayMs = 86400 * 1000;
     const expDays = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 };
@@ -906,9 +1264,18 @@
       if (coQ) {
         if (!coAll.some((em) => String(em).toLowerCase().includes(coQ))) return false;
       }
-      if (q) {
-        const hay = `${t.name || ""} ${t.owner_email || ""} ${t.account_id || ""} ${coAll.join(" ")}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+      if (parsedSearch.mode !== "empty") {
+        const ok = matchesSmartSearchParsed(parsedSearch, [
+          t.name,
+          t.owner_email,
+          t.owner_label,
+          t.owner_notes,
+          t.account_id,
+          ...coAll,
+          ...(t.member_emails || []),
+          ...(t.pending_invite_emails || []),
+        ]);
+        if (!ok) return false;
       }
       if (state.teamStatusFilter === "active" && subSt !== "active") return false;
       if (state.teamStatusFilter === "deactivated" && subSt !== "deactivated" && subSt !== "banned") return false;
@@ -918,14 +1285,32 @@
       }
 
       const avail = Number(t.seats_available || 0);
+      const hasPending = Number(t.pending_invites_count || 0) > 0 || (t.pending_invite_emails || []).length > 0;
       if (state.teamSeatsFilter === "avail" && avail <= 0) return false;
       if (state.teamSeatsFilter === "full" && avail > 0) return false;
+      if (state.teamSeatsFilter === "has_pending" && !hasPending) return false;
+      if (state.teamSeatsFilter === "no_pending" && hasPending) return false;
 
       const oc = Number(t.owners_count || 0);
       const poc = Number(t.pending_owner_invites_count || 0);
       if (state.teamDualOwnerFilter === "no" && oc >= 2) return false;
       if (state.teamDualOwnerFilter === "no_incl_pending" && (oc + poc) >= 2) return false;
       if (state.teamDualOwnerFilter === "yes" && oc < 2) return false;
+
+      if (!matchesAuthStatusFilter(t.owner_auth_status, state.teamOwnerAuthFilter)) return false;
+      if (!matchesTotpFilter(t.owner_has_totp, t.owner_totp_rotated, t.owner_has_recovery_codes, state.teamOwnerTotpFilter)) return false;
+
+      if (state.teamLabelFilter !== "all") {
+        const lbl = (t.owner_label || "").trim();
+        if (state.teamLabelFilter === "__none__") {
+          if (lbl) return false;
+        } else if (lbl.toLowerCase() !== state.teamLabelFilter.toLowerCase()) {
+          return false;
+        }
+      }
+
+      if (state.teamPriceFilter === "has" && !t.seat_price_amount) return false;
+      if (state.teamPriceFilter === "none" && t.seat_price_amount) return false;
 
       const effIso = t.renewal_date || t.active_until;
       const effMs = effIso ? Date.parse(effIso) : NaN;
@@ -936,6 +1321,13 @@
         if (Number.isNaN(effMs) || effMs > cutoff) return false;
       } else if (state.teamExpiryFilter === "missing") {
         if (t.renewal_date) return false;
+      }
+
+      if ((state.teamExpiryFrom || state.teamExpiryTo) && !isoMatchesDateRange(effIso, state.teamExpiryFrom, state.teamExpiryTo)) {
+        return false;
+      }
+      if ((state.teamCreatedFrom || state.teamCreatedTo) && !isoMatchesDateRange(t.workspace_created_at || t.created_at, state.teamCreatedFrom, state.teamCreatedTo)) {
+        return false;
       }
       return true;
     });
@@ -1015,18 +1407,52 @@
     const data = await api("/api/teams");
     if (seq !== state.teamLoadSeq) return;
     state.teams = data || [];
+    populateDynamicFilterOptions();
     renderTeams();
     if (state.view === "calendar") renderCalendar();
-    if (state.view === "export") populateExportTeams();
+    if (state.view === "export") {
+      populateExportTeams();
+      scheduleExportLiveCount();
+    }
     loadCoOwners().catch(() => {});
+  }
+
+  function countActiveAccountAdvFilters() {
+    let n = 0;
+    if (state.accountRtFilter !== "all") n += 1;
+    if (state.accountAtFilter !== "all") n += 1;
+    if (state.accountStFilter !== "all") n += 1;
+    if (state.accountDomainFilter !== "all") n += 1;
+    if (state.accountDualOwnerFilter !== "all") n += 1;
+    if (state.accountSpaceCountFilter !== "all") n += 1;
+    if (state.accountProxyModeFilter !== "all") n += 1;
+    if (state.accountWebmailFilter !== "all") n += 1;
+    if (state.accountExpiryFilter !== "all") n += 1;
+    if (state.accountCoOwnerFilter.trim() !== "") n += 1;
+    if (state.accountCreatedPreset !== "all" || state.accountCreatedFrom || state.accountCreatedTo) n += 1;
+    if (state.accountExpiryFrom || state.accountExpiryTo) n += 1;
+    return n;
   }
 
   function hasActiveAccountFilters() {
     return (
       state.accountRoleFilter !== "all" ||
       state.accountAuthStatusFilter !== "all" ||
+      state.accountTotpFilter !== "all" ||
+      state.accountLabelFilter !== "all" ||
+      state.accountDomainFilter !== "all" ||
       state.accountTeamFilter !== "all" ||
+      state.accountDualOwnerFilter !== "all" ||
+      state.accountSpaceCountFilter !== "all" ||
+      state.accountCoOwnerFilter.trim() !== "" ||
+      state.accountProxyModeFilter !== "all" ||
+      state.accountWebmailFilter !== "all" ||
       state.accountExpiryFilter !== "all" ||
+      state.accountExpiryFrom !== "" ||
+      state.accountExpiryTo !== "" ||
+      state.accountCreatedPreset !== "all" ||
+      state.accountCreatedFrom !== "" ||
+      state.accountCreatedTo !== "" ||
       state.accountRtFilter !== "all" ||
       state.accountAtFilter !== "all" ||
       state.accountStFilter !== "all" ||
@@ -1039,33 +1465,129 @@
     const active = hasActiveAccountFilters();
     const shown = state.accounts.length;
     const total = Math.max(shown, Number(state.accountsTotalCount) || 0);
+    const ownerCnt = state.accounts.filter((a) => a.role === "owner").length;
+    const memberCnt = shown - ownerCnt;
     const countEl = $("accountFilterCount");
     if (countEl) {
-      countEl.textContent = active ? `显示 ${shown} / 共 ${total}` : `共 ${total} 个账号`;
+      countEl.textContent = active
+        ? `显示 ${shown} / ${total}（母 ${ownerCnt} · 子 ${memberCnt}）`
+        : `共 ${total} 个账号`;
       countEl.classList.toggle("is-filtered", active);
     }
     const resetBtn = $("btnResetAccountFilters");
     if (resetBtn) resetBtn.classList.toggle("hidden", !active);
+    const expBtn = $("btnExportFilteredAccounts");
+    if (expBtn) expBtn.classList.toggle("hidden", !(active && shown > 0));
+
+    const advCnt = countActiveAccountAdvFilters();
+    const advBadge = $("accountAdvCountBadge");
+    if (advBadge) {
+      advBadge.textContent = advCnt;
+      advBadge.classList.toggle("hidden", advCnt <= 0);
+    }
 
     const mark = (id, isOn) => {
       const el = $(id);
       if (el) el.classList.toggle("is-filtered", !!isOn);
     };
     mark("accountAuthStatusFilter", state.accountAuthStatusFilter !== "all");
+    mark("accountTotpFilter", state.accountTotpFilter !== "all");
+    mark("accountLabelFilter", state.accountLabelFilter !== "all");
+    mark("accountDomainFilter", state.accountDomainFilter !== "all");
     mark("accountTeamFilter", state.accountTeamFilter !== "all");
+    mark("accountDualOwnerFilter", state.accountDualOwnerFilter !== "all");
+    mark("accountSpaceCountFilter", state.accountSpaceCountFilter !== "all");
+    mark("accountCoOwnerFilter", state.accountCoOwnerFilter.trim() !== "");
+    mark("accountProxyModeFilter", state.accountProxyModeFilter !== "all");
+    mark("accountWebmailFilter", state.accountWebmailFilter !== "all");
     mark("accountExpiryFilter", state.accountExpiryFilter !== "all");
+    mark("accountCreatedPreset", state.accountCreatedPreset !== "all");
     mark("accountRtFilter", state.accountRtFilter !== "all");
     mark("accountAtFilter", state.accountAtFilter !== "all");
     mark("accountStFilter", state.accountStFilter !== "all");
     mark("accountSortSelect", state.accountSortBy !== "default");
     mark("accountSearch", state.accountSearch.trim() !== "");
+
+    const chips = [];
+    const totpNames = { rotated: "已改2FA", unrotated: "未改2FA", has: "有2FA", none: "无2FA", has_recovery: "有恢复码" };
+    const dualNames = { yes: "已有双所有者", no: "单所有者", none: "无活跃车队" };
+    const spNames = { multi: "多空间(≥2)", single: "单空间(1)", none: "未入空间(0)" };
+    if (state.accountRoleFilter !== "all") chips.push({ key: "role", label: `角色: ${state.accountRoleFilter === "owner" ? "母号" : "子号"}` });
+    if (state.accountAuthStatusFilter !== "all") chips.push({ key: "auth", label: `状态: ${state.accountAuthStatusFilter}` });
+    if (state.accountTotpFilter !== "all") chips.push({ key: "totp", label: `2FA: ${totpNames[state.accountTotpFilter] || state.accountTotpFilter}` });
+    if (state.accountLabelFilter !== "all") chips.push({ key: "label", label: `标签: ${state.accountLabelFilter === "__none__" ? "无标签" : `#${state.accountLabelFilter}`}` });
+    if (state.accountDomainFilter !== "all") chips.push({ key: "domain", label: `域名: @${state.accountDomainFilter}` });
+    if (state.accountTeamFilter !== "all") chips.push({ key: "team", label: `车队: ${state.accountTeamFilter}` });
+    if (state.accountDualOwnerFilter !== "all") chips.push({ key: "dual", label: `双所有者: ${dualNames[state.accountDualOwnerFilter] || state.accountDualOwnerFilter}` });
+    if (state.accountSpaceCountFilter !== "all") chips.push({ key: "spaceCnt", label: `空间数: ${spNames[state.accountSpaceCountFilter] || state.accountSpaceCountFilter}` });
+    if (state.accountCoOwnerFilter.trim()) chips.push({ key: "coOwner", label: `子所有者: ${state.accountCoOwnerFilter.trim()}` });
+    if (state.accountRtFilter !== "all") chips.push({ key: "rt", label: `RT: ${state.accountRtFilter === "yes" ? "有" : "无"}` });
+    if (state.accountAtFilter !== "all") chips.push({ key: "at", label: `AT: ${state.accountAtFilter}` });
+    if (state.accountStFilter !== "all") chips.push({ key: "st", label: `ST: ${state.accountStFilter === "yes" ? "有" : "无"}` });
+    if (state.accountProxyModeFilter !== "all") chips.push({ key: "proxy", label: `代理: ${state.accountProxyModeFilter === "custom" ? "独立" : "全局/动态"}` });
+    if (state.accountWebmailFilter !== "all") chips.push({ key: "webmail", label: `接码链接: ${state.accountWebmailFilter === "yes" ? "有" : "无"}` });
+    if (state.accountExpiryFilter !== "all") chips.push({ key: "expiry", label: `到期: ${state.accountExpiryFilter}` });
+    if (state.accountExpiryFrom || state.accountExpiryTo) chips.push({ key: "expiryRange", label: `到期日: ${state.accountExpiryFrom || "*"}~${state.accountExpiryTo || "*"}` });
+    if (state.accountCreatedFrom || state.accountCreatedTo) chips.push({ key: "createdRange", label: `导入日: ${state.accountCreatedFrom || "*"}~${state.accountCreatedTo || "*"}` });
+    if (state.accountSearch.trim()) {
+      const p = parseSmartSearch(state.accountSearch);
+      const lbl = p.mode === "batch" && p.includes.length >= 2
+        ? `批量搜索 (${p.includes.length} 项)`
+        : `搜索: ${state.accountSearch.trim().slice(0, 28)}`;
+      chips.push({ key: "search", label: lbl });
+    }
+    renderActiveFilterChips("accountActiveChips", chips);
+  }
+
+  function clearAccountFilterChip(key) {
+    if (key === "role") {
+      state.accountRoleFilter = "all";
+      $("accountRoleFilter")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.role === "all"));
+    } else if (key === "auth") { state.accountAuthStatusFilter = "all"; if ($("accountAuthStatusFilter")) $("accountAuthStatusFilter").value = "all"; }
+    else if (key === "totp") { state.accountTotpFilter = "all"; if ($("accountTotpFilter")) $("accountTotpFilter").value = "all"; }
+    else if (key === "label") { state.accountLabelFilter = "all"; if ($("accountLabelFilter")) $("accountLabelFilter").value = "all"; }
+    else if (key === "domain") { state.accountDomainFilter = "all"; if ($("accountDomainFilter")) $("accountDomainFilter").value = "all"; }
+    else if (key === "team") { state.accountTeamFilter = "all"; if ($("accountTeamFilter")) $("accountTeamFilter").value = "all"; }
+    else if (key === "dual") { state.accountDualOwnerFilter = "all"; if ($("accountDualOwnerFilter")) $("accountDualOwnerFilter").value = "all"; }
+    else if (key === "spaceCnt") { state.accountSpaceCountFilter = "all"; if ($("accountSpaceCountFilter")) $("accountSpaceCountFilter").value = "all"; }
+    else if (key === "coOwner") { state.accountCoOwnerFilter = ""; if ($("accountCoOwnerFilter")) $("accountCoOwnerFilter").value = ""; }
+    else if (key === "rt") { state.accountRtFilter = "all"; if ($("accountRtFilter")) $("accountRtFilter").value = "all"; }
+    else if (key === "at") { state.accountAtFilter = "all"; if ($("accountAtFilter")) $("accountAtFilter").value = "all"; }
+    else if (key === "st") { state.accountStFilter = "all"; if ($("accountStFilter")) $("accountStFilter").value = "all"; }
+    else if (key === "proxy") { state.accountProxyModeFilter = "all"; if ($("accountProxyModeFilter")) $("accountProxyModeFilter").value = "all"; }
+    else if (key === "webmail") { state.accountWebmailFilter = "all"; if ($("accountWebmailFilter")) $("accountWebmailFilter").value = "all"; }
+    else if (key === "expiry") { state.accountExpiryFilter = "all"; if ($("accountExpiryFilter")) $("accountExpiryFilter").value = "all"; }
+    else if (key === "expiryRange") {
+      state.accountExpiryFrom = ""; state.accountExpiryTo = "";
+      if ($("accountExpiryFrom")) $("accountExpiryFrom").value = "";
+      if ($("accountExpiryTo")) $("accountExpiryTo").value = "";
+    } else if (key === "createdRange") {
+      state.accountCreatedPreset = "all"; state.accountCreatedFrom = ""; state.accountCreatedTo = "";
+      if ($("accountCreatedPreset")) $("accountCreatedPreset").value = "all";
+      if ($("accountCreatedFrom")) $("accountCreatedFrom").value = "";
+      if ($("accountCreatedTo")) $("accountCreatedTo").value = "";
+    } else if (key === "search") { state.accountSearch = ""; if ($("accountSearch")) $("accountSearch").value = ""; }
+    applyAccountFilters({ resetPage: true });
   }
 
   function resetAccountFilters(rerender = true) {
     state.accountRoleFilter = "all";
     state.accountAuthStatusFilter = "all";
+    state.accountTotpFilter = "all";
+    state.accountLabelFilter = "all";
+    state.accountDomainFilter = "all";
     state.accountTeamFilter = "all";
+    state.accountDualOwnerFilter = "all";
+    state.accountSpaceCountFilter = "all";
+    state.accountCoOwnerFilter = "";
+    state.accountProxyModeFilter = "all";
+    state.accountWebmailFilter = "all";
     state.accountExpiryFilter = "all";
+    state.accountExpiryFrom = "";
+    state.accountExpiryTo = "";
+    state.accountCreatedPreset = "all";
+    state.accountCreatedFrom = "";
+    state.accountCreatedTo = "";
     state.accountRtFilter = "all";
     state.accountAtFilter = "all";
     state.accountStFilter = "all";
@@ -1076,14 +1598,28 @@
     $("accountRoleFilter")
       ?.querySelectorAll(".seg-btn")
       .forEach((b) => b.classList.toggle("active", b.dataset.role === "all"));
-    if ($("accountAuthStatusFilter")) $("accountAuthStatusFilter").value = "all";
-    if ($("accountTeamFilter")) $("accountTeamFilter").value = "all";
-    if ($("accountExpiryFilter")) $("accountExpiryFilter").value = "all";
-    if ($("accountRtFilter")) $("accountRtFilter").value = "all";
-    if ($("accountAtFilter")) $("accountAtFilter").value = "all";
-    if ($("accountStFilter")) $("accountStFilter").value = "all";
-    if ($("accountSortSelect")) $("accountSortSelect").value = "default";
-    if ($("accountSearch")) $("accountSearch").value = "";
+    const setVal = (id, v) => { if ($(id)) $(id).value = v; };
+    setVal("accountAuthStatusFilter", "all");
+    setVal("accountTotpFilter", "all");
+    setVal("accountLabelFilter", "all");
+    setVal("accountDomainFilter", "all");
+    setVal("accountTeamFilter", "all");
+    setVal("accountDualOwnerFilter", "all");
+    setVal("accountSpaceCountFilter", "all");
+    setVal("accountCoOwnerFilter", "");
+    setVal("accountProxyModeFilter", "all");
+    setVal("accountWebmailFilter", "all");
+    setVal("accountExpiryFilter", "all");
+    setVal("accountExpiryFrom", "");
+    setVal("accountExpiryTo", "");
+    setVal("accountCreatedPreset", "all");
+    setVal("accountCreatedFrom", "");
+    setVal("accountCreatedTo", "");
+    setVal("accountRtFilter", "all");
+    setVal("accountAtFilter", "all");
+    setVal("accountStFilter", "all");
+    setVal("accountSortSelect", "default");
+    setVal("accountSearch", "");
     if (rerender) applyAccountFilters({ resetPage: true });
   }
 
@@ -1093,24 +1629,40 @@
     const expDays = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 };
     const roleF = state.accountRoleFilter;
     const authF = state.accountAuthStatusFilter;
+    const totpF = state.accountTotpFilter;
+    const labelF = state.accountLabelFilter;
+    const domF = state.accountDomainFilter;
     const teamF = state.accountTeamFilter;
+    const dualF = state.accountDualOwnerFilter;
+    const spaceF = state.accountSpaceCountFilter;
+    const coOwnerQ = state.accountCoOwnerFilter.trim().toLowerCase();
+    const proxyF = state.accountProxyModeFilter;
+    const webmailF = state.accountWebmailFilter;
     const expF = state.accountExpiryFilter;
     const rtF = state.accountRtFilter;
     const atF = state.accountAtFilter;
     const stF = state.accountStFilter;
-    const q = state.accountSearch.trim().toLowerCase();
+    const parsedSearch = parseSmartSearch(state.accountSearch);
+    const isMultiBatch = parsedSearch.mode === "batch" && parsedSearch.includes.length >= 2;
 
     const list = (state.allAccounts || []).filter((a) => {
       if (roleF !== "all" && a.role !== roleF) return false;
+      if (!matchesAuthStatusFilter(a.auth_status, authF)) return false;
+      if (!matchesTotpFilter(a.has_totp, a.totp_rotated, a.has_recovery_codes, totpF)) return false;
 
-      if (authF !== "all") {
-        if (authF === "in_progress") {
-          if (a.auth_status !== "logging_in" && a.auth_status !== "needs_human") return false;
-        } else if (authF === "attention") {
-          if (!["unverified", "expired", "error", "banned"].includes(a.auth_status)) return false;
-        } else if (a.auth_status !== authF) {
+      if (labelF !== "all") {
+        const lbl = (a.label || "").trim();
+        if (labelF === "__none__") {
+          if (lbl) return false;
+        } else if (lbl.toLowerCase() !== labelF.toLowerCase()) {
           return false;
         }
+      }
+
+      if (domF !== "all") {
+        const em = String(a.email || "");
+        const dom = em.includes("@") ? em.slice(em.lastIndexOf("@") + 1).toLowerCase() : "";
+        if (dom !== domF.toLowerCase()) return false;
       }
 
       if (rtF === "yes" && !a.has_rt) return false;
@@ -1122,6 +1674,19 @@
 
       if (stF === "yes" && !a.has_st) return false;
       if (stF === "no" && a.has_st) return false;
+
+      if (proxyF === "custom" && !(a.proxy_url || "").trim()) return false;
+      if (proxyF === "global" && (a.proxy_url || "").trim()) return false;
+
+      if (webmailF !== "all") {
+        const hasWm = !!extractWebmailUrl(a.notes);
+        if (webmailF === "yes" && !hasWm) return false;
+        if (webmailF === "no" && hasWm) return false;
+      }
+
+      if ((state.accountCreatedFrom || state.accountCreatedTo) && !isoMatchesDateRange(a.created_at, state.accountCreatedFrom, state.accountCreatedTo)) {
+        return false;
+      }
 
       const ownedList = a.owned_teams || [];
       const joinedList = a.member_of_teams || [];
@@ -1135,6 +1700,18 @@
       if (teamF === "has_banned_team" && !a.has_banned_team) return false;
       if (teamF === "has_pending_invites" && invitedList.length === 0) return false;
 
+      if (dualF !== "all" && (a.dual_owner_status || "none") !== dualF) return false;
+
+      const spCnt = Number(a.active_space_count || 0);
+      if (spaceF === "none" && spCnt !== 0) return false;
+      if (spaceF === "single" && spCnt !== 1) return false;
+      if (spaceF === "multi" && spCnt < 2) return false;
+
+      if (coOwnerQ) {
+        const coList = a.co_owner_emails || [];
+        if (!coList.some((em) => String(em).toLowerCase().includes(coOwnerQ))) return false;
+      }
+
       const expMs = a.nearest_team_expiry ? Date.parse(a.nearest_team_expiry) : NaN;
       if (expF === "expired") {
         if (Number.isNaN(expMs) || expMs > nowMs) return false;
@@ -1145,13 +1722,30 @@
         if (!Number.isNaN(expMs)) return false;
       }
 
-      if (q) {
-        const parts = [a.email || "", a.label || "", a.notes || "", a.chatgpt_account_id || ""];
+      if ((state.accountExpiryFrom || state.accountExpiryTo) && !isoMatchesDateRange(a.nearest_team_expiry, state.accountExpiryFrom, state.accountExpiryTo)) {
+        return false;
+      }
+
+      if (parsedSearch.mode !== "empty") {
+        const parts = [
+          a.email,
+          a.label,
+          a.notes,
+          a.chatgpt_account_id,
+          a.proxy_url,
+          a.exit_region,
+          a.last_exit_ip,
+        ];
         for (const t of [...ownedList, ...joinedList, ...invitedList]) {
           if (t.team_name) parts.push(t.team_name);
           if (t.account_id) parts.push(t.account_id);
+          if (!isMultiBatch && t.owner_email) parts.push(t.owner_email);
         }
-        if (!parts.join(" ").toLowerCase().includes(q)) return false;
+        if (!isMultiBatch) {
+          parts.push(...(a.co_owner_emails || []));
+          parts.push(...(a.team_member_emails || []));
+        }
+        if (!matchesSmartSearchParsed(parsedSearch, parts)) return false;
       }
       return true;
     });
@@ -1226,6 +1820,7 @@
       state.accountsTotalCount = !Number.isNaN(headerTotal) && headerTotal >= 0
         ? headerTotal
         : state.allAccounts.length;
+      populateDynamicFilterOptions();
       applyAccountFilters({ resetPage: false });
     } catch (err) {
       if (seq !== state.accountLoadSeq) return;
@@ -1260,8 +1855,28 @@
     }
   }
 
+  function countActiveProfileAdvFilters() {
+    let n = 0;
+    if (state.profileEngineFilter !== "all") n += 1;
+    if (state.profileLabelFilter !== "all") n += 1;
+    if (state.profileTotpFilter !== "all") n += 1;
+    if (state.profileCacheFilter !== "all") n += 1;
+    return n;
+  }
+
   function hasActiveProfileFilters() {
-    return state.profileRoleFilter !== "all" || state.profileSearch.trim() !== "";
+    return (
+      state.profileRoleFilter !== "all" ||
+      state.profileAuthFilter !== "all" ||
+      state.profileRegionFilter !== "all" ||
+      state.profileProxyFilter !== "all" ||
+      state.profileEngineFilter !== "all" ||
+      state.profileLabelFilter !== "all" ||
+      state.profileTotpFilter !== "all" ||
+      state.profileCacheFilter !== "all" ||
+      state.profileSortBy !== "default" ||
+      state.profileSearch.trim() !== ""
+    );
   }
 
   function updateProfileFilterSummary() {
@@ -1275,32 +1890,158 @@
     }
     const resetBtn = $("btnResetProfileFilters");
     if (resetBtn) resetBtn.classList.toggle("hidden", !active);
-    const searchEl = $("profileSearch");
-    if (searchEl) searchEl.classList.toggle("is-filtered", state.profileSearch.trim() !== "");
+
+    const advCnt = countActiveProfileAdvFilters();
+    const advBadge = $("profileAdvCountBadge");
+    if (advBadge) {
+      advBadge.textContent = advCnt;
+      advBadge.classList.toggle("hidden", advCnt <= 0);
+    }
+
+    const mark = (id, isOn) => {
+      const el = $(id);
+      if (el) el.classList.toggle("is-filtered", !!isOn);
+    };
+    mark("profileAuthFilter", state.profileAuthFilter !== "all");
+    mark("profileRegionFilter", state.profileRegionFilter !== "all");
+    mark("profileProxyFilter", state.profileProxyFilter !== "all");
+    mark("profileEngineFilter", state.profileEngineFilter !== "all");
+    mark("profileLabelFilter", state.profileLabelFilter !== "all");
+    mark("profileTotpFilter", state.profileTotpFilter !== "all");
+    mark("profileCacheFilter", state.profileCacheFilter !== "all");
+    mark("profileSortSelect", state.profileSortBy !== "default");
+    mark("profileSearch", state.profileSearch.trim() !== "");
+
+    const chips = [];
+    const proxyNames = { probed: "已测IP", unprobed: "未测IP", custom: "独立代理", global: "全局/动态" };
+    const totpNames = { rotated: "已改2FA", unrotated: "未改2FA", has: "有2FA", none: "无2FA" };
+    if (state.profileRoleFilter !== "all") chips.push({ key: "role", label: `角色: ${state.profileRoleFilter === "owner" ? "母号" : "子号"}` });
+    if (state.profileAuthFilter !== "all") chips.push({ key: "auth", label: `状态: ${state.profileAuthFilter}` });
+    if (state.profileRegionFilter !== "all") chips.push({ key: "region", label: `区域: ${state.profileRegionFilter === "__none__" ? "未指定" : state.profileRegionFilter}` });
+    if (state.profileProxyFilter !== "all") chips.push({ key: "proxy", label: `代理: ${proxyNames[state.profileProxyFilter] || state.profileProxyFilter}` });
+    if (state.profileEngineFilter !== "all") chips.push({ key: "engine", label: `引擎: ${state.profileEngineFilter}` });
+    if (state.profileLabelFilter !== "all") chips.push({ key: "label", label: `标签: ${state.profileLabelFilter === "__none__" ? "无标签" : `#${state.profileLabelFilter}`}` });
+    if (state.profileTotpFilter !== "all") chips.push({ key: "totp", label: `2FA: ${totpNames[state.profileTotpFilter] || state.profileTotpFilter}` });
+    if (state.profileCacheFilter !== "all") chips.push({ key: "cache", label: `缓存: ${state.profileCacheFilter === "has" ? "有缓存" : "无缓存"}` });
+    if (state.profileSearch.trim()) chips.push({ key: "search", label: `搜索: ${state.profileSearch.trim().slice(0, 28)}` });
+    renderActiveFilterChips("profileActiveChips", chips);
+  }
+
+  function clearProfileFilterChip(key) {
+    if (key === "role") {
+      state.profileRoleFilter = "all";
+      $("profileRoleFilter")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.role === "all"));
+    } else if (key === "auth") { state.profileAuthFilter = "all"; if ($("profileAuthFilter")) $("profileAuthFilter").value = "all"; }
+    else if (key === "region") { state.profileRegionFilter = "all"; if ($("profileRegionFilter")) $("profileRegionFilter").value = "all"; }
+    else if (key === "proxy") { state.profileProxyFilter = "all"; if ($("profileProxyFilter")) $("profileProxyFilter").value = "all"; }
+    else if (key === "engine") { state.profileEngineFilter = "all"; if ($("profileEngineFilter")) $("profileEngineFilter").value = "all"; }
+    else if (key === "label") { state.profileLabelFilter = "all"; if ($("profileLabelFilter")) $("profileLabelFilter").value = "all"; }
+    else if (key === "totp") { state.profileTotpFilter = "all"; if ($("profileTotpFilter")) $("profileTotpFilter").value = "all"; }
+    else if (key === "cache") { state.profileCacheFilter = "all"; if ($("profileCacheFilter")) $("profileCacheFilter").value = "all"; }
+    else if (key === "search") { state.profileSearch = ""; if ($("profileSearch")) $("profileSearch").value = ""; }
+    applyProfileFilters({ resetPage: true });
   }
 
   function resetProfileFilters(rerender = true) {
     state.profileRoleFilter = "all";
+    state.profileAuthFilter = "all";
+    state.profileRegionFilter = "all";
+    state.profileProxyFilter = "all";
+    state.profileEngineFilter = "all";
+    state.profileLabelFilter = "all";
+    state.profileTotpFilter = "all";
+    state.profileCacheFilter = "all";
+    state.profileSortBy = "default";
     state.profileSearch = "";
     state.profilePage = 1;
     $("profileRoleFilter")
       ?.querySelectorAll(".seg-btn")
       .forEach((b) => b.classList.toggle("active", b.dataset.role === "all"));
-    if ($("profileSearch")) $("profileSearch").value = "";
+    const setVal = (id, v) => { if ($(id)) $(id).value = v; };
+    setVal("profileAuthFilter", "all");
+    setVal("profileRegionFilter", "all");
+    setVal("profileProxyFilter", "all");
+    setVal("profileEngineFilter", "all");
+    setVal("profileLabelFilter", "all");
+    setVal("profileTotpFilter", "all");
+    setVal("profileCacheFilter", "all");
+    setVal("profileSortSelect", "default");
+    setVal("profileSearch", "");
     if (rerender) applyProfileFilters({ resetPage: true });
   }
 
   function getFilteredProfiles() {
     const roleF = state.profileRoleFilter;
-    const q = state.profileSearch.trim().toLowerCase();
-    return (state.allProfiles || []).filter((p) => {
+    const authF = state.profileAuthFilter;
+    const regF = state.profileRegionFilter;
+    const proxyF = state.profileProxyFilter;
+    const engF = state.profileEngineFilter;
+    const lblF = state.profileLabelFilter;
+    const totpF = state.profileTotpFilter;
+    const cacheF = state.profileCacheFilter;
+    const parsedSearch = parseSmartSearch(state.profileSearch);
+
+    const list = (state.allProfiles || []).filter((p) => {
       if (roleF !== "all" && p.account_role !== roleF) return false;
-      if (q) {
-        const hay = `${p.email || ""} ${p.profile_name || ""} ${p.last_exit_ip || ""} ${p.notes || ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+      if (!matchesAuthStatusFilter(p.auth_status, authF)) return false;
+      if (engF !== "all" && (p.engine || "").toLowerCase() !== engF) return false;
+
+      if (regF !== "all") {
+        const pr = (p.exit_region || "").trim().toUpperCase();
+        if (regF === "__none__") {
+          if (pr) return false;
+        } else if (pr !== regF.toUpperCase()) {
+          return false;
+        }
+      }
+
+      if (lblF !== "all") {
+        const pl = (p.label || "").trim();
+        if (lblF === "__none__") {
+          if (pl) return false;
+        } else if (pl.toLowerCase() !== lblF.toLowerCase()) {
+          return false;
+        }
+      }
+
+      if (!matchesTotpFilter(p.has_totp, p.totp_rotated, false, totpF)) return false;
+
+      const hasCustom = !!(p.proxy_override || "").trim();
+      if (proxyF === "probed" && !p.last_exit_ip) return false;
+      if (proxyF === "unprobed" && p.last_exit_ip) return false;
+      if (proxyF === "custom" && !hasCustom) return false;
+      if (proxyF === "global" && hasCustom) return false;
+
+      if (cacheF === "has" && !p.cache_exists) return false;
+      if (cacheF === "none" && p.cache_exists) return false;
+
+      if (parsedSearch.mode !== "empty") {
+        const ok = matchesSmartSearchParsed(parsedSearch, [
+          p.email,
+          p.label,
+          p.profile_name,
+          p.last_exit_ip,
+          p.last_exit_location,
+          p.exit_region,
+          p.notes,
+          ...(p.team_names || []),
+        ]);
+        if (!ok) return false;
       }
       return true;
     });
+
+    const sortBy = state.profileSortBy;
+    if (sortBy === "cache_desc") {
+      list.sort((a, b) => (b.cache_size_mb || 0) - (a.cache_size_mb || 0) || b.account_id - a.account_id);
+    } else if (sortBy === "used_desc") {
+      list.sort((a, b) => (Date.parse(b.last_used_at || "") || 0) - (Date.parse(a.last_used_at || "") || 0) || b.account_id - a.account_id);
+    } else if (sortBy === "session_desc") {
+      list.sort((a, b) => (b.proxy_session_nonce || 0) - (a.proxy_session_nonce || 0) || b.account_id - a.account_id);
+    } else if (sortBy === "email_asc") {
+      list.sort((a, b) => (a.email || "").localeCompare(b.email || ""));
+    }
+    return list;
   }
 
   function applyProfileFilters({ resetPage = false } = {}) {
@@ -1336,6 +2077,7 @@
       if ($("navProfileCount")) {
         $("navProfileCount").textContent = state.profilesTotalCount;
       }
+      populateDynamicFilterOptions();
       applyProfileFilters({ resetPage: false });
       renderActiveProfileWindowControls();
     } catch (err) {
@@ -1495,13 +2237,34 @@
         ? `<div class="team-co-owners-row">${coChips.join("")}</div>`
         : "";
 
+      let matchedSubRow = "";
+      if (state.teamSearch.trim()) {
+        const visibleSet = new Set([
+          (t.owner_email || "").toLowerCase(),
+          ...(t.co_owner_emails || []).map((x) => x.toLowerCase()),
+          ...(t.pending_owner_emails || []).map((x) => x.toLowerCase()),
+        ]);
+        const subCandidates = [
+          ...(t.member_emails || []).filter((em) => !visibleSet.has(em.toLowerCase())).map((em) => ({ em, kind: "子号" })),
+          ...(t.pending_invite_emails || []).filter((em) => !visibleSet.has(em.toLowerCase())).map((em) => ({ em, kind: "待邀" })),
+        ];
+        const hitEmails = findMatchedSubEmails(state.teamSearch, subCandidates.map((x) => x.em));
+        if (hitEmails.length) {
+          const hitMap = new Map(subCandidates.map((x) => [x.em, x.kind]));
+          matchedSubRow = `<div class="badge-row" style="margin-top:4px">${hitEmails.map((em) => (
+            `<span class="pill pill-cyan mono" title="搜索命中该车队成员/待邀">🔍 ${hitMap.get(em) || "子号"}: ${escapeHtml(em)}</span>`
+          )).join("")}</div>`;
+        }
+      }
+
       return `
         <article class="${cardClasses}" data-team-id="${t.id}">
           <div class="team-card-head">
             <div style="min-width:0">
               <div class="team-card-title">${escapeHtml(t.name)}</div>
-              <div class="muted text-xs mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.owner_email)}</div>
+              <div class="muted text-xs mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.owner_email)}${t.owner_label ? ` · #${escapeHtml(t.owner_label)}` : ""}</div>
               ${coOwnersRow}
+              ${matchedSubRow}
               ${isOwnerBanned ? `<div style="margin-top:4px"><span class="pill pill-crimson">⛔ 主控母号已封禁</span></div>` : ""}
             </div>
             <div class="team-card-badges">
@@ -1678,6 +2441,18 @@
       const showReloginBtn = pendingTeams.length > 0 || (a.role === "member" && (a.has_at || a.has_st));
       const showCheckInvBtn = (pendingTeams.length > 0 || a.role === "member") && (a.has_at || a.has_rt || a.has_st);
 
+      let accSubMatchBadge = "";
+      if (state.accountSearch.trim()) {
+        const parsedAccQ = parseSmartSearch(state.accountSearch);
+        const ownMatched = matchesSmartSearchParsed(parsedAccQ, [a.email, a.label, a.notes, a.chatgpt_account_id]);
+        if (!ownMatched) {
+          const subHits = findMatchedSubEmails(state.accountSearch, a.team_member_emails || []);
+          if (subHits.length) {
+            accSubMatchBadge = `<span class="pill pill-cyan mono" title="搜索命中该母号车队下的子账号">🔍 含子号: ${escapeHtml(subHits[0])}${subHits.length > 1 ? ` +${subHits.length - 1}` : ""}</span>`;
+          }
+        }
+      }
+
       return `
         <tr class="${a.auth_status === "banned" ? "row-banned" : ""}">
           <td><input type="checkbox" class="acc-checkbox" data-acc-id="${a.id}" ${checked} /></td>
@@ -1687,6 +2462,7 @@
               ${rolePill}
               ${a.label ? `<span class="pill pill-muted">#${escapeHtml(a.label)}</span>` : ""}
               ${teamBadges}
+              ${accSubMatchBadge}
             </div>
             ${expandedTeamsBlock}
             ${expiryLine}
@@ -2609,7 +3385,14 @@
     const dualVal = $("exportDualOwner")?.value || "all";
     const statusVal = $("exportTeamStatus")?.value || "all";
     const expiryVal = $("exportTeamExpiry")?.value || "all";
-    const searchVal = ($("exportTeamSearch")?.value || "").trim().toLowerCase();
+    const expiryFrom = ($("exportExpiryFrom")?.value || "").trim();
+    const expiryTo = ($("exportExpiryTo")?.value || "").trim();
+    const createdFrom = ($("exportTeamCreatedFrom")?.value || "").trim();
+    const createdTo = ($("exportTeamCreatedTo")?.value || "").trim();
+    const seatsVal = $("exportHasSeats")?.value || "all";
+    const pendInvVal = $("exportPendingInvites")?.value || "all";
+    const searchRaw = ($("exportTeamSearch")?.value || "").trim();
+    const parsedSearch = parseSmartSearch(searchRaw);
     const coOwnerVal = ($("exportCoOwnerEmail")?.value || "").trim().toLowerCase();
     const memberAccId = Number($("exportMemberAccountId")?.value || 0);
 
@@ -2639,18 +3422,27 @@
       const isDeact = subSt === "deactivated" || subSt === "banned";
       const isActive = !isDeact;
       const coAll = [...(t.co_owner_emails || []), ...(t.pending_owner_emails || [])];
+      const avail = Number(t.seats_available || 0);
+      const hasPending = Number(t.pending_invites_count || 0) > 0 || (t.pending_invite_emails || []).length > 0;
 
       if (statusVal === "active" && subSt !== "active") return false;
       if (statusVal === "expired" && subSt !== "expired") return false;
       if (statusVal === "deactivated" && !isDeact) return false;
+      if (statusVal === "attention" && subSt === "active" && !t.sync_error && t.owner_auth_status !== "banned") return false;
 
+      const allowDualPool = (statusVal === "deactivated" || statusVal === "attention") ? true : isActive;
       if (dualVal === "yes") {
-        const allowPool = statusVal === "deactivated" ? true : isActive;
-        if (!allowPool || Number(t.owners_count || 0) < 2) return false;
+        if (!allowDualPool || Number(t.owners_count || 0) < 2) return false;
       } else if (dualVal === "no") {
-        const allowPool = statusVal === "deactivated" ? true : isActive;
-        if (!allowPool || Number(t.owners_count || 0) >= 2) return false;
+        if (!allowDualPool || Number(t.owners_count || 0) >= 2) return false;
+      } else if (dualVal === "no_incl_pending") {
+        if (!allowDualPool || (Number(t.owners_count || 0) + Number(t.pending_owner_invites_count || 0)) >= 2) return false;
       }
+
+      if (seatsVal === "yes" && avail <= 0) return false;
+      if (seatsVal === "no" && avail > 0) return false;
+      if (pendInvVal === "yes" && !hasPending) return false;
+      if (pendInvVal === "no" && hasPending) return false;
 
       if (coOwnerVal) {
         if (statusVal !== "deactivated" && isDeact) return false;
@@ -2659,20 +3451,36 @@
 
       if (memberAllowedTids && !memberAllowedTids.has(t.id)) return false;
 
+      const effIso = t.renewal_date || t.active_until;
       if (expiryVal !== "all") {
-        const effIso = t.renewal_date || t.active_until;
-        const ms = effIso ? Date.parse(effIso) : NaN;
-        if (Number.isNaN(ms)) return false;
-        if (expiryVal === "expired") {
-          if (ms > nowMs) return false;
-        } else if (expDaysMap[expiryVal]) {
-          if (ms > nowMs + expDaysMap[expiryVal] * 86400 * 1000) return false;
+        if (expiryVal === "missing") {
+          if (t.renewal_date) return false;
+        } else {
+          const ms = effIso ? Date.parse(effIso) : NaN;
+          if (Number.isNaN(ms)) return false;
+          if (expiryVal === "expired") {
+            if (ms > nowMs) return false;
+          } else if (expDaysMap[expiryVal]) {
+            if (ms > nowMs + expDaysMap[expiryVal] * 86400 * 1000) return false;
+          }
         }
       }
 
-      if (searchVal) {
-        const hay = `${t.name || ""} ${t.owner_email || ""} ${t.account_id || ""} ${coAll.join(" ")}`.toLowerCase();
-        if (!hay.includes(searchVal)) return false;
+      if ((expiryFrom || expiryTo) && !isoMatchesDateRange(effIso, expiryFrom, expiryTo)) return false;
+      if ((createdFrom || createdTo) && !isoMatchesDateRange(t.workspace_created_at || t.created_at, createdFrom, createdTo)) return false;
+
+      if (parsedSearch.mode !== "empty") {
+        const ok = matchesSmartSearchParsed(parsedSearch, [
+          t.name,
+          t.owner_email,
+          t.owner_label,
+          t.owner_notes,
+          t.account_id,
+          ...coAll,
+          ...(t.member_emails || []),
+          ...(t.pending_invite_emails || []),
+        ]);
+        if (!ok) return false;
       }
 
       return true;
@@ -2783,16 +3591,54 @@
     }
   }
 
+  function scheduleExportLiveCount() {
+    if (state.view !== "export") return;
+    const badge = $("exportLiveCountBadge");
+    if (!badge) return;
+    clearTimeout(state.exportCountTimer);
+    state.exportCountTimer = setTimeout(async () => {
+      const seq = ++state.exportCountSeq;
+      try {
+        const res = await api("/api/exports/count", { method: "POST", body: getExportPayload() });
+        if (seq !== state.exportCountSeq) return;
+        const cnt = Number(res.count || 0);
+        const rtCnt = Number(res.rt_ready_count || 0);
+        badge.textContent = `预计命中 ${cnt} 条${cnt > 0 && rtCnt !== cnt ? `（含RT ${rtCnt}）` : ""}`;
+        badge.className = `filter-count-pill mono ${cnt > 0 ? "pill-cyan" : "pill-amber"}`;
+      } catch {
+        if (seq !== state.exportCountSeq) return;
+        badge.textContent = "预计命中 —";
+      }
+    }, 220);
+  }
+
   function resetExportFilters() {
-    if ($("exportRole")) $("exportRole").value = "member";
-    if ($("exportDualOwner")) $("exportDualOwner").value = "all";
-    if ($("exportSpaceCount")) $("exportSpaceCount").value = "all";
-    if ($("exportWorkspaceRole")) $("exportWorkspaceRole").value = "all";
-    if ($("exportCoOwnerEmail")) $("exportCoOwnerEmail").value = "";
-    if ($("exportMemberAccountId")) $("exportMemberAccountId").value = "";
-    if ($("exportTeamSearch")) $("exportTeamSearch").value = "";
-    if ($("exportTeamStatus")) $("exportTeamStatus").value = "all";
-    if ($("exportTeamExpiry")) $("exportTeamExpiry").value = "all";
+    const setVal = (id, v) => { if ($(id)) $(id).value = v; };
+    setVal("exportRole", "member");
+    setVal("exportAuthStatus", "all");
+    setVal("exportTotpStatus", "all");
+    setVal("exportLabel", "all");
+    setVal("exportEmailDomain", "all");
+    setVal("exportAtStatus", "all");
+    setVal("exportHasSt", "all");
+    setVal("exportCreatedFrom", "");
+    setVal("exportCreatedTo", "");
+    setVal("exportAccountSearch", "");
+    setVal("exportTeamStatus", "all");
+    setVal("exportDualOwner", "all");
+    setVal("exportHasSeats", "all");
+    setVal("exportPendingInvites", "all");
+    setVal("exportSpaceCount", "all");
+    setVal("exportWorkspaceRole", "all");
+    setVal("exportCoOwnerEmail", "");
+    setVal("exportMemberAccountId", "");
+    setVal("exportTeamExpiry", "all");
+    setVal("exportExpiryFrom", "");
+    setVal("exportExpiryTo", "");
+    setVal("exportTeamCreatedFrom", "");
+    setVal("exportTeamCreatedTo", "");
+    setVal("exportTeamSearch", "");
+    setVal("exportSortBy", "default");
     state.exportSelectedTeamIds.clear();
     const fmt = $("exportFormat")?.value || "email_pass_2fa";
     if ($("exportOnlyWithRt")) {
@@ -2800,22 +3646,41 @@
     }
     if ($("exportExcludeBanned")) $("exportExcludeBanned").checked = true;
     populateExportTeams();
+    scheduleExportLiveCount();
   }
 
   function getExportPayload() {
     const memberAccVal = $("exportMemberAccountId")?.value || "";
     const pickedTeamIds = Array.from(state.exportSelectedTeamIds);
+    const hasStVal = $("exportHasSt")?.value || "all";
+    const hasSeatsVal = $("exportHasSeats")?.value || "all";
     return {
       role: $("exportRole").value,
+      account_search: ($("exportAccountSearch")?.value || "").trim(),
+      auth_status: $("exportAuthStatus")?.value || "all",
+      totp_status: $("exportTotpStatus")?.value || "all",
+      label: $("exportLabel")?.value || "all",
+      email_domain: $("exportEmailDomain")?.value || "all",
+      at_status: $("exportAtStatus")?.value || "all",
+      has_st: hasStVal === "yes" ? true : (hasStVal === "no" ? false : null),
+      created_from: ($("exportCreatedFrom")?.value || "").trim(),
+      created_to: ($("exportCreatedTo")?.value || "").trim(),
       team_ids: pickedTeamIds.length ? pickedTeamIds : null,
       team_status: $("exportTeamStatus")?.value || "all",
       team_expiry: $("exportTeamExpiry")?.value || "all",
+      expiry_from: ($("exportExpiryFrom")?.value || "").trim(),
+      expiry_to: ($("exportExpiryTo")?.value || "").trim(),
+      team_created_from: ($("exportTeamCreatedFrom")?.value || "").trim(),
+      team_created_to: ($("exportTeamCreatedTo")?.value || "").trim(),
       team_search: ($("exportTeamSearch")?.value || "").trim(),
       co_owner_email: ($("exportCoOwnerEmail")?.value || "").trim(),
       member_account_id: memberAccVal ? Number(memberAccVal) : null,
+      has_seats: hasSeatsVal === "yes" ? true : (hasSeatsVal === "no" ? false : null),
+      pending_invites: $("exportPendingInvites")?.value || "all",
       dual_owner: $("exportDualOwner")?.value || "all",
       space_count: $("exportSpaceCount")?.value || "all",
       workspace_role: $("exportWorkspaceRole")?.value || "all",
+      sort_by: $("exportSortBy")?.value || "default",
       exclude_banned: !!$("exportExcludeBanned")?.checked,
       format: $("exportFormat").value,
       only_with_rt: $("exportOnlyWithRt").checked,
@@ -3851,6 +4716,23 @@
       renderCalendarDayPanel();
     });
 
+    $("btnExportCalDayTeams")?.addEventListener("click", () => {
+      const tids = state.calDayFilteredTeamIds || [];
+      if (!tids.length) {
+        toast("当日暂无可导出的空间", "amber");
+        return;
+      }
+      resetExportFilters();
+      tids.forEach((tid) => state.exportSelectedTeamIds.add(tid));
+      if ($("exportRole")) $("exportRole").value = "owner";
+      if ($("exportFormat")) $("exportFormat").value = "email_pass_2fa";
+      if ($("exportOnlyWithRt")) $("exportOnlyWithRt").checked = false;
+      switchView("export");
+      populateExportTeams();
+      scheduleExportLiveCount();
+      $("btnPreviewExport")?.click();
+    });
+
     $("calDayList")?.addEventListener("click", async (e) => {
       const row = e.target.closest("[data-cal-open-team]");
       if (!row) return;
@@ -3876,10 +4758,73 @@
       state.teamPage = 1;
       renderTeams();
     });
+    $("teamOwnerTotpFilter")?.addEventListener("change", (e) => {
+      state.teamOwnerTotpFilter = e.target.value;
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("teamOwnerAuthFilter")?.addEventListener("change", (e) => {
+      state.teamOwnerAuthFilter = e.target.value;
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("teamLabelFilter")?.addEventListener("change", (e) => {
+      state.teamLabelFilter = e.target.value;
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("teamPriceFilter")?.addEventListener("change", (e) => {
+      state.teamPriceFilter = e.target.value;
+      state.teamPage = 1;
+      renderTeams();
+    });
     $("teamExpiryFilter")?.addEventListener("change", (e) => {
       state.teamExpiryFilter = e.target.value;
       state.teamPage = 1;
       renderTeams();
+    });
+    $("teamExpiryFrom")?.addEventListener("change", (e) => {
+      state.teamExpiryFrom = e.target.value;
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("teamExpiryTo")?.addEventListener("change", (e) => {
+      state.teamExpiryTo = e.target.value;
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("teamCreatedPreset")?.addEventListener("change", (e) => {
+      state.teamCreatedPreset = e.target.value;
+      const b = resolveDatePresetBounds(state.teamCreatedPreset);
+      state.teamCreatedFrom = b.from;
+      state.teamCreatedTo = b.to;
+      if ($("teamCreatedFrom")) $("teamCreatedFrom").value = b.from;
+      if ($("teamCreatedTo")) $("teamCreatedTo").value = b.to;
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("teamCreatedFrom")?.addEventListener("change", (e) => {
+      state.teamCreatedFrom = e.target.value;
+      state.teamCreatedPreset = "all";
+      if ($("teamCreatedPreset")) $("teamCreatedPreset").value = "all";
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("teamCreatedTo")?.addEventListener("change", (e) => {
+      state.teamCreatedTo = e.target.value;
+      state.teamCreatedPreset = "all";
+      if ($("teamCreatedPreset")) $("teamCreatedPreset").value = "all";
+      state.teamPage = 1;
+      renderTeams();
+    });
+    $("btnToggleTeamAdvFilters")?.addEventListener("click", () => {
+      state.teamAdvOpen = !state.teamAdvOpen;
+      $("teamAdvFilters")?.classList.toggle("hidden", !state.teamAdvOpen);
+      $("btnToggleTeamAdvFilters")?.classList.toggle("is-open", state.teamAdvOpen);
+    });
+    $("teamActiveChips")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-clear-chip]");
+      if (btn) clearTeamFilterChip(btn.dataset.clearChip);
     });
     $("teamSortSelect")?.addEventListener("change", (e) => {
       state.teamSortBy = e.target.value;
@@ -3912,30 +4857,49 @@
         return;
       }
       resetExportFilters();
+      populateDynamicFilterOptions();
       if ($("exportRole")) $("exportRole").value = "owner";
       if ($("exportFormat")) $("exportFormat").value = "email_pass_2fa";
       if ($("exportOnlyWithRt")) $("exportOnlyWithRt").checked = false;
+      if ($("exportExcludeBanned")) $("exportExcludeBanned").checked = state.teamStatusFilter !== "deactivated" && state.teamStatusFilter !== "attention" && state.teamOwnerAuthFilter !== "banned";
       if ($("exportCoOwnerEmail")) $("exportCoOwnerEmail").value = state.teamCoOwnerFilter.trim();
       if ($("exportTeamSearch")) $("exportTeamSearch").value = state.teamSearch.trim();
-      if ($("exportTeamStatus") && ["active", "deactivated"].includes(state.teamStatusFilter)) {
+      if ($("exportTeamStatus") && ["active", "deactivated", "attention"].includes(state.teamStatusFilter)) {
         $("exportTeamStatus").value = state.teamStatusFilter;
       }
-      if ($("exportDualOwner") && ["yes", "no"].includes(state.teamDualOwnerFilter)) {
+      if ($("exportDualOwner") && ["yes", "no", "no_incl_pending"].includes(state.teamDualOwnerFilter)) {
         $("exportDualOwner").value = state.teamDualOwnerFilter;
       }
-      if ($("exportTeamExpiry") && ["expired", "3d", "7d", "15d", "30d"].includes(state.teamExpiryFilter)) {
+      if ($("exportTotpStatus") && state.teamOwnerTotpFilter !== "all") {
+        $("exportTotpStatus").value = state.teamOwnerTotpFilter;
+      }
+      if ($("exportAuthStatus") && state.teamOwnerAuthFilter !== "all") {
+        $("exportAuthStatus").value = state.teamOwnerAuthFilter;
+      }
+      if ($("exportLabel") && state.teamLabelFilter !== "all") {
+        $("exportLabel").value = state.teamLabelFilter;
+      }
+      if ($("exportHasSeats")) {
+        if (state.teamSeatsFilter === "avail") $("exportHasSeats").value = "yes";
+        else if (state.teamSeatsFilter === "full") $("exportHasSeats").value = "no";
+      }
+      if ($("exportPendingInvites")) {
+        if (state.teamSeatsFilter === "has_pending") $("exportPendingInvites").value = "yes";
+        else if (state.teamSeatsFilter === "no_pending") $("exportPendingInvites").value = "no";
+      }
+      if ($("exportTeamExpiry") && state.teamExpiryFilter !== "all") {
         $("exportTeamExpiry").value = state.teamExpiryFilter;
       }
-      const needsExplicitPick =
-        state.teamSeatsFilter !== "all" ||
-        state.teamStatusFilter === "attention" ||
-        state.teamDualOwnerFilter === "no_incl_pending" ||
-        state.teamExpiryFilter === "missing";
-      if (needsExplicitPick) {
+      if ($("exportExpiryFrom")) $("exportExpiryFrom").value = state.teamExpiryFrom;
+      if ($("exportExpiryTo")) $("exportExpiryTo").value = state.teamExpiryTo;
+      if ($("exportTeamCreatedFrom")) $("exportTeamCreatedFrom").value = state.teamCreatedFrom;
+      if ($("exportTeamCreatedTo")) $("exportTeamCreatedTo").value = state.teamCreatedTo;
+      if (state.teamPriceFilter !== "all") {
         matched.forEach((t) => state.exportSelectedTeamIds.add(t.id));
       }
       switchView("export");
       populateExportTeams();
+      scheduleExportLiveCount();
       $("btnPreviewExport")?.click();
     });
     $("btnResetTeamFilters")?.addEventListener("click", resetTeamFilters);
@@ -4027,13 +4991,91 @@
       applyAccountFilters({ resetPage: true });
     });
 
+    $("accountTotpFilter")?.addEventListener("change", (e) => {
+      state.accountTotpFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountLabelFilter")?.addEventListener("change", (e) => {
+      state.accountLabelFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountDomainFilter")?.addEventListener("change", (e) => {
+      state.accountDomainFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
     $("accountTeamFilter")?.addEventListener("change", (e) => {
       state.accountTeamFilter = e.target.value;
       applyAccountFilters({ resetPage: true });
     });
 
+    $("accountDualOwnerFilter")?.addEventListener("change", (e) => {
+      state.accountDualOwnerFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountSpaceCountFilter")?.addEventListener("change", (e) => {
+      state.accountSpaceCountFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    let accCoOwnerTimer = null;
+    const onAccCoOwnerChange = (e) => {
+      state.accountCoOwnerFilter = e.target.value;
+      clearTimeout(accCoOwnerTimer);
+      accCoOwnerTimer = setTimeout(() => applyAccountFilters({ resetPage: true }), 140);
+    };
+    $("accountCoOwnerFilter")?.addEventListener("input", onAccCoOwnerChange);
+    $("accountCoOwnerFilter")?.addEventListener("search", onAccCoOwnerChange);
+
+    $("accountProxyModeFilter")?.addEventListener("change", (e) => {
+      state.accountProxyModeFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountWebmailFilter")?.addEventListener("change", (e) => {
+      state.accountWebmailFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
     $("accountExpiryFilter")?.addEventListener("change", (e) => {
       state.accountExpiryFilter = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountExpiryFrom")?.addEventListener("change", (e) => {
+      state.accountExpiryFrom = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountExpiryTo")?.addEventListener("change", (e) => {
+      state.accountExpiryTo = e.target.value;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountCreatedPreset")?.addEventListener("change", (e) => {
+      state.accountCreatedPreset = e.target.value;
+      const b = resolveDatePresetBounds(state.accountCreatedPreset);
+      state.accountCreatedFrom = b.from;
+      state.accountCreatedTo = b.to;
+      if ($("accountCreatedFrom")) $("accountCreatedFrom").value = b.from;
+      if ($("accountCreatedTo")) $("accountCreatedTo").value = b.to;
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountCreatedFrom")?.addEventListener("change", (e) => {
+      state.accountCreatedFrom = e.target.value;
+      state.accountCreatedPreset = "all";
+      if ($("accountCreatedPreset")) $("accountCreatedPreset").value = "all";
+      applyAccountFilters({ resetPage: true });
+    });
+
+    $("accountCreatedTo")?.addEventListener("change", (e) => {
+      state.accountCreatedTo = e.target.value;
+      state.accountCreatedPreset = "all";
+      if ($("accountCreatedPreset")) $("accountCreatedPreset").value = "all";
       applyAccountFilters({ resetPage: true });
     });
 
@@ -4055,6 +5097,73 @@
     $("accountSortSelect")?.addEventListener("change", (e) => {
       state.accountSortBy = e.target.value;
       applyAccountFilters({ resetPage: true });
+    });
+
+    $("btnToggleAccAdvFilters")?.addEventListener("click", () => {
+      state.accountAdvOpen = !state.accountAdvOpen;
+      $("accountAdvFilters")?.classList.toggle("hidden", !state.accountAdvOpen);
+      $("btnToggleAccAdvFilters")?.classList.toggle("is-open", state.accountAdvOpen);
+    });
+
+    $("accountActiveChips")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-clear-chip]");
+      if (btn) clearAccountFilterChip(btn.dataset.clearChip);
+    });
+
+    $("btnExportFilteredAccounts")?.addEventListener("click", () => {
+      const matched = state.accounts || [];
+      if (!matched.length) {
+        toast("当前筛选条件下没有可导出的账号", "amber");
+        return;
+      }
+      resetExportFilters();
+      populateDynamicFilterOptions();
+      const anyHasRt = matched.some((a) => a.has_rt);
+      const useRtFmt = state.accountRtFilter === "yes" || (state.accountRoleFilter === "member" && anyHasRt);
+      if ($("exportFormat")) $("exportFormat").value = useRtFmt ? "email_rt" : "email_pass_2fa";
+      if ($("exportOnlyWithRt")) $("exportOnlyWithRt").checked = useRtFmt;
+      if ($("exportExcludeBanned")) $("exportExcludeBanned").checked = state.accountAuthStatusFilter !== "banned" && state.accountAuthStatusFilter !== "attention";
+
+      const hasSpecialClientFilter =
+        state.accountTeamFilter !== "all" ||
+        state.accountProxyModeFilter !== "all" ||
+        state.accountWebmailFilter !== "all" ||
+        state.accountDualOwnerFilter === "none" ||
+        state.accountExpiryFilter === "none" ||
+        state.accountRtFilter === "no";
+
+      if (hasSpecialClientFilter) {
+        if ($("exportRole")) $("exportRole").value = "all";
+        if ($("exportAccountSearch")) $("exportAccountSearch").value = matched.map((a) => a.email).join("\n");
+      } else {
+        if ($("exportRole")) $("exportRole").value = state.accountRoleFilter;
+        if ($("exportAuthStatus")) $("exportAuthStatus").value = state.accountAuthStatusFilter;
+        if ($("exportTotpStatus")) $("exportTotpStatus").value = state.accountTotpFilter;
+        if ($("exportLabel")) $("exportLabel").value = state.accountLabelFilter;
+        if ($("exportEmailDomain")) $("exportEmailDomain").value = state.accountDomainFilter;
+        if ($("exportAtStatus")) $("exportAtStatus").value = state.accountAtFilter;
+        if ($("exportHasSt")) $("exportHasSt").value = state.accountStFilter;
+        if ($("exportCreatedFrom")) $("exportCreatedFrom").value = state.accountCreatedFrom;
+        if ($("exportCreatedTo")) $("exportCreatedTo").value = state.accountCreatedTo;
+        if ($("exportDualOwner") && ["yes", "no"].includes(state.accountDualOwnerFilter)) {
+          $("exportDualOwner").value = state.accountDualOwnerFilter;
+        }
+        if ($("exportSpaceCount")) $("exportSpaceCount").value = state.accountSpaceCountFilter;
+        if ($("exportCoOwnerEmail")) $("exportCoOwnerEmail").value = state.accountCoOwnerFilter.trim();
+        if ($("exportTeamExpiry") && state.accountExpiryFilter !== "all") {
+          $("exportTeamExpiry").value = state.accountExpiryFilter;
+        }
+        if ($("exportExpiryFrom")) $("exportExpiryFrom").value = state.accountExpiryFrom;
+        if ($("exportExpiryTo")) $("exportExpiryTo").value = state.accountExpiryTo;
+        if ($("exportAccountSearch")) $("exportAccountSearch").value = state.accountSearch.trim();
+      }
+      if ($("exportSortBy") && ["default", "created_desc", "email_asc", "team_exp_asc", "team_exp_desc"].includes(state.accountSortBy)) {
+        $("exportSortBy").value = state.accountSortBy;
+      }
+      switchView("export");
+      populateExportTeams();
+      scheduleExportLiveCount();
+      $("btnPreviewExport")?.click();
     });
 
     $("btnResetAccountFilters")?.addEventListener("click", () => resetAccountFilters(true));
@@ -5072,12 +6181,42 @@
     });
 
     // Export Studio events
-    $("exportDualOwner")?.addEventListener("change", populateExportTeams);
-    $("exportCoOwnerEmail")?.addEventListener("input", populateExportTeams);
-    $("exportMemberAccountId")?.addEventListener("change", populateExportTeams);
-    $("exportTeamStatus")?.addEventListener("change", populateExportTeams);
-    $("exportTeamExpiry")?.addEventListener("change", populateExportTeams);
-    $("exportTeamSearch")?.addEventListener("input", populateExportTeams);
+    const onExportTeamFilterChange = () => {
+      populateExportTeams();
+      scheduleExportLiveCount();
+    };
+    [
+      "exportDualOwner",
+      "exportMemberAccountId",
+      "exportTeamStatus",
+      "exportTeamExpiry",
+      "exportHasSeats",
+      "exportPendingInvites",
+      "exportExpiryFrom",
+      "exportExpiryTo",
+      "exportTeamCreatedFrom",
+      "exportTeamCreatedTo",
+    ].forEach((id) => $(id)?.addEventListener("change", onExportTeamFilterChange));
+    $("exportCoOwnerEmail")?.addEventListener("input", onExportTeamFilterChange);
+    $("exportTeamSearch")?.addEventListener("input", onExportTeamFilterChange);
+
+    [
+      "exportRole",
+      "exportAuthStatus",
+      "exportTotpStatus",
+      "exportLabel",
+      "exportEmailDomain",
+      "exportAtStatus",
+      "exportHasSt",
+      "exportCreatedFrom",
+      "exportCreatedTo",
+      "exportSpaceCount",
+      "exportWorkspaceRole",
+      "exportSortBy",
+      "exportOnlyWithRt",
+      "exportExcludeBanned",
+    ].forEach((id) => $(id)?.addEventListener("change", scheduleExportLiveCount));
+    $("exportAccountSearch")?.addEventListener("input", scheduleExportLiveCount);
 
     $("exportTeamsList")?.addEventListener("change", (e) => {
       const cb = e.target.closest(".export-team-cb");
@@ -5086,26 +6225,31 @@
       if (cb.checked) state.exportSelectedTeamIds.add(tid);
       else state.exportSelectedTeamIds.delete(tid);
       updateExportTeamCounters();
+      scheduleExportLiveCount();
     });
 
     $("btnExportSelectAllTeams")?.addEventListener("click", () => {
       getFilteredExportTeams().forEach((t) => state.exportSelectedTeamIds.add(t.id));
       populateExportTeams();
+      scheduleExportLiveCount();
     });
 
     $("btnExportClearTeams")?.addEventListener("click", () => {
       state.exportSelectedTeamIds.clear();
       populateExportTeams();
+      scheduleExportLiveCount();
     });
 
     $("exportFormat")?.addEventListener("change", (e) => {
       const fmt = e.target.value;
-      if (!$("exportOnlyWithRt")) return;
-      if (fmt === "email_pass_2fa" || fmt === "email_only") {
-        $("exportOnlyWithRt").checked = false;
-      } else if (fmt === "email_rt" || fmt === "rt_only") {
-        $("exportOnlyWithRt").checked = true;
+      if ($("exportOnlyWithRt")) {
+        if (fmt === "email_pass_2fa" || fmt === "email_only") {
+          $("exportOnlyWithRt").checked = false;
+        } else if (fmt === "email_rt" || fmt === "rt_only") {
+          $("exportOnlyWithRt").checked = true;
+        }
       }
+      scheduleExportLiveCount();
     });
 
     $("btnResetExportFilters")?.addEventListener("click", () => {
@@ -5267,6 +6411,48 @@
     };
     $("profileSearch").addEventListener("input", onProfileSearchChange);
     $("profileSearch").addEventListener("search", onProfileSearchChange);
+
+    $("profileAuthFilter")?.addEventListener("change", (e) => {
+      state.profileAuthFilter = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("profileRegionFilter")?.addEventListener("change", (e) => {
+      state.profileRegionFilter = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("profileProxyFilter")?.addEventListener("change", (e) => {
+      state.profileProxyFilter = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("profileEngineFilter")?.addEventListener("change", (e) => {
+      state.profileEngineFilter = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("profileLabelFilter")?.addEventListener("change", (e) => {
+      state.profileLabelFilter = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("profileTotpFilter")?.addEventListener("change", (e) => {
+      state.profileTotpFilter = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("profileCacheFilter")?.addEventListener("change", (e) => {
+      state.profileCacheFilter = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("profileSortSelect")?.addEventListener("change", (e) => {
+      state.profileSortBy = e.target.value;
+      applyProfileFilters({ resetPage: true });
+    });
+    $("btnToggleProfileAdvFilters")?.addEventListener("click", () => {
+      state.profileAdvOpen = !state.profileAdvOpen;
+      $("profileAdvFilters")?.classList.toggle("hidden", !state.profileAdvOpen);
+      $("btnToggleProfileAdvFilters")?.classList.toggle("is-open", state.profileAdvOpen);
+    });
+    $("profileActiveChips")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-clear-chip]");
+      if (btn) clearProfileFilterChip(btn.dataset.clearChip);
+    });
 
     $("btnResetProfileFilters")?.addEventListener("click", () => resetProfileFilters(true));
 

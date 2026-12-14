@@ -1062,49 +1062,265 @@ input:focus, select:focus, textarea:focus {
   text-overflow: ellipsis;
 }
 
-/* Export Layout */
-.export-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 450px) minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
+/* Export Workbench (Spacious Top-to-Bottom Layout) */
+.export-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
 
-.export-controls, .settings-form {
+.export-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+
+.export-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.export-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.export-card-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: rgba(34, 211, 238, 0.16);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  color: var(--cyan);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.export-card .field span {
+  font-size: 11.5px;
+}
+
+.export-card .field select,
+.export-card .field input {
+  font-size: 12.5px;
+  padding: 6px 9px;
+}
+
+.field-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.export-search-textarea {
+  width: 100%;
+  min-height: 58px;
+  max-height: 120px;
+  resize: vertical;
+  padding: 7px 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+}
+
+.export-search-textarea:focus {
+  outline: none;
+  border-color: var(--emerald);
+}
+
+.export-space-toolbar {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.export-teams-list-tall {
+  flex: 1;
+  min-height: 250px;
+  max-height: 360px;
+}
+
+.export-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 12px 16px;
+}
+
+.export-action-left,
+.export-action-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+.export-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.export-inline-check {
+  margin: 0;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.export-preview-panel .code-area {
+  min-height: 340px;
+}
+
+/* Unified Collapsible Advanced Filter Drawer & Active Chips */
+.search-box-wide {
+  flex: 1 1 320px;
+  min-width: 240px;
+}
+
+.adv-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.adv-toggle-btn.is-open {
+  border-color: rgba(34, 211, 238, 0.5);
+  color: var(--cyan);
+  background: rgba(34, 211, 238, 0.08);
+}
+
+.adv-filter-panel {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 12px;
+  padding: 12px 14px;
+  margin-top: 8px;
+  background: rgba(9, 12, 16, 0.55);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.adv-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.adv-field > span {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.adv-field > select,
+.adv-field > input {
+  width: 100%;
+  min-width: 0;
+}
+
+.adv-field-span2 {
+  grid-column: span 2;
+}
+
+.date-range-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.date-range-pair input[type="date"] {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11.5px;
+  padding: 5px 7px;
+}
+
+.active-filter-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.07);
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  background: rgba(34, 211, 238, 0.1);
+  border: 1px solid rgba(34, 211, 238, 0.34);
+  color: #a5f3fc;
+  max-width: 280px;
+}
+
+.filter-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filter-chip-x {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.78;
+}
+
+.filter-chip-x:hover {
+  opacity: 1;
+  color: #fff;
+}
+
+.settings-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-.export-controls h3, .settings-form h3 { margin: 0; font-size: 15px; }
-.export-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; }
-.export-preview-panel .code-area { min-height: 580px; }
+.settings-form h3 { margin: 0; font-size: 15px; }
 
-.export-space-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  background: var(--bg-canvas);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-}
-
-.export-space-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.export-teams-list {
-  max-height: 185px;
-  min-height: 92px;
+@media (max-width: 1360px) {
+  .export-filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .export-card-spaces { grid-column: span 2; }
+  .export-teams-list-tall { min-height: 190px; max-height: 240px; }
+  .adv-filter-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 980px) {
-  .export-layout { grid-template-columns: 1fr; }
+  .export-filter-grid { grid-template-columns: 1fr; }
+  .export-card-spaces { grid-column: span 1; }
+  .field-grid-3 { grid-template-columns: 1fr; }
+  .adv-filter-panel { grid-template-columns: 1fr; }
+  .adv-field-span2 { grid-column: span 1; }
 }
 
 /* Settings & Logs Layout */

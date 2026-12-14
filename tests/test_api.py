@@ -2591,6 +2591,209 @@ def test_gzip_compression_and_versioned_static_cache_headers(test_client):
     assert len(r_acc.json()) == 4
 
 
+def test_smart_search_utils_and_date_range():
+    from datetime import datetime
+    from backend.services.search_utils import dt_matches_date_range, matches_smart_search, parse_smart_search
+
+    # Multi-word AND + exclusion
+    assert parse_smart_search("alpha beta -gamma") == ("and", ["alpha", "beta"], ["gamma"])
+    assert matches_smart_search("alpha beta -gamma", ["Alpha Space", "beta@example.com"]) is True
+    assert matches_smart_search("alpha beta -gamma", ["Alpha Gamma Space", "beta@example.com"]) is False
+
+    # Batch paste: newlines, commas, and email----pass----2fa credential lines
+    batch_q = "a1@icloud.com----Pass1!----ABCD1234\nb2@gmail.com, c3@outlook.com"
+    mode, inc, exc = parse_smart_search(batch_q)
+    assert mode == "batch"
+    assert inc == ["a1@icloud.com", "b2@gmail.com", "c3@outlook.com"]
+    assert exc == []
+    assert matches_smart_search(batch_q, ["b2@gmail.com"]) is True
+    assert matches_smart_search(batch_q, ["other@gmail.com"]) is False
+
+    # Inclusive ISO date range
+    dt = datetime(2026, 6, 15, 10, 30, 0)
+    assert dt_matches_date_range(dt, "2026-06-15", "2026-06-15") is True
+    assert dt_matches_date_range(dt, "2026-06-16", "") is False
+    assert dt_matches_date_range(dt, "", "2026-06-14") is False
+    assert dt_matches_date_range(None, "2026-06-01", "") is False
+
+
+def test_unified_sub_account_search_and_filters_across_all_views(test_client):
+    from datetime import datetime, timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import Account, BrowserProfile, Team, TeamInvite, TeamMember
+
+    crypto = get_crypto()
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        o1 = Account(
+            email="u-owner1@icloud.com",
+            role="owner",
+            label="batch-a",
+            notes="https://mail.example.com/inbox1",
+            auth_status="active",
+            password_enc=crypto.encrypt("P1!"),
+            totp_secret_enc=crypto.encrypt("JBSWY3DPEHPK3PXP"),
+            totp_rotated_at=now,
+            totp_recovery_codes_enc=crypto.encrypt("REC-1111\nREC-2222"),
+            refresh_token_enc=crypto.encrypt("rt-o1"),
+            session_token_enc=crypto.encrypt("st-o1"),
+            created_at=now - timedelta(days=1),
+        )
+        o2 = Account(
+            email="u-owner2@gmail.com",
+            role="owner",
+            label="batch-b",
+            notes="plain note",
+            auth_status="expired",
+            password_enc=crypto.encrypt("P2!"),
+            totp_secret_enc=crypto.encrypt("MFRGGZDFMZTWQ2LK"),
+            totp_rotated_at=None,
+            refresh_token_enc=None,
+            created_at=now - timedelta(days=20),
+        )
+        sub_local = Account(
+            email="u-sub-local@icloud.com",
+            role="member",
+            label="batch-a",
+            auth_status="active",
+            refresh_token_enc=crypto.encrypt("rt-sub"),
+            created_at=now - timedelta(days=1),
+        )
+        sub_free = Account(
+            email="u-sub-free@outlook.com",
+            role="member",
+            auth_status="unverified",
+            created_at=now - timedelta(days=10),
+        )
+        db.add_all([o1, o2, sub_local, sub_free])
+        db.flush()
+
+        db.add(BrowserProfile(account_id=o1.id, profile_name="JP-Box-1", exit_region="JP", last_exit_ip="198.51.100.8"))
+        db.add(BrowserProfile(account_id=o2.id, profile_name="US-Box-2", exit_region="US"))
+
+        t1 = Team(
+            owner_account_id=o1.id,
+            account_id="ws_uni_1",
+            name="Orion Fleet",
+            subscription_status="active",
+            seats_entitled=5,
+            seats_in_use=3,
+            pending_invites_count=1,
+            renewal_date=now + timedelta(days=5),
+            remote_created_at=now - timedelta(days=2),
+        )
+        t2 = Team(
+            owner_account_id=o2.id,
+            account_id="ws_uni_2",
+            name="Vega Fleet",
+            subscription_status="active",
+            seats_entitled=2,
+            seats_in_use=2,
+            pending_invites_count=0,
+            renewal_date=now + timedelta(days=40),
+            remote_created_at=now - timedelta(days=25),
+        )
+        db.add_all([t1, t2])
+        db.flush()
+
+        db.add_all([
+            TeamMember(team_id=t1.id, remote_user_id="ru1", email=o1.email, role="account-owner"),
+            TeamMember(team_id=t1.id, remote_user_id="ru2", email=sub_local.email, role="standard-user"),
+            TeamMember(team_id=t1.id, remote_user_id="ru3", email="ext-member@proton.me", role="standard-user"),
+            TeamInvite(team_id=t1.id, remote_invite_id="ri1", email="ext-pending@yahoo.com", role="standard-user"),
+            TeamMember(team_id=t2.id, remote_user_id="ru4", email=o2.email, role="account-owner"),
+            TeamMember(team_id=t2.id, remote_user_id="ru5", email="co-vega@example.com", role="account-owner"),
+        ])
+        db.commit()
+        t1_id, t2_id = t1.id, t2.id
+    finally:
+        db.close()
+
+    # 1. Teams: searching ordinary sub-account OR external member OR pending invitee finds t1!
+    for q in ["u-sub-local@icloud.com", "ext-member@proton.me", "ext-pending@yahoo.com", "batch-a"]:
+        r = test_client.get("/api/teams", params={"search": q})
+        assert r.status_code == 200
+        assert [t["id"] for t in r.json()] == [t1_id], f"failed for team search={q}"
+
+    # Teams: exclusion syntax & new filters (owner_totp_status, owner_label, pending_invites, expiry range)
+    r_exc = test_client.get("/api/teams", params={"search": "Fleet -Vega"})
+    assert [t["id"] for t in r_exc.json()] == [t1_id]
+    r_rot = test_client.get("/api/teams", params={"owner_totp_status": "rotated", "owner_label": "batch-a", "pending_invites": "yes"})
+    assert [t["id"] for t in r_rot.json()] == [t1_id]
+    t1_obj = r_rot.json()[0]
+    assert "ext-member@proton.me" in t1_obj["member_emails"]
+    assert "ext-pending@yahoo.com" in t1_obj["pending_invite_emails"]
+    assert t1_obj["owner_totp_rotated"] is True
+    assert t1_obj["owner_has_recovery_codes"] is True
+
+    # 2. Accounts: searching sub-account finds BOTH sub-account AND owning mother; external sub finds owning mother!
+    r_acc_sub = test_client.get("/api/accounts", params={"search": "u-sub-local@icloud.com"})
+    assert {a["email"] for a in r_acc_sub.json()} == {"u-owner1@icloud.com", "u-sub-local@icloud.com"}
+
+    r_acc_ext = test_client.get("/api/accounts", params={"search": "ext-member@proton.me"})
+    assert [a["email"] for a in r_acc_ext.json()] == ["u-owner1@icloud.com"]
+
+    # Multi-batch paste in Accounts matches ONLY the pasted accounts (no sub-account noise)
+    r_batch = test_client.get("/api/accounts", params={"search": "u-owner1@icloud.com\nu-sub-free@outlook.com"})
+    assert {a["email"] for a in r_batch.json()} == {"u-owner1@icloud.com", "u-sub-free@outlook.com"}
+
+    # New Account filters: totp_status, label, email_domain, dual_owner, space_count, has_webmail
+    assert [a["email"] for a in test_client.get("/api/accounts", params={"totp_status": "has_recovery"}).json()] == ["u-owner1@icloud.com"]
+    assert [a["email"] for a in test_client.get("/api/accounts", params={"email_domain": "gmail.com"}).json()] == ["u-owner2@gmail.com"]
+    assert [a["email"] for a in test_client.get("/api/accounts", params={"dual_owner": "yes"}).json()] == ["u-owner2@gmail.com"]
+    assert [a["email"] for a in test_client.get("/api/accounts", params={"space_count": "none"}).json()] == ["u-sub-free@outlook.com"]
+    assert [a["email"] for a in test_client.get("/api/accounts", params={"has_webmail": "true"}).json()] == ["u-owner1@icloud.com"]
+
+    # 3. Profiles: enriched metadata + sub-account search + region/totp filters
+    r_pf_sub = test_client.get("/api/profiles", params={"search": "ext-member@proton.me"})
+    assert [p["email"] for p in r_pf_sub.json()["profiles"]] == ["u-owner1@icloud.com"]
+    r_pf_jp = test_client.get("/api/profiles", params={"exit_region": "JP", "totp_status": "rotated", "label": "batch-a"})
+    assert [p["email"] for p in r_pf_jp.json()["profiles"]] == ["u-owner1@icloud.com"]
+
+    # 4. Export Studio: /api/exports/count + unified filters + sub-account team_search + batch account_search
+    r_cnt = test_client.post(
+        "/api/exports/count",
+        json={"role": "all", "team_search": "ext-member@proton.me", "only_with_rt": False},
+    )
+    assert r_cnt.status_code == 200
+    assert r_cnt.json()["count"] == 2  # o1 + sub_local
+    assert r_cnt.json()["rt_ready_count"] == 2
+
+    r_exp_sub = test_client.post(
+        "/api/exports/preview",
+        json={
+            "format": "email_only",
+            "role": "owner",
+            "team_search": "ext-pending@yahoo.com",
+            "totp_status": "rotated",
+            "label": "batch-a",
+            "email_domain": "icloud.com",
+            "has_seats": True,
+            "pending_invites": "yes",
+            "only_with_rt": False,
+        },
+    )
+    assert r_exp_sub.status_code == 200, r_exp_sub.text
+    assert r_exp_sub.json()["preview"].splitlines() == ["u-owner1@icloud.com"]
+
+    # Batch-pasted email----pass----2fa lines in account_search export strictly those accounts sorted A->Z
+    r_exp_batch = test_client.post(
+        "/api/exports/preview",
+        json={
+            "format": "email_only",
+            "role": "all",
+            "account_search": "u-sub-free@outlook.com----pw----2fa\nu-owner2@gmail.com",
+            "sort_by": "email_asc",
+            "only_with_rt": False,
+        },
+    )
+    assert r_exp_batch.status_code == 200
+    assert r_exp_batch.json()["preview"].splitlines() == ["u-owner2@gmail.com", "u-sub-free@outlook.com"]
+
+
+
 
 
 
