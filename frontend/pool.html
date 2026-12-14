@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SIWC 号池网关 · Team-RT</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2" />
-  <link rel="stylesheet" href="/static/pool.css?v=2" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/pool.css?v=3" />
 </head>
 <body class="pool-body">
   <!-- Admin Password Gate (reuses /api/auth/login) -->
@@ -39,7 +39,7 @@
           <span class="brand-dot"></span>
           <span>SIWC 号池网关</span>
         </div>
-        <span class="pool-driver-badge">官方 Sign in with ChatGPT</span>
+        <span class="pool-driver-badge">官方 Sign in with ChatGPT · Fast 支持</span>
         <span class="version-pill mono" id="poolVersionPill">v1.0</span>
       </div>
       <div class="pool-topbar-right">
@@ -53,75 +53,175 @@
       </div>
     </header>
 
-    <!-- Live KPI Strip (6 Cards) -->
-    <section class="pool-kpi-grid">
-      <div class="pool-kpi-card">
-        <div class="pool-kpi-label">就绪号池</div>
-        <div class="pool-kpi-value mono text-emerald" id="kpiReadyCount">0 / 0</div>
-        <div class="pool-kpi-sub" id="kpiInflightSub">当前并发 0</div>
+    <!-- Overall Pool Health Monitor (Inspired by cpamp / cpa-usage-keeper / sub2api / codex-lb) -->
+    <section class="health-monitor-card" id="poolHealthCard">
+      <div class="health-top-grid">
+        <!-- Health Ring Score -->
+        <div class="health-score-panel">
+          <div class="health-ring-wrap">
+            <svg viewBox="0 0 88 88" class="health-ring-svg">
+              <circle cx="44" cy="44" r="36" class="health-ring-bg"></circle>
+              <circle cx="44" cy="44" r="36" class="health-ring-fg" id="healthRingCircle" stroke-dasharray="226.2" stroke-dashoffset="226.2"></circle>
+            </svg>
+            <div class="health-ring-center">
+              <div class="health-score-num mono" id="healthScoreNum">--</div>
+              <div class="health-score-grade" id="healthGradeLabel">检测中</div>
+            </div>
+          </div>
+          <div class="health-dims">
+            <div class="health-dim-row"><span>可用率</span><div class="health-dim-bar"><div id="dimAvailBar" style="width:0%"></div></div><span class="mono" id="dimAvailVal">0%</span></div>
+            <div class="health-dim-row"><span>额度余量</span><div class="health-dim-bar"><div id="dimQuotaBar" style="width:0%"></div></div><span class="mono" id="dimQuotaVal">0%</span></div>
+            <div class="health-dim-row"><span>成功率</span><div class="health-dim-bar"><div id="dimRelBar" style="width:0%"></div></div><span class="mono" id="dimRelVal">100%</span></div>
+            <div class="health-dim-row"><span>凭证健康</span><div class="health-dim-bar"><div id="dimFreshBar" style="width:0%"></div></div><span class="mono" id="dimFreshVal">0%</span></div>
+          </div>
+        </div>
+
+        <!-- Center Telemetry + Stacked Status Bar -->
+        <div class="health-center-panel">
+          <div class="health-metric-grid">
+            <div class="health-metric-box">
+              <div class="health-metric-label">就绪号池 / 实时并发</div>
+              <div class="health-metric-val mono text-emerald" id="kpiReadyCount">0 / 0</div>
+              <div class="health-metric-sub" id="kpiInflightSub">并发 0 · Key 0/0</div>
+            </div>
+            <div class="health-metric-box">
+              <div class="health-metric-label">池内均剩额度 &amp; 预估次数</div>
+              <div class="health-metric-val mono text-cyan" id="kpiQuotaAvg">-- / --</div>
+              <div class="health-metric-sub" id="kpiQuotaSub">预估可用次数待同步</div>
+            </div>
+            <div class="health-metric-box">
+              <div class="health-metric-label">24h 调用 / 成功率 / TTFT</div>
+              <div class="health-metric-val mono" id="kpiReq24h">0 · 100%</div>
+              <div class="health-metric-sub mono" id="kpiTok24h">TTFT 0ms · 0 tok · Fast 0%</div>
+            </div>
+            <div class="health-metric-box health-metric-clickable" id="kpiTasksCard" title="点击跳转任务队列">
+              <div class="health-metric-label">Fast 通道 / 模型 / 队列</div>
+              <div class="health-metric-val mono" id="kpiFastAndModels">0 号 · 0 模型</div>
+              <div class="health-metric-sub" id="kpiTasksSub">队列空闲 · 最早重置 --</div>
+            </div>
+          </div>
+
+          <div class="health-dist-wrap">
+            <div class="health-dist-head">
+              <span>号池状态分布</span>
+              <span class="mono muted" id="healthDistLegend">就绪 0 · 冷却 0 · 无资格 0 · 待重登 0 · 停用 0</span>
+            </div>
+            <div class="health-stacked-bar" id="healthStackedBar"></div>
+          </div>
+        </div>
+
+        <!-- Right 24h Hourly Mini Traffic Chart -->
+        <div class="health-chart-panel">
+          <div class="health-chart-head">
+            <span>24h 流量健康趋势</span>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnToggleHealthDetails">展开详情 ▾</button>
+          </div>
+          <div class="health-bars-chart" id="healthHourlyBars"></div>
+          <div class="health-chart-foot mono muted">
+            <span>24h 前</span>
+            <span id="healthChartPeak">峰值 0 req/h</span>
+            <span>现在</span>
+          </div>
+        </div>
       </div>
-      <div class="pool-kpi-card">
-        <div class="pool-kpi-label">平均剩余额度 (5h / 7d)</div>
-        <div class="pool-kpi-value mono text-cyan" id="kpiQuotaAvg">-- / --</div>
-        <div class="pool-kpi-sub" id="kpiQuotaSub">尚未同步 wham 额度</div>
-      </div>
-      <div class="pool-kpi-card">
-        <div class="pool-kpi-label">冷却 / 无资格 / 待重登</div>
-        <div class="pool-kpi-value mono" id="kpiHealthBreakdown">0 / 0 / 0</div>
-        <div class="pool-kpi-sub">满额或限流自动冷却避让</div>
-      </div>
-      <div class="pool-kpi-card">
-        <div class="pool-kpi-label">池内可用模型</div>
-        <div class="pool-kpi-value mono" id="kpiModelCount">0</div>
-        <div class="pool-kpi-sub" id="kpiModelSample">等待同步 /v1/models</div>
-      </div>
-      <div class="pool-kpi-card pool-kpi-clickable" id="kpiTasksCard" title="点击跳转任务队列">
-        <div class="pool-kpi-label">任务队列 (排队 / 运行)</div>
-        <div class="pool-kpi-value mono" id="kpiTasksActive">0 / 0</div>
-        <div class="pool-kpi-sub" id="kpiTasksSub">空闲</div>
-      </div>
-      <div class="pool-kpi-card">
-        <div class="pool-kpi-label">24h 调用 / 成功率</div>
-        <div class="pool-kpi-value mono" id="kpiReq24h">0 · 100%</div>
-        <div class="pool-kpi-sub mono" id="kpiTok24h">0 in · 0 out · 0ms</div>
+
+      <!-- Diagnostic Alerts & Self-Healing Strip -->
+      <div class="health-alerts-strip" id="healthAlertsStrip"></div>
+
+      <!-- Collapsible Deep Health Drawer (Group Health + 24h Models & Error Breakdown) -->
+      <div class="health-details-drawer hidden" id="healthDetailsDrawer">
+        <div class="health-details-grid">
+          <div class="health-subcard">
+            <h4>分组健康矩阵</h4>
+            <div class="health-group-list" id="healthGroupList"></div>
+          </div>
+          <div class="health-subcard">
+            <h4>24h 模型分布 &amp; Fast 占比</h4>
+            <div class="health-mini-table-wrap">
+              <table class="pool-table pool-table-compact">
+                <thead><tr><th>模型</th><th>调用</th><th>Fast</th><th>成功率</th><th>均耗时</th><th>Token</th></tr></thead>
+                <tbody id="healthModelBreakdownTbody"><tr><td colspan="6" class="pool-empty">近 24h 暂无调用</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="health-subcard">
+            <h4>24h 异常错误分布</h4>
+            <div id="healthErrorBreakdownList" class="health-err-list"></div>
+          </div>
+        </div>
       </div>
     </section>
 
     <!-- Primary Tab Navigation (5 Tabs) -->
     <nav class="pool-tabs" role="tablist">
-      <button type="button" class="pool-tab active" data-tab="accounts">◈ 号池账号管理</button>
+      <button type="button" class="pool-tab active" data-tab="accounts">◈ 号池账号卡片</button>
       <button type="button" class="pool-tab" data-tab="onboard">⚡ SIWC 授权 &amp; OSS 开关</button>
       <button type="button" class="pool-tab" data-tab="tasks">
         📋 任务队列 &amp; noVNC
         <span class="pool-tab-badge hidden" id="tabTasksBadge">0</span>
       </button>
       <button type="button" class="pool-tab" data-tab="keys">🔑 API Key 与路由</button>
-      <button type="button" class="pool-tab" data-tab="playground">▶ 在线测试台 &amp; 模型</button>
+      <button type="button" class="pool-tab" data-tab="playground">▶ 流式测试台 &amp; 模型</button>
     </nav>
 
     <main class="pool-content">
-      <!-- TAB 1: Pool Accounts -->
+      <!-- TAB 1: Pool Accounts (Card Grid + Smart Filter Bar) -->
       <section id="tab-accounts" class="pool-panel active">
-        <div class="pool-toolbar">
-          <div class="pool-toolbar-left">
-            <input type="text" id="accSearchInput" class="pool-input" placeholder="搜索标签 / 邮箱 / 空间 / 分组 / client_id..." />
-            <select id="accGroupFilter" class="pool-select">
+        <!-- Quick Status Filter Pills -->
+        <div class="pool-status-pills" id="accStatusPills">
+          <button type="button" class="status-pill active" data-status-pill="">全部 <span class="pill-cnt mono" id="pillCntAll">0</span></button>
+          <button type="button" class="status-pill pill-ready" data-status-pill="ready">就绪 <span class="pill-cnt mono" id="pillCntReady">0</span></button>
+          <button type="button" class="status-pill pill-cooling" data-status-pill="cooling">冷却 <span class="pill-cnt mono" id="pillCntCooling">0</span></button>
+          <button type="button" class="status-pill pill-warn" data-status-pill="tight_quota">额度紧张 ≥80% <span class="pill-cnt mono" id="pillCntTight">0</span></button>
+          <button type="button" class="status-pill pill-danger" data-status-pill="ineligible">无资格 <span class="pill-cnt mono" id="pillCntIneligible">0</span></button>
+          <button type="button" class="status-pill pill-danger" data-status-pill="reauth_required">待重登 <span class="pill-cnt mono" id="pillCntReauth">0</span></button>
+          <button type="button" class="status-pill pill-muted" data-status-pill="disabled">已停用 <span class="pill-cnt mono" id="pillCntDisabled">0</span></button>
+        </div>
+
+        <!-- Multi-Dimensional Filter & Actions Toolbar -->
+        <div class="pool-filter-bar">
+          <div class="pool-filter-inputs">
+            <input type="text" id="accSearchInput" class="pool-input pool-search-wide" placeholder="搜标签 / 邮箱 / 空间 / 分组 / 模型 / 错误码 / #ID..." />
+            <select id="accGroupFilter" class="pool-select pool-select-compact">
               <option value="">全部分组</option>
             </select>
-            <select id="accStatusFilter" class="pool-select">
-              <option value="">全部状态</option>
-              <option value="ready">就绪 (ready)</option>
-              <option value="cooling">冷却中 (cooling)</option>
-              <option value="ineligible">无资格 (ineligible)</option>
-              <option value="reauth_required">待重登 (reauth_required)</option>
-              <option value="disabled">已停用 (disabled)</option>
+            <select id="accQuotaFilter" class="pool-select pool-select-compact">
+              <option value="">全部额度</option>
+              <option value="abundant">充裕 (余 &gt;50%)</option>
+              <option value="moderate">偏高 (余 20-50%)</option>
+              <option value="tight">紧张 (余 ≤20%)</option>
+              <option value="exhausted">已耗尽 (100%)</option>
+              <option value="unsynced">未同步</option>
             </select>
+            <select id="accFastFilter" class="pool-select pool-select-compact">
+              <option value="">全部 Fast</option>
+              <option value="on">⚡ 已开 Fast</option>
+              <option value="off">仅标准模式</option>
+            </select>
+            <select id="accSortSelect" class="pool-select pool-select-compact" title="排序方式">
+              <option value="priority">按优先级排序</option>
+              <option value="quota_desc">剩余额度 高→低</option>
+              <option value="quota_asc">剩余额度 低→高</option>
+              <option value="requests_desc">24h 请求 高→低</option>
+              <option value="latency_asc">响应延迟 低→高</option>
+              <option value="errors_desc">异常错误 高→低</option>
+            </select>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnResetAccFilters">重置</button>
           </div>
-          <div class="pool-toolbar-right">
-            <button type="button" class="btn btn-sm btn-secondary" id="btnSyncQuotaAll">📊 批量刷新额度</button>
-            <button type="button" class="btn btn-sm btn-secondary" id="btnProbeAllPool">🩺 批量真实探活</button>
-            <button type="button" class="btn btn-sm btn-ghost" id="btnQuickCleanIneligible" title="一键清理所有无资格 (ineligible) 账号">🧹 清理无资格</button>
-            <button type="button" class="btn btn-sm btn-primary" id="btnJumpOnboard">+ 接入新 SIWC 账号</button>
+          <div class="pool-filter-actions">
+            <span class="muted mono" id="accMatchCount" style="font-size:12px">0 / 0</span>
+            <div class="pool-view-toggle" title="切换视图">
+              <button type="button" class="view-btn active" id="btnViewCards">⊞ 卡片</button>
+              <button type="button" class="view-btn" id="btnViewTable">☰ 表格</button>
+            </div>
+            <label class="pool-checkbox-row" style="margin:0;font-size:12px">
+              <input type="checkbox" id="selectAllPoolAccounts" />
+              <span>全选</span>
+            </label>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnSyncQuotaAll">📊 刷额度</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnProbeAllPool">🩺 批量探活</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnQuickCleanIneligible">🧹 清无资格</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnJumpOnboard">+ 接入账号</button>
           </div>
         </div>
 
@@ -135,6 +235,8 @@
             </div>
           </div>
           <div class="pool-batch-right">
+            <button type="button" class="btn btn-xs btn-secondary" id="btnBatchEnableFast">⚡ 开Fast</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnBatchDisableFast">关Fast</button>
             <button type="button" class="btn btn-xs btn-secondary" id="btnBatchQuota">刷新额度</button>
             <button type="button" class="btn btn-xs btn-secondary" id="btnBatchProbe">探活</button>
             <button type="button" class="btn btn-xs btn-ghost" id="btnBatchEnable">启用</button>
@@ -145,17 +247,23 @@
           </div>
         </div>
 
-        <div class="pool-table-wrap">
+        <!-- Primary Card Grid View -->
+        <div id="poolAccountsCards" class="pool-cards-grid">
+          <div class="pool-empty-card">加载号池账号中...</div>
+        </div>
+
+        <!-- Optional Compact Table View -->
+        <div id="poolAccountsTableWrap" class="pool-table-wrap hidden">
           <table class="pool-table">
             <thead>
               <tr>
-                <th style="width:36px"><input type="checkbox" id="selectAllPoolAccounts" title="全选当前列表" /></th>
+                <th style="width:34px">选</th>
                 <th>号池账号 / 空间</th>
-                <th>状态</th>
-                <th>套餐额度 (5h / 7d)</th>
-                <th>分组 / 调度 / 代理</th>
+                <th>状态 / Fast</th>
+                <th>套餐额度 &amp; 预估</th>
+                <th>分组 / 调度</th>
                 <th>模型 &amp; 探活</th>
-                <th>调用 / Token / AT</th>
+                <th>24h 请求 / 延迟 / Token</th>
                 <th class="text-right">操作</th>
               </tr>
             </thead>
@@ -168,7 +276,6 @@
 
       <!-- TAB 2: SIWC Onboarding & OSS Toggle -->
       <section id="tab-onboard" class="pool-panel">
-        <!-- Live Native CloakBrowser Mini Monitor -->
         <div id="browserJobCard" class="pool-job-card hidden">
           <div class="pool-job-head">
             <div class="pool-job-title-row">
@@ -197,7 +304,7 @@
             </div>
             <div class="pool-inline-controls">
               <input type="text" id="eligibleSearchInput" class="pool-input" placeholder="搜索邮箱 / 空间名 / 账号ID..." />
-              <select id="eligibleRoleFilter" class="pool-select">
+              <select id="eligibleRoleFilter" class="pool-select pool-select-compact">
                 <option value="">全部角色</option>
                 <option value="owner">仅母号 (owner)</option>
                 <option value="member">仅子号 (member)</option>
@@ -206,7 +313,6 @@
               <button type="button" class="btn btn-sm btn-secondary" id="btnSearchEligible">查询</button>
             </div>
 
-            <!-- Batch Enqueue Bar for Eligible Accounts -->
             <div class="pool-eligible-batch">
               <label class="pool-checkbox-row" style="margin:0">
                 <input type="checkbox" id="selectAllEligible" />
@@ -224,7 +330,7 @@
             </div>
           </div>
 
-          <!-- Right: Manual Official SIWC OAuth (Any Plus / Pro / External Team) -->
+          <!-- Right: Manual Official SIWC OAuth -->
           <div class="pool-card">
             <div class="pool-card-head">
               <div>
@@ -283,7 +389,6 @@
 
       <!-- TAB 3: Persistent Task Queue & Inline noVNC -->
       <section id="tab-tasks" class="pool-panel">
-        <!-- Active Task + Inline Collapsible noVNC -->
         <div class="pool-card" style="margin-bottom:16px">
           <div class="pool-job-head">
             <div class="pool-job-title-row">
@@ -304,10 +409,9 @@
           <pre id="taskActiveLogs" class="pool-job-logs mono hidden"></pre>
         </div>
 
-        <!-- Queue Controls & Table -->
         <div class="pool-toolbar">
           <div class="pool-toolbar-left">
-            <select id="taskStatusFilter" class="pool-select">
+            <select id="taskStatusFilter" class="pool-select pool-select-compact">
               <option value="">全部任务状态</option>
               <option value="active">仅进行中 / 排队</option>
               <option value="queued">排队中 (queued)</option>
@@ -360,8 +464,8 @@
           <div class="pool-card">
             <div class="pool-card-head">
               <div>
-                <h3>创建网关 API Key</h3>
-                <p class="muted">兼容所有 OpenAI SDK / Cursor / Cherry Studio / OpenWebUI / Codex 客户端。</p>
+                <h3>创建网关 API Key（含 Fast 模式与智能路由）</h3>
+                <p class="muted">兼容所有 OpenAI SDK / Cursor / Cherry Studio / OpenWebUI / Codex 客户端，支持 `-fast` 模型后缀与 `service_tier: priority`。</p>
               </div>
             </div>
             <form id="createKeyForm" class="pool-form-stack">
@@ -377,27 +481,40 @@
                 <label class="field">
                   <span>调度策略</span>
                   <select id="keyStrategySelect">
-                    <option value="least_inflight">最小并发加权 (推荐)</option>
+                    <option value="quota_aware">额度优先均衡 (quota_aware · 推荐)</option>
+                    <option value="soonest_reset">先重置先消耗 (soonest_reset · 榨干额度)</option>
+                    <option value="least_inflight">最小并发加权 (least_inflight)</option>
                     <option value="round_robin">轮询 (round_robin)</option>
                     <option value="priority">优先级优先 (priority)</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>粘性会话 TTL（秒）</span>
-                  <input type="number" id="keyStickyInput" value="600" min="0" max="86400" />
+                  <span>默认 Fast 模式档位</span>
+                  <select id="keyServiceTierSelect">
+                    <option value="auto">跟随请求 / -fast 后缀 (auto)</option>
+                    <option value="priority">⚡ 默认强制 Fast (priority)</option>
+                    <option value="default">仅标准速度 (default)</option>
+                  </select>
                 </label>
                 <label class="field">
-                  <span>每分钟限流 RPM（0=不限）</span>
-                  <input type="number" id="keyRpmInput" value="0" min="0" max="10000" />
+                  <span>粘性 TTL (秒) / RPM 限流</span>
+                  <div class="pool-split-row">
+                    <input type="number" id="keyStickyInput" value="600" min="0" max="86400" title="粘性会话 TTL(秒)" />
+                    <input type="number" id="keyRpmInput" value="0" min="0" max="10000" title="RPM限流(0=不限)" />
+                  </div>
                 </label>
               </div>
+              <label class="pool-checkbox-row">
+                <input type="checkbox" id="keyExposeFastCheck" checked />
+                <span>在 /v1/models 中自动暴露 `*-fast` 模型条目（客户端下拉框直接切换 Fast）</span>
+              </label>
               <label class="pool-checkbox-row">
                 <input type="checkbox" id="keyUseProxyCheck" checked />
                 <span>按号池账号隔离出口代理（推荐，避免多号同 IP 串联风控）</span>
               </label>
               <label class="field">
-                <span>模型别名映射 JSON（可选，例如将常用模型名映射到实测 SIWC 模型）</span>
-                <textarea id="keyAliasesInput" rows="3" class="mono" placeholder='{"gpt-5": "gpt-6.2-sol", "default": "gpt-6.3-astra"}'></textarea>
+                <span>模型别名映射 JSON（可选）</span>
+                <textarea id="keyAliasesInput" rows="2" class="mono" placeholder='{"gpt-5": "gpt-6.2-sol", "fast": "gpt-6.2-sol-fast"}'></textarea>
               </label>
               <button type="submit" class="btn btn-primary">+ 生成 API Key</button>
             </form>
@@ -406,18 +523,18 @@
           <div class="pool-card">
             <div class="pool-card-head">
               <div>
-                <h3>客户端接入示例</h3>
-                <p class="muted">将下面 YOUR_API_KEY 替换为左侧生成的 sk-tr-... 即可直接调用。</p>
+                <h3>客户端接入示例（含 Fast 模式）</h3>
+                <p class="muted">将 YOUR_API_KEY 替换为 sk-tr-...；模型名加 `-fast` 或传 `service_tier: "fast"` 即可触发高速通道。</p>
               </div>
             </div>
             <div class="pool-snippet-tabs">
-              <button type="button" class="pool-snip-tab active" data-snip="chat">Chat Completions (curl)</button>
-              <button type="button" class="pool-snip-tab" data-snip="responses">Responses API (curl)</button>
+              <button type="button" class="pool-snip-tab active" data-snip="chat">Chat + Fast (curl)</button>
+              <button type="button" class="pool-snip-tab" data-snip="responses">Responses + Fast (curl)</button>
               <button type="button" class="pool-snip-tab" data-snip="python">Python OpenAI SDK</button>
             </div>
             <div class="pool-snippet-block" id="snipPane-chat">
               <div class="pool-snippet-head">
-                <span>POST /v1/chat/completions (OpenAI 通用兼容)</span>
+                <span>POST /v1/chat/completions（支持 `-fast` 后缀或 `service_tier`）</span>
                 <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetChatCurl">复制</button>
               </div>
               <pre id="snippetChatCurl" class="pool-code mono"></pre>
@@ -445,8 +562,8 @@
               <tr>
                 <th>名称 / 前缀</th>
                 <th>状态</th>
-                <th>分组 / 策略 / 粘性</th>
-                <th>代理隔离 / RPM</th>
+                <th>分组 / 调度 / 粘性</th>
+                <th>Fast 策略 / 代理 / RPM</th>
                 <th>模型别名</th>
                 <th>调用 / Token</th>
                 <th class="text-right">操作</th>
@@ -464,8 +581,8 @@
         <div class="pool-card">
           <div class="pool-card-head">
             <div>
-              <h3>在线流式测试台（直连真实 SIWC 号池路由）</h3>
-              <p class="muted">支持实时 SSE 流式输出、推理摘要预览与指定号池账号直连测试。</p>
+              <h3>在线流式测试台（支持 ⚡ Fast 模式与 TTFT / tok/s 测速）</h3>
+              <p class="muted">直连真实 SIWC 号池路由，即时对比标准模式与 Fast 优先通道的首字延迟和生成速度。</p>
             </div>
           </div>
           <div class="pool-pg-controls pool-pg-controls-5">
@@ -510,7 +627,7 @@
             </label>
             <label class="field">
               <span>测试提示词</span>
-              <textarea id="pgPromptInput" rows="3" placeholder="输入测试内容，例如：用一句话介绍你自己并回复 OK">Reply with OK and your model readiness.</textarea>
+              <textarea id="pgPromptInput" rows="3" placeholder="输入测试内容">Reply with OK and your model readiness.</textarea>
             </label>
           </div>
           <div class="pool-step-actions">
@@ -518,7 +635,11 @@
             <button type="button" class="btn btn-sm btn-danger hidden" id="btnStopPlayground">■ 停止流</button>
             <label class="pool-checkbox-row" style="margin:0">
               <input type="checkbox" id="pgStreamCheck" checked />
-              <span>实时流式输出 (SSE)</span>
+              <span>实时流式 (SSE)</span>
+            </label>
+            <label class="pool-checkbox-row pool-fast-check" style="margin:0">
+              <input type="checkbox" id="pgFastModeCheck" />
+              <span>⚡ 开启 Fast 模式 (priority)</span>
             </label>
             <span class="mono muted" id="pgMetaLine"></span>
           </div>
@@ -533,7 +654,7 @@
         <div class="pool-card" style="margin-top:16px">
           <div class="pool-toolbar" style="margin-bottom:10px">
             <div class="pool-toolbar-left">
-              <h3 style="margin:0">号池聚合模型目录（实测 /v1/models）</h3>
+              <h3 style="margin:0">号池聚合模型目录（含 ⚡ Fast 快速通道条目）</h3>
               <span class="muted mono" id="pgModelsCatalogCount" style="font-size:12px">0 个模型</span>
             </div>
           </div>
@@ -543,7 +664,7 @@
                 <tr>
                   <th>模型 Slug</th>
                   <th>显示名</th>
-                  <th>可见性</th>
+                  <th>模式 / 可见性</th>
                   <th>上下文窗口</th>
                   <th>多模态输入</th>
                   <th>推理档位</th>
@@ -562,7 +683,7 @@
           <div class="pool-toolbar" style="margin-bottom:10px">
             <div class="pool-toolbar-left">
               <h3 style="margin:0">最近调用日志</h3>
-              <select id="logStatusFilter" class="pool-select">
+              <select id="logStatusFilter" class="pool-select pool-select-compact">
                 <option value="">全部状态</option>
                 <option value="ok">仅成功 (2xx)</option>
                 <option value="error">仅失败 (4xx/5xx)</option>
@@ -579,9 +700,9 @@
                   <th>时间</th>
                   <th>来源 Key</th>
                   <th>命中号池</th>
-                  <th>接口 / 模型</th>
+                  <th>接口 / 模型 / 档位</th>
                   <th>状态 / 重试</th>
-                  <th>耗时</th>
+                  <th>TTFT / 总耗时</th>
                   <th>Token (in/out)</th>
                   <th>备注</th>
                 </tr>
@@ -635,6 +756,10 @@
           </label>
         </div>
         <label class="pool-checkbox-row">
+          <input type="checkbox" id="editPoolAllowFast" />
+          <span>⚡ 允许此账号承接 Fast 模式 (priority) 优先通道请求</span>
+        </label>
+        <label class="pool-checkbox-row">
           <input type="checkbox" id="editPoolUseProxy" />
           <span>启用出口代理隔离</span>
         </label>
@@ -671,20 +796,33 @@
           <label class="field">
             <span>调度策略</span>
             <select id="editKeyStrategy">
+              <option value="quota_aware">额度优先均衡 (quota_aware)</option>
+              <option value="soonest_reset">先重置先消耗 (soonest_reset)</option>
               <option value="least_inflight">最小并发加权 (least_inflight)</option>
               <option value="round_robin">轮询 (round_robin)</option>
               <option value="priority">优先级优先 (priority)</option>
             </select>
           </label>
           <label class="field">
-            <span>粘性会话 TTL（秒）</span>
-            <input type="number" id="editKeySticky" min="0" max="86400" />
+            <span>默认 Fast 档位</span>
+            <select id="editKeyServiceTier">
+              <option value="auto">跟随请求 / -fast 后缀 (auto)</option>
+              <option value="priority">⚡ 默认强制 Fast (priority)</option>
+              <option value="default">仅标准速度 (default)</option>
+            </select>
           </label>
           <label class="field">
-            <span>限流 RPM（0=不限）</span>
-            <input type="number" id="editKeyRpm" min="0" max="10000" />
+            <span>粘性 TTL (秒) / RPM</span>
+            <div class="pool-split-row">
+              <input type="number" id="editKeySticky" min="0" max="86400" />
+              <input type="number" id="editKeyRpm" min="0" max="10000" />
+            </div>
           </label>
         </div>
+        <label class="pool-checkbox-row">
+          <input type="checkbox" id="editKeyExposeFast" />
+          <span>在 /v1/models 中暴露 `*-fast` 虚拟模型</span>
+        </label>
         <label class="pool-checkbox-row">
           <input type="checkbox" id="editKeyUseProxy" />
           <span>按号池账号隔离出口代理</span>
@@ -747,6 +885,6 @@
     </div>
   </div>
 
-  <script src="/static/pool.js?v=2"></script>
+  <script src="/static/pool.js?v=3"></script>
 </body>
 </html>

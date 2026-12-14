@@ -193,6 +193,7 @@ def _ensure_schema_compat() -> None:
                 ("quota_source", "VARCHAR(32)"),
                 ("quota_synced_at", "DATETIME"),
                 ("upstream_ratelimit_json", "TEXT"),
+                ("allow_fast_mode", "BOOLEAN NOT NULL DEFAULT 1"),
             )
             if col not in spa_cols
         ]
@@ -200,6 +201,36 @@ def _ensure_schema_compat() -> None:
             with engine.begin() as conn:
                 for col, sql_def in missing_spa_cols:
                     conn.execute(text(f"ALTER TABLE siwc_pool_accounts ADD COLUMN {col} {sql_def}"))
+
+    if "gateway_api_keys" in tables:
+        gk_cols = {c["name"] for c in insp.get_columns("gateway_api_keys")}
+        missing_gk_cols = [
+            (col, sql_def)
+            for col, sql_def in (
+                ("default_service_tier", "VARCHAR(16) NOT NULL DEFAULT 'auto'"),
+                ("expose_fast_models", "BOOLEAN NOT NULL DEFAULT 1"),
+            )
+            if col not in gk_cols
+        ]
+        if missing_gk_cols:
+            with engine.begin() as conn:
+                for col, sql_def in missing_gk_cols:
+                    conn.execute(text(f"ALTER TABLE gateway_api_keys ADD COLUMN {col} {sql_def}"))
+
+    if "gateway_request_logs" in tables:
+        grl_cols = {c["name"] for c in insp.get_columns("gateway_request_logs")}
+        missing_grl_cols = [
+            (col, sql_def)
+            for col, sql_def in (
+                ("service_tier", "VARCHAR(16)"),
+                ("ttft_ms", "INTEGER"),
+            )
+            if col not in grl_cols
+        ]
+        if missing_grl_cols:
+            with engine.begin() as conn:
+                for col, sql_def in missing_grl_cols:
+                    conn.execute(text(f"ALTER TABLE gateway_request_logs ADD COLUMN {col} {sql_def}"))
 
 
 def init_db() -> None:

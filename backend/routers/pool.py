@@ -18,13 +18,19 @@ from backend.database import SessionLocal, get_db
 from backend.models import Account, GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcTask, Team, TeamMember
 from backend.routers.auth import require_admin
 from backend.services.gateway_service import (
+    VALID_GATEWAY_STRATEGIES,
+    VALID_SERVICE_TIERS,
     aggregate_pool_models,
+    build_account_log_stats_map,
     chat_completions_to_responses_payload,
+    compute_account_quota_estimation,
+    compute_pool_health_report,
     consume_responses_stream_to_object,
     generate_gateway_api_key,
     open_gateway_responses_stream,
     parse_model_aliases,
     record_gateway_outcome,
+    resolve_model_and_service_tier,
     scheduler_state,
 )
 from backend.services.settings_service import get_runtime_settings, open_runtime_proxy, write_log
@@ -102,6 +108,7 @@ class PoolAccountUpdateRequest(BaseModel):
     status: str | None = None  # ready | disabled
     use_proxy: bool | None = None
     proxy_url: str | None = None
+    allow_fast_mode: bool | None = None
 
 
 class ProbeRequest(BaseModel):
@@ -144,6 +151,8 @@ class GatewayKeyCreateRequest(BaseModel):
     strategy: str = "least_inflight"
     sticky_ttl_seconds: int = Field(default=600, ge=0, le=86400)
     use_account_proxy: bool = True
+    default_service_tier: str = "auto"  # auto | priority | default
+    expose_fast_models: bool = True
     model_aliases: dict[str, str] = Field(default_factory=dict)
     rpm_limit: int = Field(default=0, ge=0, le=10000)
 
@@ -154,6 +163,8 @@ class GatewayKeyUpdateRequest(BaseModel):
     strategy: str | None = None
     sticky_ttl_seconds: int | None = Field(default=None, ge=0, le=86400)
     use_account_proxy: bool | None = None
+    default_service_tier: str | None = None
+    expose_fast_models: bool | None = None
     model_aliases: dict[str, str] | None = None
     rpm_limit: int | None = Field(default=None, ge=0, le=10000)
     enabled: bool | None = None
@@ -167,13 +178,20 @@ class PlaygroundRequest(BaseModel):
     group_name: str = ""
     pool_account_id: int | None = None
     api_mode: str = "responses"  # responses | chat
+    fast_mode: bool = False
+    service_tier: str | None = None
 
 
 # ---------------------------------------------------------------------------
 # Serializers
 # ---------------------------------------------------------------------------
 
-def _serialize_pool_account(acc: SiwcPoolAccount) -> dict[str, Any]:
+def _serialize_pool_account(
+    acc: SiwcPoolAccount,
+    *,
+    recent_stats: dict[str, Any] | None = None,
+    pool_avg_pct_per_req: float = 0.0,
+) -> dict[str, Any]:
     models = parse_cached_models(acc)
     listed_models = [m["slug"] for m in models if m.get("visibility") == "list"]
     inflight = scheduler_state.get_inflight(acc.id)
@@ -185,6 +203,10 @@ def _serialize_pool_account(acc: SiwcPoolAccount) -> dict[str, Any]:
                 upstream_rl = parsed_rl
         except Exception:
             pass
+    rec = recent_stats or {}
+    q_est = compute_account_quota_estimation(acc, rec, pool_avg_pct_per_req=pool_avg_pct_per_req)
+    tot_all = (acc.total_requests or 0) + (acc.total_errors or 0)
+    sr_total = round((acc.total_requests or 0) * 100.0 / tot_all, 1) if tot_all else 100.0
     return {
         "id": acc.id,
         "account_id": acc.account_id,
@@ -212,9 +234,11 @@ def _serialize_pool_account(acc: SiwcPoolAccount) -> dict[str, Any]:
         "quota_limit_reached": bool(acc.quota_limit_reached),
         "quota_source": acc.quota_source,
         "quota_synced_at": dt_to_iso(acc.quota_synced_at),
+        "quota_estimate": q_est,
         "upstream_ratelimit": upstream_rl,
         "use_proxy": bool(acc.use_proxy),
         "proxy_url": acc.proxy_url,
+        "allow_fast_mode": bool(getattr(acc, "allow_fast_mode", True)),
         "weight": acc.weight,
         "priority": acc.priority,
         "max_concurrency": acc.max_concurrency,
@@ -229,8 +253,19 @@ def _serialize_pool_account(acc: SiwcPoolAccount) -> dict[str, Any]:
         "last_probe_latency_ms": acc.last_probe_latency_ms,
         "total_requests": acc.total_requests,
         "total_errors": acc.total_errors,
+        "success_rate_total": sr_total,
         "total_input_tokens": acc.total_input_tokens,
         "total_output_tokens": acc.total_output_tokens,
+        "recent_24h": {
+            "requests": int(rec.get("req_24h") or 0),
+            "ok": int(rec.get("ok_24h") or 0),
+            "errors": int(rec.get("err_24h") or 0),
+            "fast_requests": int(rec.get("fast_req_24h") or 0),
+            "tokens": int(rec.get("tok_24h") or 0),
+            "success_rate": rec.get("success_rate_24h"),
+            "avg_latency_ms": rec.get("avg_latency_24h"),
+            "avg_ttft_ms": rec.get("avg_ttft_24h"),
+        },
         "last_used_at": dt_to_iso(acc.last_used_at),
         "created_at": dt_to_iso(acc.created_at),
         "updated_at": dt_to_iso(acc.updated_at),
@@ -276,6 +311,8 @@ def _serialize_gateway_key(gk: GatewayApiKey) -> dict[str, Any]:
         "strategy": gk.strategy,
         "sticky_ttl_seconds": gk.sticky_ttl_seconds,
         "use_account_proxy": bool(gk.use_account_proxy),
+        "default_service_tier": getattr(gk, "default_service_tier", "auto") or "auto",
+        "expose_fast_models": bool(getattr(gk, "expose_fast_models", True)),
         "model_aliases": parse_model_aliases(gk.model_aliases_json),
         "rpm_limit": gk.rpm_limit,
         "enabled": bool(gk.enabled),
@@ -329,6 +366,8 @@ def pool_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         t_counts[str(st_key)] = int(cnt or 0)
     t_counts["active_total"] = t_counts["queued"] + t_counts["running"] + t_counts["needs_human"]
 
+    health = compute_pool_health_report(db)
+
     return {
         "counts": counts,
         "groups": sorted(groups) or ["default"],
@@ -342,8 +381,10 @@ def pool_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             "limited_count": limited_cnt,
             "avg_primary_remaining_pct": round(sum(max(0, 100 - v) for v in prim_vals) / len(prim_vals), 1) if prim_vals else None,
             "avg_secondary_remaining_pct": round(sum(max(0, 100 - v) for v in sec_vals) / len(sec_vals), 1) if sec_vals else None,
+            "total_est_remaining_requests": health["headroom"]["total_est_remaining_requests"],
         },
         "tasks": t_counts,
+        "health": health,
         "stats_24h": {
             "requests": req_24h,
             "success": ok_24h,
@@ -351,36 +392,137 @@ def pool_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             "input_tokens": in_24h,
             "output_tokens": out_24h,
             "avg_latency_ms": avg_lat,
+            "avg_ttft_ms": health["performance_24h"]["avg_ttft_ms"],
+            "fast_requests": health["performance_24h"]["fast_requests"],
         },
         "browser_job": siwc_browser_manager.get_status(),
     }
+
+
+@router.get("/health")
+def pool_health_monitor(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Dedicated overall pool health & diagnostics snapshot."""
+    return compute_pool_health_report(db)
 
 
 @router.get("/accounts")
 def list_pool_accounts(
     group_name: str = Query(default=""),
     status: str = Query(default=""),
+    quota_filter: str = Query(default=""),
+    fast_mode: str = Query(default=""),
     search: str = Query(default=""),
+    sort_by: str = Query(default="priority"),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    now = utcnow()
     q = db.query(SiwcPoolAccount)
     if group_name.strip():
         q = q.filter(SiwcPoolAccount.group_name == group_name.strip())
-    if status.strip():
-        q = q.filter(SiwcPoolAccount.status == status.strip())
     rows = q.order_by(SiwcPoolAccount.priority.asc(), SiwcPoolAccount.id.desc()).all()
+
+    stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db)
+    serialized = [
+        _serialize_pool_account(r, recent_stats=stats_map.get(r.id), pool_avg_pct_per_req=pool_avg_pct_per_req)
+        for r in rows
+    ]
+
+    # Effective status filtering (recognizes expired cooldown as ready & supports virtual 'tight_quota')
+    st_f = status.strip().lower()
+    if st_f:
+        filtered = []
+        for item in serialized:
+            eff_st = item["status"]
+            if eff_st == "cooling" and item["cooldown_until"]:
+                try:
+                    from datetime import datetime
+                    cd = datetime.fromisoformat(item["cooldown_until"].replace("Z", "+00:00")).replace(tzinfo=None)
+                    if cd <= now:
+                        eff_st = "ready"
+                except Exception:
+                    pass
+            if st_f == "tight_quota":
+                eff_rem = (item.get("quota_estimate") or {}).get("effective_remaining_pct")
+                if item.get("quota_limit_reached") or (eff_rem is not None and eff_rem <= 20):
+                    filtered.append(item)
+            elif eff_st == st_f:
+                filtered.append(item)
+        serialized = filtered
+
+    # Quota headroom filter
+    qf = quota_filter.strip().lower()
+    if qf:
+        q_out = []
+        for item in serialized:
+            eff_rem = (item.get("quota_estimate") or {}).get("effective_remaining_pct")
+            limited = bool(item.get("quota_limit_reached")) or (eff_rem is not None and eff_rem <= 0)
+            if qf == "abundant" and eff_rem is not None and eff_rem > 50 and not limited:
+                q_out.append(item)
+            elif qf == "moderate" and eff_rem is not None and 20 < eff_rem <= 50 and not limited:
+                q_out.append(item)
+            elif qf == "tight" and (limited or (eff_rem is not None and eff_rem <= 20)):
+                q_out.append(item)
+            elif qf == "exhausted" and limited:
+                q_out.append(item)
+            elif qf == "unsynced" and eff_rem is None:
+                q_out.append(item)
+        serialized = q_out
+
+    # Fast mode filter
+    fm = fast_mode.strip().lower()
+    if fm == "on":
+        serialized = [x for x in serialized if x.get("allow_fast_mode")]
+    elif fm == "off":
+        serialized = [x for x in serialized if not x.get("allow_fast_mode")]
+
+    # Rich multi-field search (matches label, email, workspace, group, client_id, error, models)
     kw = search.strip().lower()
     if kw:
-        rows = [
-            r
-            for r in rows
-            if kw in (r.label or "").lower()
-            or kw in (r.siwc_email or "").lower()
-            or kw in (r.workspace_name or "").lower()
-            or kw in (r.group_name or "").lower()
-            or kw in (r.client_id or "").lower()
+        serialized = [
+            x
+            for x in serialized
+            if kw in (x.get("label") or "").lower()
+            or kw in (x.get("siwc_email") or "").lower()
+            or kw in (x.get("workspace_name") or "").lower()
+            or kw in (x.get("group_name") or "").lower()
+            or kw in (x.get("client_id") or "").lower()
+            or kw in (x.get("last_error_code") or "").lower()
+            or kw in (x.get("last_error") or "").lower()
+            or kw in str(x.get("id") or "")
+            or any(kw in m.lower() for m in (x.get("listed_models") or []))
         ]
-    return [_serialize_pool_account(r) for r in rows]
+
+    # Flexible sorting
+    sb = (sort_by or "priority").strip().lower()
+    if sb == "quota_desc":
+        serialized.sort(
+            key=lambda x: (
+                -1 if (x.get("quota_estimate") or {}).get("effective_remaining_pct") is None else (x["quota_estimate"]["effective_remaining_pct"]),
+                -(x.get("priority") or 100),
+            ),
+            reverse=True,
+        )
+    elif sb == "quota_asc":
+        serialized.sort(
+            key=lambda x: (
+                999 if (x.get("quota_estimate") or {}).get("effective_remaining_pct") is None else (x["quota_estimate"]["effective_remaining_pct"]),
+                x.get("priority") or 100,
+            )
+        )
+    elif sb == "requests_desc":
+        serialized.sort(key=lambda x: ((x.get("recent_24h") or {}).get("requests", 0), x.get("total_requests", 0)), reverse=True)
+    elif sb == "latency_asc":
+        serialized.sort(
+            key=lambda x: (
+                (x.get("recent_24h") or {}).get("avg_latency_ms") or x.get("last_probe_latency_ms") or 999999
+            )
+        )
+    elif sb == "errors_desc":
+        serialized.sort(key=lambda x: (x.get("consecutive_errors", 0), x.get("total_errors", 0)), reverse=True)
+    else:
+        serialized.sort(key=lambda x: (x.get("priority") or 100, -(x.get("id") or 0)))
+
+    return serialized
 
 
 @router.patch("/accounts/{pool_id}")
@@ -408,6 +550,8 @@ def update_pool_account(
         acc.use_proxy = payload.use_proxy
     if payload.proxy_url is not None:
         acc.proxy_url = payload.proxy_url.strip() or None
+    if payload.allow_fast_mode is not None:
+        acc.allow_fast_mode = payload.allow_fast_mode
     if payload.status is not None:
         if payload.status not in {"ready", "disabled"}:
             raise HTTPException(status_code=400, detail="仅允许手动切换为 ready 或 disabled")
@@ -593,7 +737,7 @@ async def batch_operate_pool_accounts(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     action = (payload.action or "").strip().lower()
-    valid_actions = {"set_group", "enable", "disable", "reset_cooldown", "delete", "clean_ineligible"}
+    valid_actions = {"set_group", "enable", "disable", "reset_cooldown", "delete", "clean_ineligible", "enable_fast", "disable_fast"}
     if action not in valid_actions:
         raise HTTPException(status_code=400, detail=f"不支持的批量操作: {action}")
 
@@ -629,6 +773,18 @@ async def batch_operate_pool_accounts(
         for acc in targets:
             acc.status = "disabled"
             acc.cooldown_until = None
+            acc.updated_at = now
+            affected += 1
+        db.commit()
+    elif action == "enable_fast":
+        for acc in targets:
+            acc.allow_fast_mode = True
+            acc.updated_at = now
+            affected += 1
+        db.commit()
+    elif action == "disable_fast":
+        for acc in targets:
+            acc.allow_fast_mode = False
             acc.updated_at = now
             affected += 1
         db.commit()
@@ -1087,8 +1243,13 @@ def create_gateway_key(
     payload: GatewayKeyCreateRequest,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    if payload.strategy not in {"least_inflight", "round_robin", "priority"}:
+    if payload.strategy not in VALID_GATEWAY_STRATEGIES:
         raise HTTPException(status_code=400, detail="不支持的调度策略")
+    stier = (payload.default_service_tier or "auto").strip().lower()
+    if stier == "fast":
+        stier = "priority"
+    if stier not in VALID_SERVICE_TIERS:
+        raise HTTPException(status_code=400, detail="不支持的服务档位 (auto / priority / default)")
     raw_key, prefix, key_hash = generate_gateway_api_key()
     gk = GatewayApiKey(
         name=payload.name.strip(),
@@ -1098,6 +1259,8 @@ def create_gateway_key(
         strategy=payload.strategy,
         sticky_ttl_seconds=payload.sticky_ttl_seconds,
         use_account_proxy=payload.use_account_proxy,
+        default_service_tier=stier,
+        expose_fast_models=payload.expose_fast_models,
         model_aliases_json=json.dumps(payload.model_aliases, ensure_ascii=False) if payload.model_aliases else None,
         rpm_limit=payload.rpm_limit,
         enabled=True,
@@ -1126,13 +1289,22 @@ def update_gateway_key(
     if payload.group_name is not None:
         gk.group_name = payload.group_name.strip()
     if payload.strategy is not None:
-        if payload.strategy not in {"least_inflight", "round_robin", "priority"}:
+        if payload.strategy not in VALID_GATEWAY_STRATEGIES:
             raise HTTPException(status_code=400, detail="不支持的调度策略")
         gk.strategy = payload.strategy
     if payload.sticky_ttl_seconds is not None:
         gk.sticky_ttl_seconds = payload.sticky_ttl_seconds
     if payload.use_account_proxy is not None:
         gk.use_account_proxy = payload.use_account_proxy
+    if payload.default_service_tier is not None:
+        stier = payload.default_service_tier.strip().lower()
+        if stier == "fast":
+            stier = "priority"
+        if stier not in VALID_SERVICE_TIERS:
+            raise HTTPException(status_code=400, detail="不支持的服务档位 (auto / priority / default)")
+        gk.default_service_tier = stier
+    if payload.expose_fast_models is not None:
+        gk.expose_fast_models = payload.expose_fast_models
     if payload.model_aliases is not None:
         gk.model_aliases_json = json.dumps(payload.model_aliases, ensure_ascii=False) if payload.model_aliases else None
     if payload.rpm_limit is not None:
@@ -1180,7 +1352,9 @@ async def pool_playground(
     req_body: dict[str, Any] = {"model": model, "messages": messages}
     if payload.reasoning_effort and payload.reasoning_effort.strip():
         req_body["reasoning_effort"] = payload.reasoning_effort.strip()
-    upstream_payload = chat_completions_to_responses_payload(req_body, model)
+    req_tier = payload.service_tier or ("priority" if payload.fast_mode else None)
+    upstream_model, eff_tier, _is_fast = resolve_model_and_service_tier(model, {}, request_service_tier=req_tier)
+    upstream_payload = chat_completions_to_responses_payload(req_body, upstream_model, service_tier=eff_tier)
 
     try:
         stream_handle = await open_gateway_responses_stream(
@@ -1198,7 +1372,8 @@ async def pool_playground(
             pool_account_id=payload.pool_account_id,
             endpoint=f"/playground/{payload.api_mode}",
             requested_model=model,
-            upstream_model=model,
+            upstream_model=upstream_model,
+            service_tier=eff_tier or "default",
             stream=False,
             status_code=exc.status_code,
             latency_ms=el,
@@ -1213,7 +1388,8 @@ async def pool_playground(
         pool_account_id=stream_handle.pool_account_id,
         endpoint=f"/playground/{payload.api_mode}",
         requested_model=model,
-        upstream_model=model,
+        upstream_model=upstream_model,
+        service_tier=stream_handle.effective_service_tier,
         stream=False,
         status_code=200,
         latency_ms=el,
@@ -1226,7 +1402,8 @@ async def pool_playground(
         "ok": True,
         "pool_account_id": stream_handle.pool_account_id,
         "pool_label": stream_handle.pool_label,
-        "model": model,
+        "model": upstream_model,
+        "service_tier": stream_handle.effective_service_tier,
         "latency_ms": el,
         "failover_attempts": stream_handle.failover_attempts,
         "reply": agg["text"],
@@ -1252,7 +1429,9 @@ async def pool_playground_stream(payload: PlaygroundRequest):
     req_body: dict[str, Any] = {"model": model, "messages": messages}
     if payload.reasoning_effort and payload.reasoning_effort.strip():
         req_body["reasoning_effort"] = payload.reasoning_effort.strip()
-    upstream_payload = chat_completions_to_responses_payload(req_body, model)
+    req_tier = payload.service_tier or ("priority" if payload.fast_mode else None)
+    upstream_model, eff_tier, _is_fast = resolve_model_and_service_tier(model, {}, request_service_tier=req_tier)
+    upstream_payload = chat_completions_to_responses_payload(req_body, upstream_model, service_tier=eff_tier)
 
     try:
         stream_handle = await open_gateway_responses_stream(
@@ -1269,7 +1448,8 @@ async def pool_playground_stream(payload: PlaygroundRequest):
             pool_account_id=payload.pool_account_id,
             endpoint=f"/playground/{payload.api_mode}",
             requested_model=model,
-            upstream_model=model,
+            upstream_model=upstream_model,
+            service_tier=eff_tier or "default",
             stream=True,
             status_code=exc.status_code,
             latency_ms=el,
@@ -1281,6 +1461,7 @@ async def pool_playground_stream(payload: PlaygroundRequest):
     async def _sse():
         in_tok = 0
         out_tok = 0
+        ttft_ms: int | None = None
         status_code = 200
         err_code = None
         err_msg = None
@@ -1288,7 +1469,8 @@ async def pool_playground_stream(payload: PlaygroundRequest):
             meta = {
                 "pool_account_id": stream_handle.pool_account_id,
                 "pool_label": stream_handle.pool_label,
-                "model": model,
+                "model": upstream_model,
+                "service_tier": stream_handle.effective_service_tier,
                 "api_mode": payload.api_mode,
                 "failover_attempts": stream_handle.failover_attempts,
             }
@@ -1308,10 +1490,14 @@ async def pool_playground_stream(payload: PlaygroundRequest):
                 if etype == "response.output_text.delta":
                     delta = str(ev.get("delta") or "")
                     if delta:
+                        if ttft_ms is None:
+                            ttft_ms = int((time.perf_counter() - t0) * 1000)
                         yield f"event: delta\ndata: {json.dumps({'text': delta}, ensure_ascii=False)}\n\n".encode("utf-8")
                 elif etype == "response.reasoning_summary_text.delta":
                     rdelta = str(ev.get("delta") or "")
                     if rdelta:
+                        if ttft_ms is None:
+                            ttft_ms = int((time.perf_counter() - t0) * 1000)
                         yield f"event: reasoning\ndata: {json.dumps({'text': rdelta}, ensure_ascii=False)}\n\n".encode("utf-8")
                 elif etype == "response.completed":
                     u = (ev.get("response") or {}).get("usage") or {}
@@ -1325,8 +1511,12 @@ async def pool_playground_stream(payload: PlaygroundRequest):
                     yield f"event: error\ndata: {json.dumps({'code': err_code, 'message': err_msg}, ensure_ascii=False)}\n\n".encode("utf-8")
 
             el = int((time.perf_counter() - t0) * 1000)
+            tps = round(out_tok / max(0.05, (el - (ttft_ms or 0)) / 1000.0), 1) if out_tok > 0 else None
             done_obj = {
                 "latency_ms": el,
+                "ttft_ms": ttft_ms,
+                "tokens_per_sec": tps,
+                "service_tier": stream_handle.effective_service_tier,
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "pool_account_id": stream_handle.pool_account_id,
@@ -1347,10 +1537,12 @@ async def pool_playground_stream(payload: PlaygroundRequest):
                 pool_account_id=stream_handle.pool_account_id,
                 endpoint=f"/playground/{payload.api_mode}",
                 requested_model=model,
-                upstream_model=model,
+                upstream_model=upstream_model,
+                service_tier=stream_handle.effective_service_tier,
                 stream=True,
                 status_code=status_code,
                 latency_ms=el,
+                ttft_ms=ttft_ms,
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 failover_attempts=stream_handle.failover_attempts,
@@ -1399,12 +1591,14 @@ def list_gateway_logs(
             "endpoint": r.endpoint,
             "requested_model": r.requested_model,
             "upstream_model": r.upstream_model,
+            "service_tier": r.service_tier or "default",
             "stream": bool(r.stream),
             "status_code": r.status_code,
             "error_code": r.error_code,
             "error_message": r.error_message,
             "failover_attempts": r.failover_attempts,
             "latency_ms": r.latency_ms,
+            "ttft_ms": r.ttft_ms,
             "input_tokens": r.input_tokens,
             "output_tokens": r.output_tokens,
             "created_at": dt_to_iso(r.created_at),

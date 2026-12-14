@@ -524,3 +524,152 @@ def test_siwc_pool_batch_ops_and_streaming_playground(test_client, monkeypatch: 
     assert accs[id1]["group_name"] == "vip"
     assert accs[id1]["upstream_ratelimit"].get("x-ratelimit-remaining-requests") == "99"
 
+
+def test_fast_mode_strategies_quota_estimation_health_and_filters(test_client, monkeypatch: pytest.MonkeyPatch):
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import SiwcPoolAccount
+
+    gateway_service.scheduler_state.reset()
+    crypto = get_crypto()
+    now = utcnow()
+    sample_models_json = json.dumps([
+        {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "context_window": 500000, "input_modalities": ["text"], "supported_reasoning_levels": ["low", "high"]},
+    ])
+
+    db = SessionLocal()
+    try:
+        # High quota remaining (10% used), resets in 4h, Fast ON
+        p_rich = SiwcPoolAccount(
+            label="Rich Fast",
+            siwc_email="rich@example.com",
+            group_name="fastgrp",
+            client_id="oaiapp_rich",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("rich@example.com", client_id="oaiapp_rich")),
+            refresh_token_enc=crypto.encrypt("rt_rich"),
+            cached_models_json=sample_models_json,
+            use_proxy=False,
+            allow_fast_mode=True,
+            quota_primary_used_pct=10,
+            quota_primary_reset_at=now + timedelta(hours=4),
+            quota_secondary_used_pct=15,
+            quota_secondary_reset_at=now + timedelta(days=5),
+            quota_synced_at=now,
+            status="ready",
+        )
+        # Tight quota (85% used), resets soonest (0.5h), Fast OFF
+        p_tight = SiwcPoolAccount(
+            label="Tight Soonest",
+            siwc_email="tight@example.com",
+            group_name="fastgrp",
+            client_id="oaiapp_tight",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("tight@example.com", client_id="oaiapp_tight")),
+            refresh_token_enc=crypto.encrypt("rt_tight"),
+            cached_models_json=sample_models_json,
+            use_proxy=False,
+            allow_fast_mode=False,
+            quota_primary_used_pct=85,
+            quota_primary_reset_at=now + timedelta(minutes=30),
+            quota_secondary_used_pct=40,
+            quota_secondary_reset_at=now + timedelta(days=3),
+            quota_synced_at=now,
+            status="ready",
+        )
+        db.add_all([p_rich, p_tight])
+        db.commit()
+        db.refresh(p_rich)
+        db.refresh(p_tight)
+        id_rich, id_tight = p_rich.id, p_tight.id
+    finally:
+        db.close()
+
+    # 1. Filters & sorting & quota_estimate
+    tight_only = test_client.get("/api/pool/accounts?status=tight_quota").json()
+    assert [a["id"] for a in tight_only] == [id_tight]
+    assert tight_only[0]["quota_estimate"]["risk_level"] in {"warning", "critical"}
+    assert tight_only[0]["quota_estimate"]["est_remaining_requests"] is not None
+
+    fast_on = test_client.get("/api/pool/accounts?fast_mode=on&sort_by=quota_desc").json()
+    assert [a["id"] for a in fast_on] == [id_rich]
+    assert fast_on[0]["quota_estimate"]["primary_remaining_pct"] == 90
+
+    abundant = test_client.get("/api/pool/accounts?quota_filter=abundant").json()
+    assert [a["id"] for a in abundant] == [id_rich]
+
+    # 2. Create API key with quota_aware + expose_fast_models=True
+    k_res = test_client.post(
+        "/api/pool/keys",
+        json={
+            "name": "Fast Key",
+            "group_name": "fastgrp",
+            "strategy": "quota_aware",
+            "default_service_tier": "auto",
+            "expose_fast_models": True,
+            "use_account_proxy": False,
+        },
+    )
+    assert k_res.status_code == 200
+    raw_key = k_res.json()["api_key"]
+    hdr = {"Authorization": f"Bearer {raw_key}"}
+
+    # GET /v1/models exposes virtual -fast model
+    models = test_client.get("/v1/models", headers=hdr).json()["data"]
+    mids = [m["id"] for m in models]
+    assert "gpt-6.2-sol" in mids
+    assert "gpt-6.2-sol-fast" in mids
+
+    # 3. Call with -fast suffix -> routes to p_rich and injects service_tier="priority"
+    captured: list[dict] = []
+
+    async def fake_open(*, access_token, payload, proxy_url="", impersonate="chrome131"):
+        captured.append(dict(payload))
+        async def _gen():
+            yield 'event: response.output_text.delta'
+            yield 'data: {"type":"response.output_text.delta","delta":"Fast!"}'
+            yield 'event: response.completed'
+            yield 'data: {"type":"response.completed","response":{"id":"resp_f1","status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}'
+        return 200, {}, _gen(), None
+
+    monkeypatch.setattr(gateway_service, "_open_upstream_responses_stream", fake_open)
+
+    r_fast = test_client.post(
+        "/v1/chat/completions",
+        headers=hdr,
+        json={"model": "gpt-6.2-sol-fast", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r_fast.status_code == 200
+    assert r_fast.headers.get("X-Pool-Account-Id") == str(id_rich)
+    assert r_fast.headers.get("X-Service-Tier") == "priority"
+    assert captured[-1]["model"] == "gpt-6.2-sol"
+    assert captured[-1]["service_tier"] == "priority"
+
+    # 4. Switch key to soonest_reset -> standard call routes to p_tight (resets in 30m!)
+    key_id = k_res.json()["key"]["id"]
+    assert test_client.patch(f"/api/pool/keys/{key_id}", json={"strategy": "soonest_reset"}).status_code == 200
+    r_soon = test_client.post(
+        "/v1/chat/completions",
+        headers=hdr,
+        json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r_soon.status_code == 200
+    assert r_soon.headers.get("X-Pool-Account-Id") == str(id_tight)
+    assert r_soon.headers.get("X-Service-Tier") == "default"
+
+    # 5. Overall Pool Health Monitor endpoint
+    hlth = test_client.get("/api/pool/health")
+    assert hlth.status_code == 200
+    hd = hlth.json()
+    assert 0 <= hd["score"] <= 100
+    assert hd["headroom"]["fast_enabled_count"] >= 1
+    assert hd["headroom"]["total_est_remaining_requests"] > 0
+    assert len(hd["hourly_trend_24h"]) == 24
+    assert any(g["group_name"] == "fastgrp" for g in hd["group_health"])
+    assert hd["performance_24h"]["fast_requests"] >= 1
+    assert any(a["code"] == "high_quota_usage" for a in hd["alerts"])
+
+    # 6. Batch enable_fast / disable_fast
+    bf = test_client.post("/api/pool/accounts/batch", json={"action": "enable_fast", "pool_account_ids": [id_tight]})
+    assert bf.status_code == 200 and bf.json()["affected"] == 1
+
+

@@ -21,7 +21,7 @@ from backend.services.gateway_service import (
     open_gateway_responses_stream,
     parse_model_aliases,
     record_gateway_outcome,
-    resolve_upstream_model,
+    resolve_model_and_service_tier,
     scheduler_state,
 )
 from backend.services.siwc_service import SiwcUpstreamError
@@ -92,7 +92,12 @@ def gateway_list_models(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     aliases = parse_model_aliases(gk.model_aliases_json)
-    models = aggregate_pool_models(db, group_name=gk.group_name, aliases=aliases)
+    models = aggregate_pool_models(
+        db,
+        group_name=gk.group_name,
+        aliases=aliases,
+        expose_fast_models=bool(getattr(gk, "expose_fast_models", True)),
+    )
     return {"object": "list", "data": models}
 
 
@@ -114,9 +119,14 @@ async def gateway_responses(
         return _openai_error_response(400, "Missing required field: model", code="missing_model", err_type="invalid_request_error")
 
     aliases = parse_model_aliases(gk.model_aliases_json)
-    upstream_model = resolve_upstream_model(requested_model, aliases)
+    upstream_model, eff_service_tier, _is_fast = resolve_model_and_service_tier(
+        requested_model,
+        aliases,
+        request_service_tier=body.get("service_tier"),
+        key_default_service_tier=getattr(gk, "default_service_tier", "auto") or "auto",
+    )
     client_wants_stream = bool(body.get("stream", False))
-    payload = normalize_responses_payload(body, upstream_model)
+    payload = normalize_responses_payload(body, upstream_model, service_tier=eff_service_tier)
     sticky_key = _extract_sticky_key(body, request, gk.id)
 
     try:
@@ -148,6 +158,7 @@ async def gateway_responses(
         async def _passthrough_sse():
             in_tok = 0
             out_tok = 0
+            ttft_ms: int | None = None
             status_code = 200
             err_code = None
             err_msg = None
@@ -159,7 +170,9 @@ async def gateway_responses(
                             try:
                                 ev = json.loads(raw)
                                 etype = ev.get("type")
-                                if etype == "response.completed":
+                                if etype in {"response.output_text.delta", "response.reasoning_summary_text.delta"} and ttft_ms is None:
+                                    ttft_ms = int((time.perf_counter() - t0) * 1000)
+                                elif etype == "response.completed":
                                     u = (ev.get("response") or {}).get("usage") or {}
                                     in_tok = int(u.get("input_tokens") or 0)
                                     out_tok = int(u.get("output_tokens") or 0)
@@ -193,6 +206,8 @@ async def gateway_responses(
                     stream=True,
                     status_code=status_code,
                     latency_ms=el,
+                    ttft_ms=ttft_ms,
+                    service_tier=stream_handle.effective_service_tier,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
                     failover_attempts=stream_handle.failover_attempts,
@@ -209,6 +224,7 @@ async def gateway_responses(
                 "Content-Encoding": "identity",
                 "X-Accel-Buffering": "no",
                 "X-Pool-Account-Id": str(stream_handle.pool_account_id),
+                "X-Service-Tier": stream_handle.effective_service_tier,
             },
         )
 
@@ -256,6 +272,7 @@ async def gateway_responses(
         stream=False,
         status_code=200,
         latency_ms=el,
+        service_tier=stream_handle.effective_service_tier,
         input_tokens=agg["input_tokens"],
         output_tokens=agg["output_tokens"],
         failover_attempts=stream_handle.failover_attempts,
@@ -263,7 +280,10 @@ async def gateway_responses(
     )
     return JSONResponse(
         content=resp_obj,
-        headers={"X-Pool-Account-Id": str(stream_handle.pool_account_id)},
+        headers={
+            "X-Pool-Account-Id": str(stream_handle.pool_account_id),
+            "X-Service-Tier": stream_handle.effective_service_tier,
+        },
     )
 
 
@@ -285,10 +305,15 @@ async def gateway_chat_completions(
         return _openai_error_response(400, "Missing required field: model", code="missing_model", err_type="invalid_request_error")
 
     aliases = parse_model_aliases(gk.model_aliases_json)
-    upstream_model = resolve_upstream_model(requested_model, aliases)
+    upstream_model, eff_service_tier, _is_fast = resolve_model_and_service_tier(
+        requested_model,
+        aliases,
+        request_service_tier=body.get("service_tier"),
+        key_default_service_tier=getattr(gk, "default_service_tier", "auto") or "auto",
+    )
     client_wants_stream = bool(body.get("stream", False))
     include_usage = bool((body.get("stream_options") or {}).get("include_usage", False)) if isinstance(body.get("stream_options"), dict) else False
-    payload = chat_completions_to_responses_payload(body, upstream_model)
+    payload = chat_completions_to_responses_payload(body, upstream_model, service_tier=eff_service_tier)
     sticky_key = _extract_sticky_key(body, request, gk.id)
 
     try:
@@ -323,6 +348,7 @@ async def gateway_chat_completions(
             sent_role = False
             in_tok = 0
             out_tok = 0
+            ttft_ms: int | None = None
             status_code = 200
             err_code = None
             err_msg = None
@@ -360,6 +386,8 @@ async def gateway_chat_completions(
                     elif etype == "response.output_text.delta":
                         delta_txt = str(ev.get("delta") or "")
                         if delta_txt:
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - t0) * 1000)
                             d: dict[str, Any] = {"content": delta_txt}
                             if not sent_role:
                                 d["role"] = "assistant"
@@ -450,6 +478,8 @@ async def gateway_chat_completions(
                     stream=True,
                     status_code=status_code,
                     latency_ms=el,
+                    ttft_ms=ttft_ms,
+                    service_tier=stream_handle.effective_service_tier,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
                     failover_attempts=stream_handle.failover_attempts,
@@ -466,6 +496,7 @@ async def gateway_chat_completions(
                 "Content-Encoding": "identity",
                 "X-Accel-Buffering": "no",
                 "X-Pool-Account-Id": str(stream_handle.pool_account_id),
+                "X-Service-Tier": stream_handle.effective_service_tier,
             },
         )
 
@@ -505,6 +536,7 @@ async def gateway_chat_completions(
         stream=False,
         status_code=200,
         latency_ms=el,
+        service_tier=stream_handle.effective_service_tier,
         input_tokens=agg["input_tokens"],
         output_tokens=agg["output_tokens"],
         failover_attempts=stream_handle.failover_attempts,
@@ -512,5 +544,8 @@ async def gateway_chat_completions(
     )
     return JSONResponse(
         content=chat_json,
-        headers={"X-Pool-Account-Id": str(stream_handle.pool_account_id)},
+        headers={
+            "X-Pool-Account-Id": str(stream_handle.pool_account_id),
+            "X-Service-Tier": stream_handle.effective_service_tier,
+        },
     )

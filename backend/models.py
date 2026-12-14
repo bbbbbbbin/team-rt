@@ -284,9 +284,10 @@ class SiwcPoolAccount(Base):
     cached_models_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     models_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
-    # Optional proxy isolation settings
+    # Optional proxy isolation & Fast mode settings
     use_proxy: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     proxy_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    allow_fast_mode: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     # Scheduling weights & health state
     weight: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
@@ -334,10 +335,13 @@ class GatewayApiKey(Base):
     key_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     group_name: Mapped[str] = mapped_column(String(64), default="", nullable=False)
-    # least_inflight | round_robin | priority
+    # least_inflight | round_robin | priority | quota_aware | soonest_reset
     strategy: Mapped[str] = mapped_column(String(32), default="least_inflight", nullable=False)
     sticky_ttl_seconds: Mapped[int] = mapped_column(Integer, default=600, nullable=False)
     use_account_proxy: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # auto | priority | default
+    default_service_tier: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
+    expose_fast_models: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     model_aliases_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     rpm_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
@@ -365,12 +369,14 @@ class GatewayRequestLog(Base):
     endpoint: Mapped[str] = mapped_column(String(64), nullable=False)
     requested_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     upstream_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    service_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     stream: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     status_code: Mapped[int] = mapped_column(Integer, default=200, nullable=False, index=True)
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     failover_attempts: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ttft_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)

@@ -11,6 +11,9 @@
     taskCounts: {},
     selectedPoolIds: new Set(),
     selectedEligibleIds: new Set(),
+    activeStatusPill: "",
+    viewMode: localStorage.getItem("pool_view_mode") || "cards",
+    healthDetailsOpen: false,
     manualSessionId: null,
     pollTimer: null,
     noVncExpanded: false,
@@ -122,30 +125,49 @@
     }
   }
 
+  function applyViewMode(mode) {
+    state.viewMode = mode === "table" ? "table" : "cards";
+    localStorage.setItem("pool_view_mode", state.viewMode);
+    $("btnViewCards").classList.toggle("active", state.viewMode === "cards");
+    $("btnViewTable").classList.toggle("active", state.viewMode === "table");
+    $("poolAccountsCards").classList.toggle("hidden", state.viewMode !== "cards");
+    $("poolAccountsTableWrap").classList.toggle("hidden", state.viewMode !== "table");
+  }
+
+  function setStatusPill(val) {
+    state.activeStatusPill = val || "";
+    document.querySelectorAll("#accStatusPills .status-pill").forEach((btn) => {
+      btn.classList.toggle("active", (btn.dataset.statusPill || "") === state.activeStatusPill);
+    });
+    loadAccounts().catch(() => {});
+  }
+
   function renderSnippets() {
     const base = `${window.location.origin}/v1`;
     $("poolBaseUrlText").textContent = base;
-    const sampleModel =
-      (state.overview && state.overview.models && state.overview.models[0] && state.overview.models[0].id) ||
-      "gpt-6.2-sol";
+    const listedNonFast = (state.overview && state.overview.models || []).filter((m) => m.visibility === "list" && !m.is_fast);
+    const sampleModel = (listedNonFast[0] && listedNonFast[0].id) || "gpt-6.2-sol";
 
     $("snippetChatCurl").textContent = [
+      `# 方式 A：模型名加 -fast 后缀（兼容所有客户端模型下拉框）`,
       `curl ${base}/chat/completions \\`,
       `  -H "Authorization: Bearer YOUR_API_KEY" \\`,
       `  -H "Content-Type: application/json" \\`,
       `  -d '{`,
-      `    "model": "${sampleModel}",`,
+      `    "model": "${sampleModel}-fast",`,
       `    "stream": true,`,
       `    "messages": [{"role": "user", "content": "Hello"}]`,
       `  }'`,
     ].join("\n");
 
     $("snippetRespCurl").textContent = [
+      `# 方式 B：原生 /v1/responses + service_tier: "priority" (或 "fast")`,
       `curl ${base}/responses \\`,
       `  -H "Authorization: Bearer YOUR_API_KEY" \\`,
       `  -H "Content-Type: application/json" \\`,
       `  -d '{`,
       `    "model": "${sampleModel}",`,
+      `    "service_tier": "priority",`,
       `    "stream": true,`,
       `    "store": false,`,
       `    "input": [{"role": "user", "content": "Reply OK"}]`,
@@ -155,13 +177,11 @@
     $("snippetPythonSdk").textContent = [
       `from openai import OpenAI`,
       ``,
-      `client = OpenAI(`,
-      `    base_url="${base}",`,
-      `    api_key="YOUR_API_KEY",`,
-      `)`,
+      `client = OpenAI(base_url="${base}", api_key="YOUR_API_KEY")`,
       ``,
+      `# 标准模式: model="${sampleModel}" | Fast 优先模式: model="${sampleModel}-fast"`,
       `resp = client.chat.completions.create(`,
-      `    model="${sampleModel}",`,
+      `    model="${sampleModel}-fast",`,
       `    messages=[{"role": "user", "content": "Hello"}],`,
       `)`,
       `print(resp.choices[0].message.content)`,
@@ -178,6 +198,7 @@
     }
     tbody.innerHTML = list
       .map((m) => {
+        const fastTag = m.is_fast ? `<span class="pool-badge pool-badge-fast">⚡ Fast</span> ` : "";
         const vis = m.visibility === "list"
           ? `<span class="pool-badge pool-badge-ready">list</span>`
           : `<span class="pool-badge pool-badge-disabled">${esc(m.visibility || "hide")}</span>`;
@@ -186,48 +207,186 @@
         return `<tr>
           <td class="mono" style="font-weight:600">${esc(m.id || m.slug)}</td>
           <td>${esc(m.display_name || m.id || m.slug)}</td>
-          <td>${vis}</td>
+          <td>${fastTag}${vis}</td>
           <td class="mono">${fmtCtx(m.context_window)}</td>
           <td class="mono" style="font-size:12px">${esc(mods)}</td>
           <td class="mono" style="font-size:11.5px">${esc(reas)}</td>
           <td class="text-right">
-            <button type="button" class="btn btn-xs btn-secondary" data-use-model="${esc(m.id || m.slug)}">填入测试</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-use-model="${esc(m.id || m.slug)}" data-is-fast="${m.is_fast ? "1" : "0"}">填入测试</button>
           </td>
         </tr>`;
       })
       .join("");
   }
 
-  function renderOverview() {
-    const ov = state.overview;
-    if (!ov) return;
+  function renderHealthMonitor(ov) {
+    const h = ov.health || {};
+    const score = Number(h.score || 0);
+    const grade = h.grade || "empty";
+    const colorMap = {
+      excellent: "#10b981",
+      good: "#22d3ee",
+      degraded: "#f59e0b",
+      warning: "#f97316",
+      critical: "#ef4444",
+      empty: "#64748b",
+    };
+    const ringColor = colorMap[grade] || "#10b981";
+    const circ = 226.2;
+    const circle = $("healthRingCircle");
+    circle.style.stroke = ringColor;
+    circle.style.strokeDashoffset = String(circ * (1 - Math.max(0, Math.min(100, score)) / 100));
+    $("healthScoreNum").textContent = grade === "empty" ? "--" : String(score);
+    $("healthScoreNum").style.color = ringColor;
+    $("healthGradeLabel").textContent = h.grade_label || "未接入";
+
+    const d = h.dimensions || {};
+    const setDim = (barId, valId, v) => {
+      const pct = Math.max(0, Math.min(100, Number(v || 0)));
+      $(barId).style.width = `${pct}%`;
+      $(valId).textContent = `${pct}%`;
+    };
+    setDim("dimAvailBar", "dimAvailVal", d.availability);
+    setDim("dimQuotaBar", "dimQuotaVal", d.quota);
+    setDim("dimRelBar", "dimRelVal", d.reliability);
+    setDim("dimFreshBar", "dimFreshVal", d.freshness);
+
+    // Center telemetry tiles
     const c = ov.counts || {};
     $("kpiReadyCount").textContent = `${c.ready || 0} / ${c.total || 0}`;
-    $("kpiInflightSub").textContent = `当前实时并发 ${ov.inflight_total || 0} · Key ${ov.keys_enabled || 0}/${ov.keys_total || 0}`;
+    $("kpiInflightSub").textContent = `并发 ${ov.inflight_total || 0} · Key ${ov.keys_enabled || 0}/${ov.keys_total || 0}`;
 
-    const q = ov.quota || {};
-    const pAvg = q.avg_primary_remaining_pct != null ? `${q.avg_primary_remaining_pct}%` : "--";
-    const sAvg = q.avg_secondary_remaining_pct != null ? `${q.avg_secondary_remaining_pct}%` : "--";
+    const hr = h.headroom || {};
+    const pAvg = hr.avg_5h_remaining_pct != null ? `${hr.avg_5h_remaining_pct}%` : "--";
+    const sAvg = hr.avg_7d_remaining_pct != null ? `${hr.avg_7d_remaining_pct}%` : "--";
     $("kpiQuotaAvg").textContent = `${pAvg} / ${sAvg}`;
-    $("kpiQuotaSub").textContent = q.synced_count
-      ? `已同步 ${q.synced_count} 号${q.limited_count ? ` · 满额 ${q.limited_count}` : ""}`
-      : "尚未同步 wham 额度";
+    const estTxt = hr.total_est_remaining_requests != null ? `全池预估约剩 ${fmtNum(hr.total_est_remaining_requests)} 次` : "点击刷额度同步预估";
+    $("kpiQuotaSub").textContent = estTxt;
 
-    $("kpiHealthBreakdown").textContent = `${c.cooling || 0} / ${c.ineligible || 0} / ${c.reauth_required || 0}`;
-    $("kpiModelCount").textContent = String(ov.models_count || 0);
-    const listed = (ov.models || []).filter((m) => m.visibility === "list").map((m) => m.id);
-    $("kpiModelSample").textContent = listed.length ? listed.slice(0, 3).join(", ") : "尚未同步模型";
+    const p24 = h.performance_24h || {};
+    $("kpiReq24h").textContent = `${p24.requests || 0} · ${p24.success_rate ?? 100}%`;
+    $("kpiTok24h").textContent = `TTFT ${p24.avg_ttft_ms || 0}ms · ${fmtNum((p24.input_tokens || 0) + (p24.output_tokens || 0))} tok · Fast ${p24.fast_share_pct || 0}%`;
 
     const t = ov.tasks || {};
     const activeTasks = t.active_total || 0;
-    const runningTasks = (t.running || 0) + (t.needs_human || 0);
-    $("kpiTasksActive").textContent = `${t.queued || 0} / ${runningTasks}`;
+    $("kpiFastAndModels").textContent = `⚡${hr.fast_enabled_count || 0}号 · ${ov.models_count || 0}模型`;
+    const soonestCd = hr.soonest_reset_at ? `最早重置 ${fmtCountdown(hr.soonest_reset_at)}` : "重置时间 --";
     $("kpiTasksSub").textContent = t.needs_human
-      ? `⚠ ${t.needs_human} 个待人工接管`
+      ? `⚠ ${t.needs_human} 任务待接管 · ${soonestCd}`
       : activeTasks > 0
-      ? `共 ${activeTasks} 个任务进行中`
-      : `已完成 ${t.succeeded || 0} · 失败 ${t.failed || 0}`;
+      ? `队列进行中 ${activeTasks} · ${soonestCd}`
+      : `队列空闲 · ${soonestCd}`;
 
+    // Stacked Status Bar
+    const dist = h.status_distribution || c;
+    const total = Math.max(1, dist.total || 0);
+    $("healthDistLegend").textContent = `就绪 ${dist.ready || 0} · 冷却 ${dist.cooling || 0} · 无资格 ${dist.ineligible || 0} · 待重登 ${dist.reauth_required || 0} · 停用 ${dist.disabled || 0}`;
+    const segs = [
+      ["ready", dist.ready || 0, "就绪"],
+      ["cooling", dist.cooling || 0, "冷却"],
+      ["ineligible", dist.ineligible || 0, "无资格"],
+      ["reauth", dist.reauth_required || 0, "待重登"],
+      ["disabled", dist.disabled || 0, "停用"],
+    ].filter((x) => x[1] > 0);
+    $("healthStackedBar").innerHTML = segs
+      .map(([cls, cnt, lbl]) => `<div class="health-seg-${cls}" style="width:${(cnt * 100 / total).toFixed(2)}%" title="${lbl}: ${cnt}"></div>`)
+      .join("");
+
+    // 24h Hourly Mini Bar Chart
+    const trend = h.hourly_trend_24h || [];
+    const maxTot = Math.max(1, ...trend.map((b) => (b.ok || 0) + (b.err || 0)));
+    const peak = Math.max(0, ...trend.map((b) => (b.ok || 0) + (b.err || 0)));
+    $("healthChartPeak").textContent = `峰值 ${peak} req/h`;
+    $("healthHourlyBars").innerHTML = trend
+      .map((b) => {
+        const tot = (b.ok || 0) + (b.err || 0);
+        const tip = `${b.hour_label} · 成功 ${b.ok} / 失败 ${b.err}${b.avg_latency_ms ? ` · ${b.avg_latency_ms}ms` : ""}`;
+        if (tot === 0) {
+          return `<div class="hbar-col" title="${esc(tip)}"><div class="hbar-zero"></div></div>`;
+        }
+        const okH = Math.round((b.ok / maxTot) * 100);
+        const errH = Math.round((b.err / maxTot) * 100);
+        return `<div class="hbar-col" title="${esc(tip)}">
+          ${b.err > 0 ? `<div class="hbar-err" style="height:${Math.max(6, errH)}%"></div>` : ""}
+          ${b.ok > 0 ? `<div class="hbar-ok" style="height:${Math.max(6, okH)}%"></div>` : ""}
+        </div>`;
+      })
+      .join("");
+
+    // Diagnostic Alerts Strip
+    const alerts = h.alerts || [];
+    const strip = $("healthAlertsStrip");
+    if (!alerts.length) {
+      strip.innerHTML = `<div class="health-alert-pill ok">✅ 号池整体健康，无异常告警 · 所有就绪账号可正常承接流量</div>`;
+    } else {
+      strip.innerHTML = alerts
+        .map((a) => `<div class="health-alert-pill ${esc(a.severity)}" title="${esc(a.detail)}">
+          <span><strong>${esc(a.title)}</strong></span>
+          ${a.action_key ? `<button type="button" class="btn btn-xs btn-secondary" data-health-act="${esc(a.action_key)}">${esc(a.action_label || "处理")}</button>` : ""}
+        </div>`)
+        .join("");
+    }
+
+    // Deep Drawer: Group Health
+    const gList = h.group_health || [];
+    $("healthGroupList").innerHTML = gList.length
+      ? gList
+          .map((g) => `<div class="health-group-row">
+            <div>
+              <span class="pool-badge pool-badge-cyan">${esc(g.group_name)}</span>
+              <span class="mono" style="margin-left:6px">就绪 ${g.ready}/${g.total}</span>
+              ${g.cooling ? `<span class="muted mono"> · 冷${g.cooling}</span>` : ""}
+            </div>
+            <div class="mono muted">
+              5h剩 ${g.avg_5h_remaining_pct != null ? `${g.avg_5h_remaining_pct}%` : "--"} · 估 ${g.est_remaining_requests || 0}次 · 24h ${g.requests_24h} (${g.success_rate_24h}%)
+            </div>
+          </div>`)
+          .join("")
+      : `<div class="muted" style="font-size:12px">暂无分组数据</div>`;
+
+    // Deep Drawer: Model Breakdown
+    const mList = h.model_breakdown_24h || [];
+    $("healthModelBreakdownTbody").innerHTML = mList.length
+      ? mList
+          .map((m) => `<tr>
+            <td class="mono">${esc(m.model)}</td>
+            <td class="mono">${m.requests}</td>
+            <td class="mono">${m.fast_requests ? `⚡${m.fast_requests}` : "-"}</td>
+            <td class="mono">${m.success_rate}%</td>
+            <td class="mono">${m.avg_latency_ms}ms</td>
+            <td class="mono">${fmtNum(m.tokens)}</td>
+          </tr>`)
+          .join("")
+      : `<tr><td colspan="6" class="pool-empty">近 24h 暂无模型调用</td></tr>`;
+
+    // Deep Drawer: Error Breakdown
+    const eList = h.error_breakdown_24h || [];
+    $("healthErrorBreakdownList").innerHTML = eList.length
+      ? eList
+          .map((e) => `<div class="health-err-row"><span class="mono">${esc(e.code)}</span><strong class="mono">${e.count} 次</strong></div>`)
+          .join("")
+      : `<div class="muted" style="font-size:12px">✅ 近 24h 零失败记录</div>`;
+
+    // Update quick status pills counts
+    $("pillCntAll").textContent = String(dist.total || 0);
+    $("pillCntReady").textContent = String(dist.ready || 0);
+    $("pillCntCooling").textContent = String(dist.cooling || 0);
+    $("pillCntIneligible").textContent = String(dist.ineligible || 0);
+    $("pillCntReauth").textContent = String(dist.reauth_required || 0);
+    $("pillCntDisabled").textContent = String(dist.disabled || 0);
+    const tightFromAlert = alerts.find((x) => x.code === "high_quota_usage");
+    const tightMatch = tightFromAlert ? (tightFromAlert.title.match(/(\d+)/) || [0, 0])[1] : (dist.quota_limited || 0);
+    $("pillCntTight").textContent = String(tightMatch);
+  }
+
+  function renderOverview() {
+    const ov = state.overview;
+    if (!ov) return;
+
+    renderHealthMonitor(ov);
+
+    const t = ov.tasks || {};
+    const activeTasks = t.active_total || 0;
     const tabBadge = $("tabTasksBadge");
     if (activeTasks > 0) {
       tabBadge.textContent = String(activeTasks);
@@ -237,11 +396,7 @@
       tabBadge.classList.add("hidden");
     }
 
-    const s = ov.stats_24h || {};
-    $("kpiReq24h").textContent = `${s.requests || 0} · ${s.success_rate ?? 100}%`;
-    $("kpiTok24h").textContent = `${fmtNum(s.input_tokens)} in · ${fmtNum(s.output_tokens)} out · ${s.avg_latency_ms || 0}ms`;
-
-    // Populate group filter
+    // Group filter options
     const gSel = $("accGroupFilter");
     const curG = gSel.value;
     const groups = ov.groups || ["default"];
@@ -250,9 +405,11 @@
       groups.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
     if (groups.includes(curG)) gSel.value = curG;
 
-    // Populate playground model datalist & default model
-    const dl = $("pgModelList");
-    dl.innerHTML = (ov.models || []).map((m) => `<option value="${esc(m.id)}">${esc(m.display_name || m.id)}</option>`).join("");
+    // Playground model datalist & default model
+    const listed = (ov.models || []).filter((m) => m.visibility === "list").map((m) => m.id);
+    $("pgModelList").innerHTML = (ov.models || [])
+      .map((m) => `<option value="${esc(m.id)}">${esc(m.display_name || m.id)}</option>`)
+      .join("");
     if (!$("pgModelInput").value && listed.length) {
       $("pgModelInput").value = listed[0];
     }
@@ -272,14 +429,14 @@
     const labels = {
       ready: "就绪 ready",
       cooling: "冷却 cooling",
-      ineligible: "无资格 ineligible",
-      reauth_required: "待重登 reauth",
-      disabled: "已停用 disabled",
+      ineligible: "无资格",
+      reauth_required: "待重登",
+      disabled: "已停用",
       queued: "排队 queued",
-      running: "运行中 running",
+      running: "运行中",
       needs_human: "待人工接管",
       succeeded: "已完成",
-      failed: "失败 failed",
+      failed: "失败",
       cancelled: "已取消",
     };
     return `<span class="pool-badge pool-badge-${esc(st)}">${esc(labels[st] || st)}</span>`;
@@ -289,38 +446,48 @@
     if (usedPct == null) return "";
     const pct = Math.max(0, Math.min(100, Number(usedPct)));
     const rem = Math.max(0, 100 - pct);
-    const cls = pct >= 95 ? "crit" : pct >= 70 ? "warn" : "ok";
+    const cls = pct >= 90 ? "crit" : pct >= 70 ? "warn" : "ok";
     const cd = fmtCountdown(resetIso);
     return `<div class="pool-quota-row">
       <div class="pool-quota-head mono">
-        <span>${label} 剩 ${rem}%</span>
-        <span class="muted">${cd || ""}</span>
+        <span>${label} 剩余 <strong>${rem}%</strong> <span class="muted">(已用 ${pct}%)</span></span>
+        <span class="muted">${cd ? `重置 ${cd}` : ""}</span>
       </div>
       <div class="pool-quota-track"><div class="pool-quota-fill ${cls}" style="width:${pct}%"></div></div>
     </div>`;
   }
 
-  function renderQuotaCell(a) {
-    if (a.quota_primary_used_pct != null || a.quota_secondary_used_pct != null) {
-      const tip = `同步于 ${fmtTime(a.quota_synced_at)}${a.quota_limit_reached ? " · 已触达窗口上限" : ""}`;
-      return `<div class="pool-quota-cell" title="${esc(tip)}">
+  function renderCardQuotaSection(a) {
+    const est = a.quota_estimate || {};
+    const hasWham = a.quota_primary_used_pct != null || a.quota_secondary_used_pct != null;
+    let barsHtml = "";
+    if (hasWham) {
+      barsHtml = `<div class="acc-quota-bars" title="同步于 ${esc(fmtTime(a.quota_synced_at))}">
         ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at)}
         ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at)}
       </div>`;
+    } else {
+      const rl = a.upstream_ratelimit || {};
+      const rlKeys = Object.keys(rl);
+      if (rlKeys.length) {
+        const remReq = rl["x-ratelimit-remaining-requests"];
+        const limReq = rl["x-ratelimit-limit-requests"];
+        barsHtml = `<div class="muted mono" style="font-size:11.5px">上游头限流：Req ${esc(remReq ?? "-")}/${esc(limReq ?? "-")}</div>`;
+      } else {
+        barsHtml = `<div class="muted" style="font-size:11.5px">${a.account_id ? "尚未拉取 5h/7d 套餐额度" : "手动外部号（无主库 AT，按调用统计）"}</div>`;
+      }
     }
-    const rl = a.upstream_ratelimit || {};
-    const rlKeys = Object.keys(rl);
-    if (rlKeys.length) {
-      const remReq = rl["x-ratelimit-remaining-requests"];
-      const limReq = rl["x-ratelimit-limit-requests"];
-      const remTok = rl["x-ratelimit-remaining-tokens"];
-      const txt = remReq != null ? `Req ${remReq}/${limReq || "?"}` : remTok != null ? `Tok ${remTok}` : rlKeys[0];
-      return `<div class="muted mono" style="font-size:11.5px" title="${esc(JSON.stringify(rl))}">头限流: ${esc(txt)}</div>`;
-    }
-    if (a.account_id) {
-      return `<div class="muted" style="font-size:11.5px">未同步 (点「额度」)</div>`;
-    }
-    return `<div class="muted" style="font-size:11.5px" title="手动授权的外部 Plus/Pro 号无 Team-RT 主库 AT，无法查 wham 5h/7d 窗口，按实际调用统计">手动号 (按调用)</div>`;
+
+    const risk = est.risk_level || "unknown";
+    const icon = risk === "exhausted" || risk === "critical" ? "🔴" : risk === "warning" ? "🟡" : risk === "healthy" ? "🟢" : "⚪";
+    const rateTxt = est.burn_rate_pct_per_hr ? `${est.burn_rate_pct_per_hr}%/h` : "";
+    return `<div class="acc-quota-box">
+      ${barsHtml}
+      <div class="acc-est-strip ${esc(risk)}">
+        <span>${icon} ${esc(est.summary_text || "额度预估待同步")}</span>
+        ${rateTxt ? `<span class="mono">${esc(rateTxt)}</span>` : ""}
+      </div>
+    </div>`;
   }
 
   function syncPoolBatchBar() {
@@ -340,7 +507,9 @@
   }
 
   function renderAccounts() {
-    const tbody = $("poolAccountsTbody");
+    const totalAll = (state.overview && state.overview.counts && state.overview.counts.total) || state.accounts.length;
+    $("accMatchCount").textContent = `显示 ${state.accounts.length} / 共 ${totalAll}`;
+
     const pgSel = $("pgAccountSelect");
     const curPg = pgSel.value;
     pgSel.innerHTML =
@@ -350,51 +519,138 @@
         .join("");
     pgSel.value = curPg;
 
+    const cardsHost = $("poolAccountsCards");
+    const tbody = $("poolAccountsTbody");
+
     if (!state.accounts.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="pool-empty">号池为空。请切换到「SIWC 授权 & OSS 开关」页接入首个账号。</td></tr>`;
+      cardsHost.innerHTML = `<div class="pool-empty-card">当前筛选条件下暂无号池账号。你可以点击「重置」清空筛选，或前往「SIWC 授权 &amp; OSS 开关」接入账号。</div>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="pool-empty">当前筛选条件下暂无号池账号</td></tr>`;
       syncPoolBatchBar();
       return;
     }
 
+    // 1. Render Modern Cards
+    cardsHost.innerHTML = state.accounts
+      .map((a) => {
+        const checked = state.selectedPoolIds.has(a.id);
+        const rec = a.recent_24h || {};
+        const sr = rec.requests > 0 && rec.success_rate != null ? rec.success_rate : a.success_rate_total;
+        const lat = rec.avg_latency_ms || a.last_probe_latency_ms || 0;
+        const ttft = rec.avg_ttft_ms ? `/${rec.avg_ttft_ms}` : "";
+        const canReauth = a.account_id && (a.status === "reauth_required" || a.status === "ineligible");
+        const fastOn = Boolean(a.allow_fast_mode);
+        const coolHtml = a.cooldown_until ? `<div class="acc-card-cool mono">⏳ 冷却至 ${fmtTime(a.cooldown_until)} (${fmtCountdown(a.cooldown_until)})</div>` : "";
+        const errHtml = a.last_error
+          ? `<div class="acc-card-alert" title="${esc(a.last_error)}">${esc(a.last_error_code ? `[${a.last_error_code}] ` : "")}${esc(a.last_error.slice(0, 96))}</div>`
+          : "";
+
+        return `<article class="acc-card status-${esc(a.status)} ${checked ? "selected" : ""}">
+          <div class="acc-card-head">
+            <div class="acc-card-head-left">
+              <input type="checkbox" data-pool-check="${a.id}" ${checked ? "checked" : ""} />
+              ${statusBadgeHtml(a.status)}
+              <span class="pool-badge pool-badge-cyan">${esc(a.group_name)}</span>
+              <span class="muted mono" style="font-size:11px">#${a.id}${a.account_id ? `·主${a.account_id}` : ""}</span>
+            </div>
+            <div class="acc-card-head-right">
+              <button type="button" class="fast-pill-btn ${fastOn ? "on" : ""}" data-acc-act="toggle_fast" data-id="${a.id}" data-fast="${fastOn ? "1" : "0"}" title="点击切换该账号是否允许 Fast 模式 (priority)">⚡ Fast ${fastOn ? "ON" : "OFF"}</button>
+              <span class="pool-badge pool-badge-disabled" title="${a.use_proxy ? "已开启账号级代理隔离" : "直连模式"}">${a.use_proxy ? "🛡代理" : "直连"}</span>
+            </div>
+          </div>
+
+          <div class="acc-card-identity">
+            <div class="acc-card-title">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.label || a.siwc_email)}">${esc(a.label || a.siwc_email || `#${a.id}`)}</span>
+              <span class="muted mono" style="font-size:11px;font-weight:500;flex-shrink:0">优${a.priority} · 权${a.weight} · 并发${a.inflight}/${a.max_concurrency}</span>
+            </div>
+            <div class="acc-card-sub mono" title="${esc(a.siwc_email || "")}">${esc(a.siwc_email || "-")}${a.workspace_name ? ` · ${esc(a.workspace_name)}` : ""} · AT ${fmtCountdown(a.at_expires_at) || fmtTime(a.at_expires_at)}</div>
+          </div>
+
+          ${renderCardQuotaSection(a)}
+
+          <div class="acc-stats-grid">
+            <div class="acc-stat-tile" title="近24h请求 / 累计总请求 (Fast次数)">
+              <div class="acc-stat-k">24h / 总请求</div>
+              <div class="acc-stat-v mono">${rec.requests || 0} / ${a.total_requests}${rec.fast_requests ? ` ⚡${rec.fast_requests}` : ""}</div>
+            </div>
+            <div class="acc-stat-tile">
+              <div class="acc-stat-k">成功率 / 错</div>
+              <div class="acc-stat-v mono ${sr < 90 ? "text-crimson" : "text-emerald"}">${sr}% <span class="muted">(${a.total_errors})</span></div>
+            </div>
+            <div class="acc-stat-tile" title="平均总延迟 / 首字TTFT">
+              <div class="acc-stat-k">延迟${ttft ? "/TTFT" : ""}</div>
+              <div class="acc-stat-v mono">${lat ? `${lat}${ttft}ms` : "-"}</div>
+            </div>
+            <div class="acc-stat-tile">
+              <div class="acc-stat-k">Token / 模型</div>
+              <div class="acc-stat-v mono">
+                <button type="button" class="pool-model-link" data-acc-act="models" data-id="${a.id}" title="点击查看模型矩阵">${a.models_count}模</button>
+                <span class="muted"> · ${fmtNum((a.total_input_tokens || 0) + (a.total_output_tokens || 0))}</span>
+              </div>
+            </div>
+          </div>
+
+          ${coolHtml}${errHtml}
+
+          <div class="acc-card-footer">
+            <div class="acc-btn-group">
+              <button type="button" class="acc-act-btn primary" data-acc-act="probe" data-id="${a.id}">🩺 探活</button>
+              ${a.account_id ? `<button type="button" class="acc-act-btn cyan" data-acc-act="quota" data-id="${a.id}">📊 额度</button>` : ""}
+              <button type="button" class="acc-act-btn" data-acc-act="refresh" data-id="${a.id}">🔄 刷AT</button>
+              ${canReauth ? `<button type="button" class="acc-act-btn primary" data-acc-act="reauth" data-id="${a.id}">🔑 重登</button>` : ""}
+              ${a.status === "cooling" || a.status === "ineligible" ? `<button type="button" class="acc-act-btn" data-acc-act="reset" data-id="${a.id}">♻ 清状态</button>` : ""}
+            </div>
+            <div class="acc-btn-group">
+              <button type="button" class="acc-act-btn" data-acc-act="edit" data-id="${a.id}">⚙ 配置</button>
+              <button type="button" class="acc-act-btn danger" data-acc-act="delete" data-id="${a.id}">🗑</button>
+            </div>
+          </div>
+        </article>`;
+      })
+      .join("");
+
+    // 2. Render Optional Compact Table View
     tbody.innerHTML = state.accounts
       .map((a) => {
         const checked = state.selectedPoolIds.has(a.id) ? "checked" : "";
-        const errBlock = a.last_error
-          ? `<div class="pool-err-hint" title="${esc(a.last_error)}">${esc(a.last_error_code ? `[${a.last_error_code}] ` : "")}${esc(a.last_error.slice(0, 80))}</div>`
-          : "";
-        const coolLine = a.cooldown_until ? `<div class="muted mono" style="font-size:11px">冷却至 ${fmtTime(a.cooldown_until)}</div>` : "";
+        const est = a.quota_estimate || {};
+        const rec = a.recent_24h || {};
+        const fastOn = Boolean(a.allow_fast_mode);
         const canReauth = a.account_id && (a.status === "reauth_required" || a.status === "ineligible");
         return `<tr>
           <td><input type="checkbox" data-pool-check="${a.id}" ${checked} /></td>
           <td>
             <div style="font-weight:600">${esc(a.label || a.siwc_email || `#${a.id}`)}</div>
-            <div class="muted mono" style="font-size:11.5px">${esc(a.siwc_email || "-")}${a.workspace_name ? ` · ${esc(a.workspace_name)}` : ""}${a.account_id ? ` · 主库#${a.account_id}` : ""}</div>
-            <div class="muted mono" style="font-size:11px">cid: ${esc((a.client_id || "").slice(0, 18))}...</div>
-          </td>
-          <td>${statusBadgeHtml(a.status)}${coolLine}${errBlock}</td>
-          <td>${renderQuotaCell(a)}</td>
-          <td>
-            <div><span class="pool-badge pool-badge-cyan">${esc(a.group_name)}</span></div>
-            <div class="muted mono" style="font-size:11.5px;margin-top:4px">权${a.weight} · 优${a.priority} · 并发 ${a.inflight}/${a.max_concurrency}</div>
-            <div class="muted" style="font-size:11px">${a.use_proxy ? "代理隔离 ON" : "直连 OFF"}</div>
+            <div class="muted mono" style="font-size:11.5px">${esc(a.siwc_email || "-")}${a.workspace_name ? ` · ${esc(a.workspace_name)}` : ""}</div>
           </td>
           <td>
-            <button type="button" class="pool-model-link mono" data-acc-act="models" data-id="${a.id}" title="点击查看完整模型能力矩阵">${a.models_count} 个模型 (${(a.listed_models || []).length} list)</button>
-            <div class="muted mono" style="font-size:11.5px;margin-top:3px">${a.last_probe_model ? `${esc(a.last_probe_model)} · ${a.last_probe_latency_ms || 0}ms` : "未探活"}</div>
-            <div class="muted" style="font-size:11px">${fmtTime(a.last_probe_at)}</div>
+            ${statusBadgeHtml(a.status)}
+            <button type="button" class="fast-pill-btn ${fastOn ? "on" : ""}" style="margin-left:4px" data-acc-act="toggle_fast" data-id="${a.id}" data-fast="${fastOn ? "1" : "0"}">⚡${fastOn ? "ON" : "OFF"}</button>
+          </td>
+          <td>
+            <div class="pool-quota-cell">
+              ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at)}
+              ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at)}
+              <div class="muted" style="font-size:11px">${esc(est.summary_text || "-")}</div>
+            </div>
           </td>
           <td class="mono" style="font-size:12px">
-            <div>${a.total_requests} 次 <span class="muted">(错 ${a.total_errors})</span></div>
-            <div class="muted" style="font-size:11px">${fmtNum(a.total_input_tokens)}/${fmtNum(a.total_output_tokens)} tok</div>
-            <div class="muted" style="font-size:11px">AT: ${fmtTime(a.at_expires_at)}</div>
+            <span class="pool-badge pool-badge-cyan">${esc(a.group_name)}</span>
+            <div class="muted" style="font-size:11px;margin-top:3px">优${a.priority} · 并发${a.inflight}/${a.max_concurrency}</div>
+          </td>
+          <td class="mono" style="font-size:12px">
+            <button type="button" class="pool-model-link" data-acc-act="models" data-id="${a.id}">${a.models_count} 模型</button>
+            <div class="muted" style="font-size:11px">${a.last_probe_model ? `${esc(a.last_probe_model)} ${a.last_probe_latency_ms || 0}ms` : "未探活"}</div>
+          </td>
+          <td class="mono" style="font-size:12px">
+            <div>24h ${rec.requests || 0} / 总 ${a.total_requests}</div>
+            <div class="muted" style="font-size:11px">${fmtNum((a.total_input_tokens || 0) + (a.total_output_tokens || 0))} tok · ${rec.avg_latency_ms || 0}ms</div>
           </td>
           <td class="text-right">
             <div class="pool-row-actions">
               <button type="button" class="btn btn-xs btn-secondary" data-acc-act="probe" data-id="${a.id}">探活</button>
               ${a.account_id ? `<button type="button" class="btn btn-xs btn-ghost" data-acc-act="quota" data-id="${a.id}">额度</button>` : ""}
-              <button type="button" class="btn btn-xs btn-ghost" data-acc-act="refresh" data-id="${a.id}">刷AT</button>
               ${canReauth ? `<button type="button" class="btn btn-xs btn-primary" data-acc-act="reauth" data-id="${a.id}">重登</button>` : ""}
-              ${a.status === "cooling" || a.status === "ineligible" ? `<button type="button" class="btn btn-xs btn-ghost" data-acc-act="reset" data-id="${a.id}">清状态</button>` : ""}
               <button type="button" class="btn btn-xs btn-ghost" data-acc-act="edit" data-id="${a.id}">编辑</button>
               <button type="button" class="btn btn-xs btn-danger" data-acc-act="delete" data-id="${a.id}">删除</button>
             </div>
@@ -402,6 +658,7 @@
         </tr>`;
       })
       .join("");
+
     syncPoolBatchBar();
   }
 
@@ -430,7 +687,6 @@
     const titleStr = `${kindLabel} · ${job.email || `#${job.account_id}`}${job.workspace_name ? ` (${job.workspace_name})` : ""}`;
     const badgeCls = `pool-badge pool-badge-${job.status === "succeeded" ? "ready" : job.status}`;
 
-    // Mini banner on Onboard tab
     card.classList.remove("hidden");
     card.classList.toggle("needs-human", job.status === "needs_human");
     $("browserJobTitle").textContent = titleStr;
@@ -450,7 +706,6 @@
     $("browserJobLogs").scrollTop = $("browserJobLogs").scrollHeight;
     $("btnCancelBrowserJob").disabled = !statusObj.active;
 
-    // Live monitor on Tasks tab
     liveTitle.textContent = titleStr;
     liveBadge.className = badgeCls;
     liveBadge.textContent = job.status;
@@ -577,7 +832,7 @@
             <button type="button" class="btn btn-xs btn-primary" data-el-act="siwc" data-acc-id="${a.id}">🔑 入池</button>
             ${
               a.role === "owner"
-                ? `<button type="button" class="btn btn-xs btn-ghost" data-el-act="both" data-acc-id="${a.id}" data-team-id="${firstTeam ? firstTeam.team_id : ""}" title="先开 OSS 开关，再自动 SIWC 授权并探活入池">🚀 一条龙</button>`
+                ? `<button type="button" class="btn btn-xs btn-ghost" data-el-act="both" data-acc-id="${a.id}" data-team-id="${firstTeam ? firstTeam.team_id : ""}">🚀 一条龙</button>`
                 : ""
             }
           </div>
@@ -642,6 +897,7 @@
       tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">暂未创建网关 API Key，可在上方快速生成。</td></tr>`;
       return;
     }
+    const tierLabel = { auto: "自动 (-fast)", priority: "⚡ 强制Fast", default: "仅标准" };
     tbody.innerHTML = state.keys
       .map((k) => {
         const aliasEntries = Object.entries(k.model_aliases || {});
@@ -657,10 +913,10 @@
             <div class="muted" style="font-size:11px">粘性 TTL ${k.sticky_ttl_seconds}s</div>
           </td>
           <td style="font-size:12px">
-            <div>${k.use_account_proxy ? "账号代理隔离" : "直连"}</div>
-            <div class="muted mono">RPM: ${k.rpm_limit || "不限"}</div>
+            <div><span class="pool-badge ${k.default_service_tier === "priority" ? "pool-badge-fast" : "pool-badge-disabled"}">${esc(tierLabel[k.default_service_tier] || k.default_service_tier)}</span> ${k.expose_fast_models ? `<span class="muted">-fast✅</span>` : ""}</div>
+            <div class="muted mono" style="font-size:11px;margin-top:3px">${k.use_account_proxy ? "代理隔离" : "直连"} · RPM: ${k.rpm_limit || "不限"}</div>
           </td>
-          <td class="mono" style="font-size:11.5px;max-width:220px;word-break:break-all">${esc(aliasText)}</td>
+          <td class="mono" style="font-size:11.5px;max-width:210px;word-break:break-all">${esc(aliasText)}</td>
           <td class="mono" style="font-size:12px">
             <div>${k.total_requests} 次</div>
             <div class="muted">${fmtNum(k.total_input_tokens)} in / ${fmtNum(k.total_output_tokens)} out</div>
@@ -686,15 +942,17 @@
     tbody.innerHTML = state.logs
       .map((l) => {
         const ok = l.status_code >= 200 && l.status_code < 300;
+        const fastBadge = l.service_tier === "priority" ? ` <span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
+        const ttftTxt = l.ttft_ms ? `${l.ttft_ms}ms / ` : "";
         return `<tr>
           <td class="mono" style="font-size:12px">${fmtTime(l.created_at)}</td>
           <td>${esc(l.api_key_name)}</td>
           <td>${esc(l.pool_label)}</td>
-          <td class="mono" style="font-size:12px">${esc(l.endpoint)} · ${esc(l.requested_model || "-")}${l.upstream_model && l.upstream_model !== l.requested_model ? ` → ${esc(l.upstream_model)}` : ""}${l.stream ? " (SSE)" : ""}</td>
+          <td class="mono" style="font-size:12px">${esc(l.endpoint)} · ${esc(l.requested_model || "-")}${l.upstream_model && l.upstream_model !== l.requested_model ? ` → ${esc(l.upstream_model)}` : ""}${fastBadge}</td>
           <td><span class="pool-badge ${ok ? "pool-badge-ready" : "pool-badge-failed"}">${l.status_code}</span>${l.failover_attempts > 1 ? ` <span class="muted mono">×${l.failover_attempts}</span>` : ""}</td>
-          <td class="mono">${l.latency_ms}ms</td>
+          <td class="mono">${ttftTxt}${l.latency_ms}ms</td>
           <td class="mono">${l.input_tokens}/${l.output_tokens}</td>
-          <td class="muted" style="font-size:12px;max-width:240px;word-break:break-word">${esc(l.error_code ? `[${l.error_code}] ${l.error_message || ""}` : "OK")}</td>
+          <td class="muted" style="font-size:12px;max-width:220px;word-break:break-word">${esc(l.error_code ? `[${l.error_code}] ${l.error_message || ""}` : "OK")}</td>
         </tr>`;
       })
       .join("");
@@ -709,7 +967,10 @@
     const params = new URLSearchParams();
     if ($("accSearchInput").value.trim()) params.set("search", $("accSearchInput").value.trim());
     if ($("accGroupFilter").value) params.set("group_name", $("accGroupFilter").value);
-    if ($("accStatusFilter").value) params.set("status", $("accStatusFilter").value);
+    if (state.activeStatusPill) params.set("status", state.activeStatusPill);
+    if ($("accQuotaFilter").value) params.set("quota_filter", $("accQuotaFilter").value);
+    if ($("accFastFilter").value) params.set("fast_mode", $("accFastFilter").value);
+    if ($("accSortSelect").value) params.set("sort_by", $("accSortSelect").value);
     state.accounts = await api(`/api/pool/accounts?${params.toString()}`);
     renderAccounts();
   }
@@ -765,6 +1026,7 @@
     $("editPoolPriority").value = String(a.priority || 100);
     $("editPoolMaxConc").value = String(a.max_concurrency || 3);
     $("editPoolStatus").value = a.status === "disabled" ? "disabled" : "ready";
+    $("editPoolAllowFast").checked = Boolean(a.allow_fast_mode);
     $("editPoolUseProxy").checked = Boolean(a.use_proxy);
     $("editPoolProxyUrl").value = a.proxy_url || "";
     $("editPoolModal").classList.remove("hidden");
@@ -777,9 +1039,11 @@
     $("editKeyModalTitle").textContent = `编辑 API Key #${k.id} (${k.key_prefix})`;
     $("editKeyName").value = k.name || "";
     $("editKeyGroup").value = k.group_name || "";
-    $("editKeyStrategy").value = k.strategy || "least_inflight";
+    $("editKeyStrategy").value = k.strategy || "quota_aware";
+    $("editKeyServiceTier").value = k.default_service_tier || "auto";
     $("editKeySticky").value = String(k.sticky_ttl_seconds ?? 600);
     $("editKeyRpm").value = String(k.rpm_limit ?? 0);
+    $("editKeyExposeFast").checked = Boolean(k.expose_fast_models);
     $("editKeyUseProxy").checked = Boolean(k.use_account_proxy);
     $("editKeyEnabled").checked = Boolean(k.enabled);
     const aliases = k.model_aliases && Object.keys(k.model_aliases).length ? JSON.stringify(k.model_aliases, null, 2) : "";
@@ -868,6 +1132,100 @@
     await Promise.all([loadOverview(), loadAccounts()]);
   }
 
+  async function handleAccountActionClick(ev) {
+    const btn = ev.target.closest("button[data-acc-act]");
+    if (!btn) return;
+    const act = btn.dataset.accAct;
+    const id = Number(btn.dataset.id);
+    if (act === "edit") {
+      openEditModal(id);
+      return;
+    }
+    if (act === "models") {
+      openModelsModal(id);
+      return;
+    }
+    if (act === "toggle_fast") {
+      const nextFast = btn.dataset.fast !== "1";
+      btn.disabled = true;
+      try {
+        await api(`/api/pool/accounts/${id}`, { method: "PATCH", body: JSON.stringify({ allow_fast_mode: nextFast }) });
+        toast(`#${id} Fast 模式已${nextFast ? "开启 ⚡" : "关闭"}`);
+        await Promise.all([loadOverview(), loadAccounts()]);
+      } catch (e) {
+        toast(e.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+    if (act === "reauth") {
+      const acc = state.accounts.find((x) => x.id === id);
+      if (!acc || !acc.account_id) return;
+      try {
+        await enqueueBatchTasks("siwc_auth", [
+          { account_id: acc.account_id, workspace_name: acc.workspace_name, group_name: acc.group_name, label: acc.label },
+        ]);
+        switchTab("tasks");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+      return;
+    }
+    if (act === "delete") {
+      if (!confirm(`确定从 SIWC 号池移除 #${id} 并吊销其 Refresh Token？`)) return;
+      try {
+        await api(`/api/pool/accounts/${id}?revoke=true`, { method: "DELETE" });
+        state.selectedPoolIds.delete(id);
+        toast(`已吊销并移除 #${id}`);
+        await Promise.all([loadOverview(), loadAccounts()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+      return;
+    }
+    btn.disabled = true;
+    try {
+      if (act === "probe") {
+        const r = await api(`/api/pool/accounts/${id}/probe`, { method: "POST", body: JSON.stringify({}) });
+        if (r.ok) {
+          toast(`#${id} 探活通过 ✅ (${r.probe_model}, ${r.latency_ms}ms)`);
+        } else {
+          toast(`#${id} 探活未通过：${r.status} (${r.error_code || r.error})`, "err");
+        }
+      } else if (act === "quota") {
+        const r = await api(`/api/pool/accounts/${id}/sync-quota`, { method: "POST" });
+        if (r.ok) {
+          toast(`#${id} 额度已更新：5h 已用 ${r.primary_used_pct ?? "-"}% / 7d 已用 ${r.secondary_used_pct ?? "-"}%`);
+        } else {
+          toast(`#${id} 无法同步额度：${r.reason || "未知原因"}`, "err");
+        }
+      } else if (act === "refresh") {
+        await api(`/api/pool/accounts/${id}/refresh`, { method: "POST" });
+        toast(`#${id} SIWC AT 已刷新`);
+      } else if (act === "reset") {
+        await api(`/api/pool/accounts/${id}/reset-cooldown`, { method: "POST" });
+        toast(`#${id} 状态已重置为 ready`);
+      }
+      await Promise.all([loadOverview(), loadAccounts()]);
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function handleAccountCheckboxChange(ev) {
+    const box = ev.target.closest("input[data-pool-check]");
+    if (!box) return;
+    const id = Number(box.dataset.poolCheck);
+    if (box.checked) state.selectedPoolIds.add(id);
+    else state.selectedPoolIds.delete(id);
+    const card = box.closest(".acc-card");
+    if (card) card.classList.toggle("selected", box.checked);
+    syncPoolBatchBar();
+  }
+
   async function runPlaygroundStream() {
     const model = $("pgModelInput").value.trim();
     const prompt = $("pgPromptInput").value.trim();
@@ -879,6 +1237,7 @@
       model,
       prompt,
       api_mode: $("pgApiModeSelect").value || "responses",
+      fast_mode: $("pgFastModeCheck").checked,
       system_prompt: $("pgSystemInput").value.trim() || null,
       reasoning_effort: $("pgEffortSelect").value || null,
       group_name: $("pgGroupInput").value.trim(),
@@ -903,7 +1262,8 @@
       $("pgMetaLine").textContent = "正在通过 SIWC 号池请求（非流式）...";
       try {
         const res = await api("/api/pool/playground", { method: "POST", body: JSON.stringify(bodyObj) });
-        $("pgMetaLine").textContent = `命中: #${res.pool_account_id} ${res.pool_label} | ${res.latency_ms}ms | ${res.input_tokens} in / ${res.output_tokens} out | 重试 ${res.failover_attempts} 次`;
+        const tierStr = res.service_tier === "priority" ? "⚡Fast" : "Standard";
+        $("pgMetaLine").textContent = `命中: #${res.pool_account_id} ${res.pool_label} | ${tierStr} | ${res.latency_ms}ms | ${res.input_tokens} in / ${res.output_tokens} out`;
         outBox.textContent = res.reply || "(空响应)";
         await Promise.all([loadOverview(), loadLogs(), loadAccounts()]);
       } catch (e) {
@@ -917,7 +1277,6 @@
       return;
     }
 
-    // Real-time SSE stream
     const ac = new AbortController();
     state.pgAbortController = ac;
     stopBtn.classList.remove("hidden");
@@ -976,7 +1335,8 @@
             continue;
           }
           if (curEvent === "meta") {
-            $("pgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.model} (${ev.api_mode}) | 流式输出中...`;
+            const tierStr = ev.service_tier === "priority" ? "⚡Fast" : "Standard";
+            $("pgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.model} (${tierStr}) | 流式输出中...`;
           } else if (curEvent === "delta") {
             outBox.textContent += ev.text || "";
             outBox.scrollTop = outBox.scrollHeight;
@@ -984,7 +1344,10 @@
             rDetails.classList.remove("hidden");
             rBox.textContent += ev.text || "";
           } else if (curEvent === "done") {
-            $("pgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.latency_ms}ms | ${ev.input_tokens} in / ${ev.output_tokens} out | 重试 ${ev.failover_attempts} 次`;
+            const tierStr = ev.service_tier === "priority" ? "⚡Fast" : "Standard";
+            const ttftStr = ev.ttft_ms ? `TTFT ${ev.ttft_ms}ms · ` : "";
+            const tpsStr = ev.tokens_per_sec ? ` · ${ev.tokens_per_sec} tok/s` : "";
+            $("pgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${tierStr} | ${ttftStr}${ev.latency_ms}ms${tpsStr} | ${ev.input_tokens}/${ev.output_tokens} tok`;
           } else if (curEvent === "error") {
             $("pgMetaLine").textContent = `错误: [${ev.code}] ${ev.message}`;
             toast(ev.message || "流式调用错误", "err");
@@ -1020,20 +1383,71 @@
     $("btnRefreshPoolAll").addEventListener("click", () => refreshAll().then(() => toast("已刷新")).catch((e) => toast(e.message, "err")));
     $("btnCopyBaseUrl").addEventListener("click", () => copyText(`${window.location.origin}/v1`, "网关 Base URL"));
 
-    // Account filters
+    // Health monitor toggle & alert actions
+    $("btnToggleHealthDetails").addEventListener("click", () => {
+      state.healthDetailsOpen = !state.healthDetailsOpen;
+      $("healthDetailsDrawer").classList.toggle("hidden", !state.healthDetailsOpen);
+      $("btnToggleHealthDetails").textContent = state.healthDetailsOpen ? "收起详情 ▴" : "展开详情 ▾";
+    });
+
+    $("healthAlertsStrip").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("button[data-health-act]");
+      if (!btn) return;
+      const act = btn.dataset.healthAct;
+      if (act === "jump_onboard") switchTab("onboard");
+      else if (act === "jump_logs") {
+        switchTab("playground");
+        $("logStatusFilter").value = "error";
+        loadLogs().catch(() => {});
+      } else if (act === "filter_reauth") {
+        switchTab("accounts");
+        setStatusPill("reauth_required");
+      } else if (act === "filter_tight_quota") {
+        switchTab("accounts");
+        setStatusPill("tight_quota");
+      } else if (act === "sync_quota_all") {
+        $("btnSyncQuotaAll").click();
+      } else if (act === "probe_all") {
+        $("btnProbeAllPool").click();
+      } else if (act === "clean_ineligible") {
+        $("btnQuickCleanIneligible").click();
+      }
+    });
+
+    // Status pills & multi-dimensional filters
+    $("accStatusPills").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-status-pill]");
+      if (!btn) return;
+      setStatusPill(btn.dataset.statusPill || "");
+    });
+
     let searchTimer = null;
     $("accSearchInput").addEventListener("input", () => {
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => loadAccounts().catch(() => {}), 220);
+      searchTimer = setTimeout(() => loadAccounts().catch(() => {}), 200);
     });
     $("accGroupFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
-    $("accStatusFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
+    $("accQuotaFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
+    $("accFastFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
+    $("accSortSelect").addEventListener("change", () => loadAccounts().catch(() => {}));
+
+    $("btnResetAccFilters").addEventListener("click", () => {
+      $("accSearchInput").value = "";
+      $("accGroupFilter").value = "";
+      $("accQuotaFilter").value = "";
+      $("accFastFilter").value = "";
+      $("accSortSelect").value = "priority";
+      setStatusPill("");
+    });
+
+    $("btnViewCards").addEventListener("click", () => applyViewMode("cards"));
+    $("btnViewTable").addEventListener("click", () => applyViewMode("table"));
 
     // Bulk toolbar buttons
     $("btnSyncQuotaAll").addEventListener("click", async () => {
       const btn = $("btnSyncQuotaAll");
       btn.disabled = true;
-      btn.textContent = "刷新额度中...";
+      btn.textContent = "刷额度中...";
       try {
         const r = await api("/api/pool/accounts/sync-quota-all", { method: "POST", body: JSON.stringify({}) });
         toast(`批量额度同步完成：成功 ${r.succeeded} / 总计 ${r.total}`);
@@ -1042,7 +1456,7 @@
         toast(e.message, "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "📊 批量刷新额度";
+        btn.textContent = "📊 刷额度";
       }
     });
 
@@ -1058,7 +1472,7 @@
         toast(e.message, "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "🩺 批量真实探活";
+        btn.textContent = "🩺 批量探活";
       }
     });
 
@@ -1071,7 +1485,7 @@
       }
     });
 
-    // Pool multi-select checkboxes
+    // Pool multi-select checkboxes + actions (both Card Grid and Table View)
     $("selectAllPoolAccounts").addEventListener("change", (ev) => {
       if (ev.target.checked) {
         state.accounts.forEach((a) => state.selectedPoolIds.add(a.id));
@@ -1081,19 +1495,17 @@
       renderAccounts();
     });
 
-    $("poolAccountsTbody").addEventListener("change", (ev) => {
-      const box = ev.target.closest("input[data-pool-check]");
-      if (!box) return;
-      const id = Number(box.dataset.poolCheck);
-      if (box.checked) state.selectedPoolIds.add(id);
-      else state.selectedPoolIds.delete(id);
-      syncPoolBatchBar();
-    });
+    $("poolAccountsCards").addEventListener("change", handleAccountCheckboxChange);
+    $("poolAccountsCards").addEventListener("click", handleAccountActionClick);
+    $("poolAccountsTbody").addEventListener("change", handleAccountCheckboxChange);
+    $("poolAccountsTbody").addEventListener("click", handleAccountActionClick);
 
     $("btnBatchSetGroup").addEventListener("click", () => {
       const g = $("batchGroupInput").value.trim() || "default";
       runPoolBatchAction("set_group", { group_name: g }).catch((e) => toast(e.message, "err"));
     });
+    $("btnBatchEnableFast").addEventListener("click", () => runPoolBatchAction("enable_fast").catch((e) => toast(e.message, "err")));
+    $("btnBatchDisableFast").addEventListener("click", () => runPoolBatchAction("disable_fast").catch((e) => toast(e.message, "err")));
     $("btnBatchQuota").addEventListener("click", async () => {
       const ids = Array.from(state.selectedPoolIds);
       if (!ids.length) return;
@@ -1128,76 +1540,6 @@
       renderAccounts();
     });
 
-    // Pool account row actions
-    $("poolAccountsTbody").addEventListener("click", async (ev) => {
-      const btn = ev.target.closest("button[data-acc-act]");
-      if (!btn) return;
-      const act = btn.dataset.accAct;
-      const id = Number(btn.dataset.id);
-      if (act === "edit") {
-        openEditModal(id);
-        return;
-      }
-      if (act === "models") {
-        openModelsModal(id);
-        return;
-      }
-      if (act === "reauth") {
-        const acc = state.accounts.find((x) => x.id === id);
-        if (!acc || !acc.account_id) return;
-        try {
-          await enqueueBatchTasks("siwc_auth", [
-            { account_id: acc.account_id, workspace_name: acc.workspace_name, group_name: acc.group_name, label: acc.label },
-          ]);
-          switchTab("tasks");
-        } catch (e) {
-          toast(e.message, "err");
-        }
-        return;
-      }
-      if (act === "delete") {
-        if (!confirm(`确定从 SIWC 号池移除 #${id} 并吊销其 Refresh Token？`)) return;
-        try {
-          await api(`/api/pool/accounts/${id}?revoke=true`, { method: "DELETE" });
-          state.selectedPoolIds.delete(id);
-          toast(`已吊销并移除 #${id}`);
-          await Promise.all([loadOverview(), loadAccounts()]);
-        } catch (e) {
-          toast(e.message, "err");
-        }
-        return;
-      }
-      btn.disabled = true;
-      try {
-        if (act === "probe") {
-          const r = await api(`/api/pool/accounts/${id}/probe`, { method: "POST", body: JSON.stringify({}) });
-          if (r.ok) {
-            toast(`#${id} 探活通过 ✅ (${r.probe_model}, ${r.latency_ms}ms)`);
-          } else {
-            toast(`#${id} 探活未通过：${r.status} (${r.error_code || r.error})`, "err");
-          }
-        } else if (act === "quota") {
-          const r = await api(`/api/pool/accounts/${id}/sync-quota`, { method: "POST" });
-          if (r.ok) {
-            toast(`#${id} 额度已更新：5h 已用 ${r.primary_used_pct ?? "-"}% / 7d 已用 ${r.secondary_used_pct ?? "-"}%`);
-          } else {
-            toast(`#${id} 无法同步额度：${r.reason || "未知原因"}`, "err");
-          }
-        } else if (act === "refresh") {
-          await api(`/api/pool/accounts/${id}/refresh`, { method: "POST" });
-          toast(`#${id} SIWC AT 已刷新`);
-        } else if (act === "reset") {
-          await api(`/api/pool/accounts/${id}/reset-cooldown`, { method: "POST" });
-          toast(`#${id} 状态已重置为 ready`);
-        }
-        await Promise.all([loadOverview(), loadAccounts()]);
-      } catch (e) {
-        toast(e.message, "err");
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
     // Edit Pool Modal
     const closeEdit = () => $("editPoolModal").classList.add("hidden");
     $("btnCloseEditModal").addEventListener("click", closeEdit);
@@ -1215,6 +1557,7 @@
             priority: Number($("editPoolPriority").value || 100),
             max_concurrency: Number($("editPoolMaxConc").value || 3),
             status: $("editPoolStatus").value,
+            allow_fast_mode: $("editPoolAllowFast").checked,
             use_proxy: $("editPoolUseProxy").checked,
             proxy_url: $("editPoolProxyUrl").value.trim(),
           }),
@@ -1251,6 +1594,8 @@
             name: $("editKeyName").value.trim(),
             group_name: $("editKeyGroup").value.trim(),
             strategy: $("editKeyStrategy").value,
+            default_service_tier: $("editKeyServiceTier").value,
+            expose_fast_models: $("editKeyExposeFast").checked,
             sticky_ttl_seconds: Number($("editKeySticky").value || 0),
             rpm_limit: Number($("editKeyRpm").value || 0),
             use_account_proxy: $("editKeyUseProxy").checked,
@@ -1498,6 +1843,8 @@
             name: $("keyNameInput").value.trim(),
             group_name: $("keyGroupInput").value.trim(),
             strategy: $("keyStrategySelect").value,
+            default_service_tier: $("keyServiceTierSelect").value,
+            expose_fast_models: $("keyExposeFastCheck").checked,
             sticky_ttl_seconds: Number($("keyStickyInput").value || 600),
             rpm_limit: Number($("keyRpmInput").value || 0),
             use_account_proxy: $("keyUseProxyCheck").checked,
@@ -1558,6 +1905,7 @@
       const btn = ev.target.closest("button[data-use-model]");
       if (!btn) return;
       $("pgModelInput").value = btn.dataset.useModel;
+      $("pgFastModeCheck").checked = btn.dataset.isFast === "1";
       toast(`已填入测试模型：${btn.dataset.useModel}`);
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
@@ -1592,6 +1940,7 @@
   }
 
   async function init() {
+    applyViewMode(state.viewMode);
     bindEvents();
     try {
       const v = await fetch("/api/version").then((r) => (r.ok ? r.json() : null));
