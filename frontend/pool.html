@@ -609,13 +609,31 @@
               </div>
 
               <div class="pool-form-grid" style="margin-top:12px">
-                <label class="field">
+                <div class="field">
                   <span>测试模型</span>
-                  <select id="pgModelSelect">
-                    <option value="">加载模型列表中...</option>
-                  </select>
-                  <input type="text" id="pgModelInput" class="pg-model-custom-input hidden" placeholder="输入自定义模型 ID，如 gpt-6.2-sol" />
-                </label>
+                  <div class="model-picker" id="pgModelPicker">
+                    <input type="hidden" id="pgModelInput" value="" />
+                    <button type="button" class="model-picker-trigger" id="pgModelTrigger" aria-haspopup="listbox" aria-expanded="false">
+                      <span class="model-picker-val mono" id="pgModelTriggerVal">加载模型中...</span>
+                      <span class="model-picker-right">
+                        <span class="model-picker-badges" id="pgModelTriggerBadges"></span>
+                        <span class="model-picker-caret">▾</span>
+                      </span>
+                    </button>
+                    <div class="model-picker-menu hidden" id="pgModelMenu" role="listbox">
+                      <div class="model-picker-head">
+                        <input type="text" class="model-picker-search" id="pgModelSearch" placeholder="搜索模型或输入自定义 ID..." autocomplete="off" />
+                        <div class="model-picker-tabs" id="pgModelTabs">
+                          <button type="button" class="mp-tab active" data-mp-filter="all">全部</button>
+                          <button type="button" class="mp-tab" data-mp-filter="std">标准</button>
+                          <button type="button" class="mp-tab" data-mp-filter="fast">⚡ Fast</button>
+                          <button type="button" class="mp-tab" data-mp-filter="hide">隐藏</button>
+                        </div>
+                      </div>
+                      <div class="model-picker-list" id="pgModelListBox"></div>
+                    </div>
+                  </div>
+                </div>
                 <label class="field">
                   <span>推理档位</span>
                   <select id="pgEffortSelect">

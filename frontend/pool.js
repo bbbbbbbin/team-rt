@@ -1212,70 +1212,136 @@
     return `${topLine}${speedLine}`;
   }
 
-  function getSelectedPgModel() {
-    const sel = $("pgModelSelect");
-    if (!sel || sel.value === "__custom__") return ($("pgModelInput").value || "").trim();
-    return (sel.value || "").trim();
+  function sortModelsNewestFirst(models) {
+    const score = (m) => {
+      const id = String(m.id || "").toLowerCase();
+      const ver = id.match(/(\d+(?:\.\d+)?)/);
+      const vNum = ver ? parseFloat(ver[1]) : 0;
+      const visBoost = m.visibility === "list" ? 1000 : 0;
+      const fastPenalty = m.is_fast ? -100 : 0;
+      return visBoost + fastPenalty + vNum * 10;
+    };
+    return [...models].sort((a, b) => {
+      const diff = score(b) - score(a);
+      if (Math.abs(diff) > 0.001) return diff;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
   }
 
-  function setSelectedPgModel(modelId) {
-    const sel = $("pgModelSelect");
-    const inp = $("pgModelInput");
+  function getSelectedPgModel() {
+    return ($("pgModelInput").value || "").trim();
+  }
+
+  function updatePgModelTriggerUI() {
+    const val = getSelectedPgModel();
+    const m = (state.pgModels || []).find((x) => x.id === val);
+    $("pgModelTriggerVal").textContent = val || "选择或输入测试模型...";
+    const badges = [];
+    if (m && m.is_fast) badges.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
+    else if (val.toLowerCase().endsWith("-fast")) badges.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
+    if (m && m.context_window) badges.push(`<span class="mp-pill mp-pill-ctx mono">${esc(fmtCtx(m.context_window))}</span>`);
+    $("pgModelTriggerBadges").innerHTML = badges.join("");
+  }
+
+  function setSelectedPgModel(modelId, syncFast = false) {
     const target = (modelId || "").trim();
-    if (!sel) {
-      inp.value = target;
-      return;
+    $("pgModelInput").value = target;
+    updatePgModelTriggerUI();
+    if (syncFast && target) {
+      const m = (state.pgModels || []).find((x) => x.id === target);
+      $("pgFastModeCheck").checked = Boolean((m && m.is_fast) || target.toLowerCase().endsWith("-fast"));
     }
-    const exists = Array.from(sel.options).some((o) => o.value === target);
-    if (exists) {
-      sel.value = target;
-      inp.classList.add("hidden");
-    } else {
-      sel.value = "__custom__";
-      inp.value = target;
-      inp.classList.remove("hidden");
+  }
+
+  function closePgModelPicker() {
+    $("pgModelPicker").classList.remove("open");
+    $("pgModelMenu").classList.add("hidden");
+    $("pgModelTrigger").setAttribute("aria-expanded", "false");
+  }
+
+  function openPgModelPicker() {
+    $("pgModelPicker").classList.add("open");
+    $("pgModelMenu").classList.remove("hidden");
+    $("pgModelTrigger").setAttribute("aria-expanded", "true");
+    $("pgModelSearch").value = "";
+    renderPgModelPickerList();
+    setTimeout(() => $("pgModelSearch").focus(), 20);
+  }
+
+  function renderPgModelPickerList() {
+    const host = $("pgModelListBox");
+    if (!host) return;
+    const all = state.pgModels || [];
+    const curVal = getSelectedPgModel();
+    const filter = state.pgModelFilter || "all";
+    const kw = ($("pgModelSearch").value || "").trim();
+    const kwL = kw.toLowerCase();
+
+    const filtered = all.filter((m) => {
+      if (filter === "std" && (m.is_fast || m.visibility !== "list")) return false;
+      if (filter === "fast" && !m.is_fast) return false;
+      if (filter === "hide" && (m.visibility === "list" || m.is_fast)) return false;
+      if (kwL) {
+        const hay = `${m.id} ${m.display_name || ""}`.toLowerCase();
+        if (!hay.includes(kwL)) return false;
+      }
+      return true;
+    });
+
+    const mkItem = (m) => {
+      const active = m.id === curVal;
+      const pills = [];
+      if (m.is_fast) pills.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
+      if (m.visibility !== "list") pills.push(`<span class="mp-pill mp-pill-hide">隐藏</span>`);
+      if (m.context_window) pills.push(`<span class="mp-pill mp-pill-ctx mono">${esc(fmtCtx(m.context_window))}</span>`);
+      if (active) pills.push(`<span class="mp-check">✓</span>`);
+      return `<button type="button" class="mp-item ${active ? "active" : ""}" data-mp-pick="${esc(m.id)}" role="option" aria-selected="${active ? "true" : "false"}">
+        <span class="mp-item-slug mono">${esc(m.id)}</span>
+        <span class="mp-item-meta">${pills.join("")}</span>
+      </button>`;
+    };
+
+    const htmlParts = [];
+    if (filter === "all" && !kwL) {
+      const std = filtered.filter((m) => m.visibility === "list" && !m.is_fast);
+      const fast = filtered.filter((m) => m.is_fast);
+      const hide = filtered.filter((m) => m.visibility !== "list" && !m.is_fast);
+      if (std.length) {
+        htmlParts.push(`<div class="mp-group-label">标准模型 (${std.length})</div>`);
+        htmlParts.push(std.map(mkItem).join(""));
+      }
+      if (fast.length) {
+        htmlParts.push(`<div class="mp-group-label">⚡ Fast 加速模型 (${fast.length})</div>`);
+        htmlParts.push(fast.map(mkItem).join(""));
+      }
+      if (hide.length) {
+        htmlParts.push(`<div class="mp-group-label">隐藏 / 其他模型 (${hide.length})</div>`);
+        htmlParts.push(hide.map(mkItem).join(""));
+      }
+    } else if (filtered.length) {
+      htmlParts.push(filtered.map(mkItem).join(""));
     }
+
+    if (kw && !all.some((m) => m.id.toLowerCase() === kwL)) {
+      htmlParts.push(`<button type="button" class="mp-item mp-custom-item" data-mp-pick="${esc(kw)}">
+        <span class="mp-item-slug mono">+ 使用自定义模型：${esc(kw)}</span>
+        <span class="mp-item-meta"><span class="mp-pill mp-pill-ctx">Enter</span></span>
+      </button>`);
+    }
+
+    host.innerHTML = htmlParts.length ? htmlParts.join("") : `<div class="mp-empty">暂无匹配模型，可直接输入任意模型 ID</div>`;
   }
 
   function populatePgModelSelect(models) {
-    const sel = $("pgModelSelect");
-    const inp = $("pgModelInput");
-    if (!sel) return;
-    const prevVal = sel.value === "__custom__" ? "__custom__" : sel.value;
-    const std = models.filter((m) => m.visibility === "list" && !m.is_fast);
-    const fast = models.filter((m) => m.is_fast);
-    const other = models.filter((m) => m.visibility !== "list" && !m.is_fast);
-
-    const mkOpt = (m) => {
-      const label = m.display_name && m.display_name !== m.id ? `${m.id} (${m.display_name})` : m.id;
-      return `<option value="${esc(m.id)}">${esc(label)}</option>`;
-    };
-    const parts = [];
-    if (std.length) parts.push(`<optgroup label="标准模型 (${std.length})">${std.map(mkOpt).join("")}</optgroup>`);
-    if (fast.length) parts.push(`<optgroup label="⚡ Fast 加速模型 (${fast.length})">${fast.map(mkOpt).join("")}</optgroup>`);
-    if (other.length) parts.push(`<optgroup label="其他 / 隐藏模型 (${other.length})">${other.map(mkOpt).join("")}</optgroup>`);
-    parts.push(`<option value="__custom__">✏ 自定义输入模型 ID...</option>`);
-    sel.innerHTML = parts.join("");
-
-    if (!models.length) {
-      sel.value = "__custom__";
-      inp.classList.remove("hidden");
-      return;
+    state.pgModels = sortModelsNewestFirst(models || []);
+    const cur = getSelectedPgModel();
+    if (!cur && state.pgModels.length) {
+      const firstStd = state.pgModels.find((m) => m.visibility === "list" && !m.is_fast) || state.pgModels[0];
+      if (firstStd) $("pgModelInput").value = firstStd.id;
     }
-    if (prevVal === "__custom__") {
-      sel.value = "__custom__";
-      inp.classList.remove("hidden");
-      return;
-    }
-    if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
-      sel.value = prevVal;
-      inp.classList.add("hidden");
-      return;
-    }
-    const defId = (std[0] && std[0].id) || (models[0] && models[0].id) || "";
-    if (defId) {
-      sel.value = defId;
-      inp.classList.add("hidden");
+    updatePgModelTriggerUI();
+    if (!$("pgModelMenu").classList.contains("hidden")) {
+      renderPgModelPickerList();
     }
   }
 
@@ -2971,14 +3037,41 @@
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     });
 
-    $("pgModelSelect").addEventListener("change", () => {
-      const val = $("pgModelSelect").value;
-      const isCustom = val === "__custom__";
-      $("pgModelInput").classList.toggle("hidden", !isCustom);
-      if (isCustom) {
-        $("pgModelInput").focus();
-      } else {
-        $("pgFastModeCheck").checked = val.endsWith("-fast");
+    // Custom dark searchable Model Picker
+    $("pgModelTrigger").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if ($("pgModelMenu").classList.contains("hidden")) openPgModelPicker();
+      else closePgModelPicker();
+    });
+    $("pgModelSearch").addEventListener("input", () => renderPgModelPickerList());
+    $("pgModelSearch").addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        closePgModelPicker();
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        const first = $("pgModelListBox").querySelector("button[data-mp-pick]");
+        if (first) {
+          setSelectedPgModel(first.dataset.mpPick, true);
+          closePgModelPicker();
+        }
+      }
+    });
+    $("pgModelTabs").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-mp-filter]");
+      if (!btn) return;
+      state.pgModelFilter = btn.dataset.mpFilter || "all";
+      $("pgModelTabs").querySelectorAll(".mp-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      renderPgModelPickerList();
+    });
+    $("pgModelListBox").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-mp-pick]");
+      if (!btn) return;
+      setSelectedPgModel(btn.dataset.mpPick, true);
+      closePgModelPicker();
+    });
+    document.addEventListener("click", (ev) => {
+      if (!$("pgModelMenu").classList.contains("hidden") && !$("pgModelPicker").contains(ev.target)) {
+        closePgModelPicker();
       }
     });
 

@@ -175,13 +175,30 @@
             </div>
 
             <div class="pool-form-grid" style="margin-top:12px">
-              <label class="field">
+              <div class="field">
                 <span>测试模型</span>
-                <select id="shPgModelSelect">
-                  <option value="">加载允许的模型中...</option>
-                </select>
-                <input type="text" id="shPgModelInput" class="pg-model-custom-input hidden" placeholder="输入允许的模型 ID" />
-              </label>
+                <div class="model-picker" id="shPgModelPicker">
+                  <input type="hidden" id="shPgModelInput" value="" />
+                  <button type="button" class="model-picker-trigger" id="shPgModelTrigger" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="model-picker-val mono" id="shPgModelTriggerVal">加载允许的模型中...</span>
+                    <span class="model-picker-right">
+                      <span class="model-picker-badges" id="shPgModelTriggerBadges"></span>
+                      <span class="model-picker-caret">▾</span>
+                    </span>
+                  </button>
+                  <div class="model-picker-menu hidden" id="shPgModelMenu" role="listbox">
+                    <div class="model-picker-head">
+                      <input type="text" class="model-picker-search" id="shPgModelSearch" placeholder="搜索允许的模型或输入 ID..." autocomplete="off" />
+                      <div class="model-picker-tabs" id="shPgModelTabs">
+                        <button type="button" class="mp-tab active" data-mp-filter="all">全部</button>
+                        <button type="button" class="mp-tab" data-mp-filter="std">标准</button>
+                        <button type="button" class="mp-tab" data-mp-filter="fast">⚡ Fast</button>
+                      </div>
+                    </div>
+                    <div class="model-picker-list" id="shPgModelListBox"></div>
+                  </div>
+                </div>
+              </div>
               <label class="field">
                 <span>推理档位</span>
                 <select id="shPgEffortSelect">
