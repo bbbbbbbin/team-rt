@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import get_settings
 from backend.database import init_db
-from backend.routers import accounts, auth, exports, gateway, login_tasks, novnc_proxy, pool, profiles, settings, teams
+from backend.routers import accounts, auth, exports, gateway, login_tasks, novnc_proxy, pool, profiles, settings, share, teams
 from backend.services.login_worker import login_queue
 from backend.services.profile_service import profile_browser_manager
 from backend.services.scheduler import refresh_scheduler
@@ -85,6 +85,7 @@ def create_app() -> FastAPI:
     app.include_router(settings.router)
     app.include_router(novnc_proxy.router)
     app.include_router(pool.router)
+    app.include_router(share.router)
     app.include_router(gateway.router)
 
     if FRONTEND_DIR.exists():
@@ -103,6 +104,13 @@ def create_app() -> FastAPI:
             build = get_build_info()["build"]
             html = (FRONTEND_DIR / "pool.html").read_text(encoding="utf-8")
             html = re.sub(r"(/static/(?:styles\.css|pool\.css|pool\.js))\?v=[^\"']+", rf"\1?v={build}", html)
+            return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
+        @app.get("/share", include_in_schema=False)
+        def serve_share() -> HTMLResponse:
+            build = get_build_info()["build"]
+            html = (FRONTEND_DIR / "share.html").read_text(encoding="utf-8")
+            html = re.sub(r"(/static/(?:styles\.css|pool\.css|share\.css|share\.js))\?v=[^\"']+", rf"\1?v={build}", html)
             return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
     return app

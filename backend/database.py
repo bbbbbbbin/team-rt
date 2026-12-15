@@ -194,6 +194,9 @@ def _ensure_schema_compat() -> None:
                 ("quota_synced_at", "DATETIME"),
                 ("upstream_ratelimit_json", "TEXT"),
                 ("allow_fast_mode", "BOOLEAN NOT NULL DEFAULT 1"),
+                ("assigned_grant_id", "INTEGER"),
+                ("total_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_cost_usd_micros", "INTEGER NOT NULL DEFAULT 0"),
             )
             if col not in spa_cols
         ]
@@ -209,6 +212,14 @@ def _ensure_schema_compat() -> None:
             for col, sql_def in (
                 ("default_service_tier", "VARCHAR(16) NOT NULL DEFAULT 'auto'"),
                 ("expose_fast_models", "BOOLEAN NOT NULL DEFAULT 1"),
+                ("grant_id", "INTEGER"),
+                ("allowed_models_json", "TEXT"),
+                ("tpm_limit", "INTEGER NOT NULL DEFAULT 0"),
+                ("daily_token_limit", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_token_limit", "INTEGER NOT NULL DEFAULT 0"),
+                ("expires_at", "DATETIME"),
+                ("total_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_cost_usd_micros", "INTEGER NOT NULL DEFAULT 0"),
             )
             if col not in gk_cols
         ]
@@ -224,6 +235,8 @@ def _ensure_schema_compat() -> None:
             for col, sql_def in (
                 ("service_tier", "VARCHAR(16)"),
                 ("ttft_ms", "INTEGER"),
+                ("cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("est_cost_usd_micros", "INTEGER NOT NULL DEFAULT 0"),
             )
             if col not in grl_cols
         ]

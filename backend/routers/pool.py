@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+import base64
+import csv
+from datetime import datetime, timedelta, timezone
+import hashlib
+import io
 import json
 import secrets
 import time
 from typing import Any
 
+from cryptography.fernet import Fernet, InvalidToken
+from curl_cffi import requests as curl_requests
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -15,7 +21,17 @@ from sqlalchemy.orm import Session
 
 from backend.crypto import dt_to_iso, get_crypto, utcnow
 from backend.database import SessionLocal, get_db
-from backend.models import Account, GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcTask, Team, TeamMember
+from backend.models import (
+    Account,
+    BrowserProfile,
+    GatewayApiKey,
+    GatewayRequestLog,
+    SiwcPoolAccount,
+    SiwcShareGrant,
+    SiwcTask,
+    Team,
+    TeamMember,
+)
 from backend.routers.auth import require_admin
 from backend.services.gateway_service import (
     VALID_GATEWAY_STRATEGIES,
@@ -26,14 +42,24 @@ from backend.services.gateway_service import (
     compute_account_quota_estimation,
     compute_pool_health_report,
     consume_responses_stream_to_object,
+    extract_usage_tokens,
     generate_gateway_api_key,
+    generate_share_grant_token,
+    get_pool_policy,
     open_gateway_responses_stream,
+    parse_allowed_models,
     parse_model_aliases,
     record_gateway_outcome,
     resolve_model_and_service_tier,
+    save_pool_policy,
     scheduler_state,
 )
-from backend.services.settings_service import get_runtime_settings, open_runtime_proxy, write_log
+from backend.services.settings_service import (
+    get_runtime_settings,
+    normalize_proxy_for_curl,
+    open_runtime_proxy,
+    write_log,
+)
 from backend.services.siwc_service import (
     SIWC_DEFAULT_AGENT_NAME,
     SiwcUpstreamError,
@@ -148,13 +174,18 @@ class SiwcTaskEnqueueRequest(BaseModel):
 class GatewayKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     group_name: str = ""
-    strategy: str = "least_inflight"
+    strategy: str = "quota_aware"
     sticky_ttl_seconds: int = Field(default=600, ge=0, le=86400)
     use_account_proxy: bool = True
     default_service_tier: str = "auto"  # auto | priority | default
     expose_fast_models: bool = True
     model_aliases: dict[str, str] = Field(default_factory=dict)
+    allowed_models: list[str] = Field(default_factory=list)
     rpm_limit: int = Field(default=0, ge=0, le=10000)
+    tpm_limit: int = Field(default=0, ge=0, le=100000000)
+    daily_token_limit: int = Field(default=0, ge=0, le=1000000000)
+    total_token_limit: int = Field(default=0, ge=0, le=2000000000)
+    expires_at: str | None = None
 
 
 class GatewayKeyUpdateRequest(BaseModel):
@@ -166,8 +197,92 @@ class GatewayKeyUpdateRequest(BaseModel):
     default_service_tier: str | None = None
     expose_fast_models: bool | None = None
     model_aliases: dict[str, str] | None = None
+    allowed_models: list[str] | None = None
     rpm_limit: int | None = Field(default=None, ge=0, le=10000)
+    tpm_limit: int | None = Field(default=None, ge=0, le=100000000)
+    daily_token_limit: int | None = Field(default=None, ge=0, le=1000000000)
+    total_token_limit: int | None = Field(default=None, ge=0, le=2000000000)
+    expires_at: str | None = None
     enabled: bool | None = None
+
+
+class PoolPolicyUpdateRequest(BaseModel):
+    soft_quota_limit_pct: int | None = Field(default=None, ge=50, le=100)
+    circuit_breaker_threshold: int | None = Field(default=None, ge=1, le=20)
+    circuit_breaker_cooldown_minutes: int | None = Field(default=None, ge=1, le=180)
+    log_retention_days: int | None = Field(default=None, ge=1, le=90)
+    window_5h_usd: float | None = Field(default=None, ge=0.1, le=1000.0)
+    window_7d_usd: float | None = Field(default=None, ge=0.5, le=10000.0)
+    price_input_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
+    price_cached_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
+    price_output_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
+    fast_cost_multiplier: float | None = Field(default=None, ge=1.0, le=10.0)
+
+
+class PoolBackupExportRequest(BaseModel):
+    passphrase: str | None = None
+
+
+class PoolBackupImportRequest(BaseModel):
+    encrypted_blob: str
+    passphrase: str | None = None
+    overwrite_existing: bool = False
+    restore_policy: bool = True
+
+
+class ShareGrantCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    pool_account_ids: list[int] = Field(default_factory=list)
+    expires_at: str | None = None
+    notes: str | None = None
+    locked_strategy: str = "quota_aware"
+    locked_service_tier: str = "auto"
+    locked_expose_fast_models: bool = True
+    locked_use_account_proxy: bool = True
+    locked_rpm_limit: int = Field(default=0, ge=0, le=10000)
+    locked_tpm_limit: int = Field(default=0, ge=0, le=100000000)
+    locked_daily_token_limit: int = Field(default=0, ge=0, le=1000000000)
+    locked_total_token_limit: int = Field(default=0, ge=0, le=2000000000)
+    locked_allowed_models: list[str] = Field(default_factory=list)
+    max_api_keys: int = Field(default=3, ge=1, le=20)
+
+
+class ShareGrantUpdateRequest(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    pool_account_ids: list[int] | None = None
+    expires_at: str | None = None
+    notes: str | None = None
+    locked_strategy: str | None = None
+    locked_service_tier: str | None = None
+    locked_expose_fast_models: bool | None = None
+    locked_use_account_proxy: bool | None = None
+    locked_rpm_limit: int | None = Field(default=None, ge=0, le=10000)
+    locked_tpm_limit: int | None = Field(default=None, ge=0, le=100000000)
+    locked_daily_token_limit: int | None = Field(default=None, ge=0, le=1000000000)
+    locked_total_token_limit: int | None = Field(default=None, ge=0, le=2000000000)
+    locked_allowed_models: list[str] | None = None
+    max_api_keys: int | None = Field(default=None, ge=1, le=20)
+
+
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无效的时间格式: {s}") from exc
+
+
+def _derive_backup_fernet(passphrase: str | None) -> Fernet:
+    if passphrase and passphrase.strip():
+        digest = hashlib.sha256(f"team-rt-pool-backup:{passphrase.strip()}".encode("utf-8")).digest()
+        return Fernet(base64.urlsafe_b64encode(digest))
+    return get_crypto()._fernet  # type: ignore[attr-defined]
 
 
 class PlaygroundRequest(BaseModel):
@@ -191,6 +306,8 @@ def _serialize_pool_account(
     *,
     recent_stats: dict[str, Any] | None = None,
     pool_avg_pct_per_req: float = 0.0,
+    policy: dict[str, Any] | None = None,
+    grant_names: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     models = parse_cached_models(acc)
     listed_models = [m["slug"] for m in models if m.get("visibility") == "list"]
@@ -204,12 +321,18 @@ def _serialize_pool_account(
         except Exception:
             pass
     rec = recent_stats or {}
-    q_est = compute_account_quota_estimation(acc, rec, pool_avg_pct_per_req=pool_avg_pct_per_req)
+    q_est = compute_account_quota_estimation(acc, rec, pool_avg_pct_per_req=pool_avg_pct_per_req, policy=policy)
     tot_all = (acc.total_requests or 0) + (acc.total_errors or 0)
     sr_total = round((acc.total_requests or 0) * 100.0 / tot_all, 1) if tot_all else 100.0
+    tot_in = acc.total_input_tokens or 0
+    tot_cached = getattr(acc, "total_cached_tokens", 0) or 0
+    cache_hr_total = round(tot_cached * 100.0 / tot_in, 1) if tot_in > 0 else 0.0
+    gid = getattr(acc, "assigned_grant_id", None)
     return {
         "id": acc.id,
         "account_id": acc.account_id,
+        "assigned_grant_id": gid,
+        "assigned_grant_name": (grant_names or {}).get(gid) if gid is not None else None,
         "label": acc.label,
         "siwc_email": acc.siwc_email,
         "workspace_name": acc.workspace_name,
@@ -254,14 +377,20 @@ def _serialize_pool_account(
         "total_requests": acc.total_requests,
         "total_errors": acc.total_errors,
         "success_rate_total": sr_total,
-        "total_input_tokens": acc.total_input_tokens,
+        "total_input_tokens": tot_in,
+        "total_cached_tokens": tot_cached,
+        "cache_hit_rate_total": cache_hr_total,
         "total_output_tokens": acc.total_output_tokens,
+        "total_cost_usd": round((getattr(acc, "total_cost_usd_micros", 0) or 0) / 1_000_000.0, 4),
         "recent_24h": {
             "requests": int(rec.get("req_24h") or 0),
             "ok": int(rec.get("ok_24h") or 0),
             "errors": int(rec.get("err_24h") or 0),
             "fast_requests": int(rec.get("fast_req_24h") or 0),
             "tokens": int(rec.get("tok_24h") or 0),
+            "cached_tokens": int(rec.get("cached_24h") or 0),
+            "cache_hit_rate": rec.get("cache_hit_rate_24h"),
+            "est_cost_usd": rec.get("est_cost_usd_24h", 0.0),
             "success_rate": rec.get("success_rate_24h"),
             "avg_latency_ms": rec.get("avg_latency_24h"),
             "avg_ttft_ms": rec.get("avg_ttft_24h"),
@@ -302,9 +431,14 @@ def _serialize_siwc_task(task: SiwcTask, email_map: dict[int, str] | None = None
     }
 
 
-def _serialize_gateway_key(gk: GatewayApiKey) -> dict[str, Any]:
+def _serialize_gateway_key(gk: GatewayApiKey, grant_names: dict[int, str] | None = None) -> dict[str, Any]:
+    gid = getattr(gk, "grant_id", None)
+    tot_in = gk.total_input_tokens or 0
+    tot_cached = getattr(gk, "total_cached_tokens", 0) or 0
     return {
         "id": gk.id,
+        "grant_id": gid,
+        "grant_name": (grant_names or {}).get(gid) if gid is not None else None,
         "name": gk.name,
         "key_prefix": gk.key_prefix,
         "group_name": gk.group_name,
@@ -314,11 +448,19 @@ def _serialize_gateway_key(gk: GatewayApiKey) -> dict[str, Any]:
         "default_service_tier": getattr(gk, "default_service_tier", "auto") or "auto",
         "expose_fast_models": bool(getattr(gk, "expose_fast_models", True)),
         "model_aliases": parse_model_aliases(gk.model_aliases_json),
+        "allowed_models": parse_allowed_models(getattr(gk, "allowed_models_json", None)),
         "rpm_limit": gk.rpm_limit,
+        "tpm_limit": getattr(gk, "tpm_limit", 0) or 0,
+        "daily_token_limit": getattr(gk, "daily_token_limit", 0) or 0,
+        "total_token_limit": getattr(gk, "total_token_limit", 0) or 0,
+        "expires_at": dt_to_iso(getattr(gk, "expires_at", None)),
         "enabled": bool(gk.enabled),
         "total_requests": gk.total_requests,
-        "total_input_tokens": gk.total_input_tokens,
+        "total_input_tokens": tot_in,
+        "total_cached_tokens": tot_cached,
+        "cache_hit_rate": round(tot_cached * 100.0 / tot_in, 1) if tot_in > 0 else 0.0,
         "total_output_tokens": gk.total_output_tokens,
+        "total_cost_usd": round((getattr(gk, "total_cost_usd_micros", 0) or 0) / 1_000_000.0, 4),
         "last_used_at": dt_to_iso(gk.last_used_at),
         "created_at": dt_to_iso(gk.created_at),
         "updated_at": dt_to_iso(gk.updated_at),
@@ -352,7 +494,7 @@ def pool_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 
     keys_total = db.query(func.count(GatewayApiKey.id)).scalar() or 0
     keys_enabled = db.query(func.count(GatewayApiKey.id)).filter(GatewayApiKey.enabled.is_(True)).scalar() or 0
-    models = aggregate_pool_models(db)
+    models = aggregate_pool_models(db, include_all_scopes=True)
 
     # Quota summary across synced active accounts
     prim_vals = [r.quota_primary_used_pct for r in rows if r.quota_primary_used_pct is not None and r.status in {"ready", "cooling"}]
@@ -405,12 +547,28 @@ def pool_health_monitor(db: Session = Depends(get_db)) -> dict[str, Any]:
     return compute_pool_health_report(db)
 
 
+@router.get("/policy")
+def get_pool_policy_endpoint(db: Session = Depends(get_db)) -> dict[str, Any]:
+    return get_pool_policy(db)
+
+
+@router.put("/policy")
+def update_pool_policy_endpoint(
+    payload: PoolPolicyUpdateRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    updated = save_pool_policy(db, payload.model_dump(exclude_none=True))
+    write_log(db, "system", f"更新 SIWC 号池策略: soft_limit={updated['soft_quota_limit_pct']}%, 5h=${updated['window_5h_usd']}, 7d=${updated['window_7d_usd']}")
+    return updated
+
+
 @router.get("/accounts")
 def list_pool_accounts(
     group_name: str = Query(default=""),
     status: str = Query(default=""),
     quota_filter: str = Query(default=""),
     fast_mode: str = Query(default=""),
+    scope: str = Query(default=""),  # "" | public | shared
     search: str = Query(default=""),
     sort_by: str = Query(default="priority"),
     db: Session = Depends(get_db),
@@ -419,11 +577,24 @@ def list_pool_accounts(
     q = db.query(SiwcPoolAccount)
     if group_name.strip():
         q = q.filter(SiwcPoolAccount.group_name == group_name.strip())
+    sc = scope.strip().lower()
+    if sc == "public":
+        q = q.filter(SiwcPoolAccount.assigned_grant_id.is_(None))
+    elif sc == "shared":
+        q = q.filter(SiwcPoolAccount.assigned_grant_id.isnot(None))
     rows = q.order_by(SiwcPoolAccount.priority.asc(), SiwcPoolAccount.id.desc()).all()
 
+    policy = get_pool_policy(db)
+    grant_names = {g.id: g.name for g in db.query(SiwcShareGrant.id, SiwcShareGrant.name).all()}
     stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db)
     serialized = [
-        _serialize_pool_account(r, recent_stats=stats_map.get(r.id), pool_avg_pct_per_req=pool_avg_pct_per_req)
+        _serialize_pool_account(
+            r,
+            recent_stats=stats_map.get(r.id),
+            pool_avg_pct_per_req=pool_avg_pct_per_req,
+            policy=policy,
+            grant_names=grant_names,
+        )
         for r in rows
     ]
 
@@ -1234,8 +1405,9 @@ def list_eligible_team_accounts(
 
 @router.get("/keys")
 def list_gateway_keys(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    grant_names = {g.id: g.name for g in db.query(SiwcShareGrant.id, SiwcShareGrant.name).all()}
     rows = db.query(GatewayApiKey).order_by(GatewayApiKey.id.desc()).all()
-    return [_serialize_gateway_key(r) for r in rows]
+    return [_serialize_gateway_key(r, grant_names) for r in rows]
 
 
 @router.post("/keys")
@@ -1250,6 +1422,8 @@ def create_gateway_key(
         stier = "priority"
     if stier not in VALID_SERVICE_TIERS:
         raise HTTPException(status_code=400, detail="不支持的服务档位 (auto / priority / default)")
+    exp_dt = _parse_iso_dt(payload.expires_at)
+    allowed_clean = [m.strip() for m in (payload.allowed_models or []) if m.strip()]
     raw_key, prefix, key_hash = generate_gateway_api_key()
     gk = GatewayApiKey(
         name=payload.name.strip(),
@@ -1262,7 +1436,12 @@ def create_gateway_key(
         default_service_tier=stier,
         expose_fast_models=payload.expose_fast_models,
         model_aliases_json=json.dumps(payload.model_aliases, ensure_ascii=False) if payload.model_aliases else None,
+        allowed_models_json=json.dumps(allowed_clean, ensure_ascii=False) if allowed_clean else None,
         rpm_limit=payload.rpm_limit,
+        tpm_limit=payload.tpm_limit,
+        daily_token_limit=payload.daily_token_limit,
+        total_token_limit=payload.total_token_limit,
+        expires_at=exp_dt,
         enabled=True,
     )
     db.add(gk)
@@ -1307,14 +1486,26 @@ def update_gateway_key(
         gk.expose_fast_models = payload.expose_fast_models
     if payload.model_aliases is not None:
         gk.model_aliases_json = json.dumps(payload.model_aliases, ensure_ascii=False) if payload.model_aliases else None
+    if payload.allowed_models is not None:
+        allowed_clean = [m.strip() for m in payload.allowed_models if m.strip()]
+        gk.allowed_models_json = json.dumps(allowed_clean, ensure_ascii=False) if allowed_clean else None
     if payload.rpm_limit is not None:
         gk.rpm_limit = payload.rpm_limit
+    if payload.tpm_limit is not None:
+        gk.tpm_limit = payload.tpm_limit
+    if payload.daily_token_limit is not None:
+        gk.daily_token_limit = payload.daily_token_limit
+    if payload.total_token_limit is not None:
+        gk.total_token_limit = payload.total_token_limit
+    if payload.expires_at is not None:
+        gk.expires_at = _parse_iso_dt(payload.expires_at)
     if payload.enabled is not None:
         gk.enabled = payload.enabled
     gk.updated_at = utcnow()
     db.commit()
     db.refresh(gk)
-    return _serialize_gateway_key(gk)
+    grant_names = {g.id: g.name for g in db.query(SiwcShareGrant.id, SiwcShareGrant.name).all()}
+    return _serialize_gateway_key(gk, grant_names)
 
 
 @router.delete("/keys/{key_id}")
@@ -1394,6 +1585,7 @@ async def pool_playground(
         status_code=200,
         latency_ms=el,
         input_tokens=agg["input_tokens"],
+        cached_tokens=agg.get("cached_tokens", 0),
         output_tokens=agg["output_tokens"],
         failover_attempts=stream_handle.failover_attempts,
         ratelimit_headers=stream_handle.ratelimit_headers,
@@ -1408,6 +1600,7 @@ async def pool_playground(
         "failover_attempts": stream_handle.failover_attempts,
         "reply": agg["text"],
         "input_tokens": agg["input_tokens"],
+        "cached_tokens": agg.get("cached_tokens", 0),
         "output_tokens": agg["output_tokens"],
     }
 
@@ -1460,6 +1653,7 @@ async def pool_playground_stream(payload: PlaygroundRequest):
 
     async def _sse():
         in_tok = 0
+        cached_tok = 0
         out_tok = 0
         ttft_ms: int | None = None
         status_code = 200
@@ -1500,9 +1694,7 @@ async def pool_playground_stream(payload: PlaygroundRequest):
                             ttft_ms = int((time.perf_counter() - t0) * 1000)
                         yield f"event: reasoning\ndata: {json.dumps({'text': rdelta}, ensure_ascii=False)}\n\n".encode("utf-8")
                 elif etype == "response.completed":
-                    u = (ev.get("response") or {}).get("usage") or {}
-                    in_tok = int(u.get("input_tokens") or 0)
-                    out_tok = int(u.get("output_tokens") or 0)
+                    in_tok, cached_tok, out_tok = extract_usage_tokens((ev.get("response") or {}).get("usage"))
                 elif etype in {"error", "response.failed"}:
                     err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
                     status_code = 502
@@ -1518,6 +1710,7 @@ async def pool_playground_stream(payload: PlaygroundRequest):
                 "tokens_per_sec": tps,
                 "service_tier": stream_handle.effective_service_tier,
                 "input_tokens": in_tok,
+                "cached_tokens": cached_tok,
                 "output_tokens": out_tok,
                 "pool_account_id": stream_handle.pool_account_id,
                 "pool_label": stream_handle.pool_label,
@@ -1544,6 +1737,7 @@ async def pool_playground_stream(payload: PlaygroundRequest):
                 latency_ms=el,
                 ttft_ms=ttft_ms,
                 input_tokens=in_tok,
+                cached_tokens=cached_tok,
                 output_tokens=out_tok,
                 failover_attempts=stream_handle.failover_attempts,
                 error_code=err_code,
@@ -1562,13 +1756,17 @@ async def pool_playground_stream(payload: PlaygroundRequest):
     )
 
 
-@router.get("/logs")
-def list_gateway_logs(
-    limit: int = Query(default=60, ge=1, le=300),
-    status_filter: str = Query(default=""),
-    pool_account_id: int | None = Query(default=None),
-    db: Session = Depends(get_db),
-) -> list[dict[str, Any]]:
+def _query_filtered_logs(
+    db: Session,
+    *,
+    status_filter: str = "",
+    pool_account_id: int | None = None,
+    api_key_id: int | None = None,
+    model: str = "",
+    service_tier: str = "",
+    search: str = "",
+    limit: int = 80,
+) -> list[GatewayRequestLog]:
     q = db.query(GatewayRequestLog)
     if status_filter == "ok":
         q = q.filter(GatewayRequestLog.status_code >= 200, GatewayRequestLog.status_code < 300)
@@ -1576,8 +1774,48 @@ def list_gateway_logs(
         q = q.filter(GatewayRequestLog.status_code >= 400)
     if pool_account_id is not None:
         q = q.filter(GatewayRequestLog.pool_account_id == pool_account_id)
-    rows = q.order_by(GatewayRequestLog.id.desc()).limit(limit).all()
+    if api_key_id is not None:
+        q = q.filter(GatewayRequestLog.api_key_id == api_key_id)
+    if service_tier.strip():
+        q = q.filter(GatewayRequestLog.service_tier == service_tier.strip().lower())
+    rows = q.order_by(GatewayRequestLog.id.desc()).limit(limit if not (model.strip() or search.strip()) else min(1000, limit * 4)).all()
+    mkw = model.strip().lower()
+    skw = search.strip().lower()
+    if mkw:
+        rows = [r for r in rows if mkw in (r.requested_model or "").lower() or mkw in (r.upstream_model or "").lower()]
+    if skw:
+        rows = [
+            r for r in rows
+            if skw in (r.requested_model or "").lower()
+            or skw in (r.upstream_model or "").lower()
+            or skw in (r.error_code or "").lower()
+            or skw in (r.error_message or "").lower()
+            or skw in (r.endpoint or "").lower()
+        ]
+    return rows[:limit]
 
+
+@router.get("/logs")
+def list_gateway_logs(
+    limit: int = Query(default=80, ge=1, le=500),
+    status_filter: str = Query(default=""),
+    pool_account_id: int | None = Query(default=None),
+    api_key_id: int | None = Query(default=None),
+    model: str = Query(default=""),
+    service_tier: str = Query(default=""),
+    search: str = Query(default=""),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = _query_filtered_logs(
+        db,
+        status_filter=status_filter,
+        pool_account_id=pool_account_id,
+        api_key_id=api_key_id,
+        model=model,
+        service_tier=service_tier,
+        search=search,
+        limit=limit,
+    )
     key_names = {k.id: k.name for k in db.query(GatewayApiKey).all()}
     acc_labels = {a.id: (a.label or a.siwc_email or f"#{a.id}") for a in db.query(SiwcPoolAccount).all()}
 
@@ -1600,8 +1838,530 @@ def list_gateway_logs(
             "latency_ms": r.latency_ms,
             "ttft_ms": r.ttft_ms,
             "input_tokens": r.input_tokens,
+            "cached_tokens": getattr(r, "cached_tokens", 0) or 0,
             "output_tokens": r.output_tokens,
+            "est_cost_usd": round((getattr(r, "est_cost_usd_micros", 0) or 0) / 1_000_000.0, 5),
             "created_at": dt_to_iso(r.created_at),
         }
         for r in rows
     ]
+
+
+@router.get("/logs/export.csv")
+def export_gateway_logs_csv(
+    limit: int = Query(default=1000, ge=1, le=5000),
+    status_filter: str = Query(default=""),
+    pool_account_id: int | None = Query(default=None),
+    api_key_id: int | None = Query(default=None),
+    model: str = Query(default=""),
+    service_tier: str = Query(default=""),
+    search: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    rows = _query_filtered_logs(
+        db,
+        status_filter=status_filter,
+        pool_account_id=pool_account_id,
+        api_key_id=api_key_id,
+        model=model,
+        service_tier=service_tier,
+        search=search,
+        limit=limit,
+    )
+    key_names = {k.id: k.name for k in db.query(GatewayApiKey).all()}
+    acc_labels = {a.id: (a.label or a.siwc_email or f"#{a.id}") for a in db.query(SiwcPoolAccount).all()}
+
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    w = csv.writer(buf)
+    w.writerow([
+        "id", "created_at", "api_key", "pool_account", "endpoint", "requested_model",
+        "upstream_model", "service_tier", "stream", "status_code", "failover_attempts",
+        "ttft_ms", "latency_ms", "input_tokens", "cached_tokens", "output_tokens",
+        "est_cost_usd", "error_code", "error_message",
+    ])
+    for r in rows:
+        w.writerow([
+            r.id,
+            dt_to_iso(r.created_at),
+            key_names.get(r.api_key_id, "测试台" if r.api_key_id is None else f"Key #{r.api_key_id}"),
+            acc_labels.get(r.pool_account_id, f"#{r.pool_account_id}" if r.pool_account_id else "-"),
+            r.endpoint,
+            r.requested_model or "",
+            r.upstream_model or "",
+            r.service_tier or "default",
+            bool(r.stream),
+            r.status_code,
+            r.failover_attempts,
+            r.ttft_ms or "",
+            r.latency_ms,
+            r.input_tokens,
+            getattr(r, "cached_tokens", 0) or 0,
+            r.output_tokens,
+            round((getattr(r, "est_cost_usd_micros", 0) or 0) / 1_000_000.0, 5),
+            r.error_code or "",
+            (r.error_message or "").replace("\n", " "),
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue().encode("utf-8")]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="siwc-gateway-logs.csv"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Exit IP Check & 711 Session Rotate (#6)
+# ---------------------------------------------------------------------------
+
+def _probe_exit_ip_sync(proxy_url: str, impersonate: str = "chrome131") -> dict[str, Any]:
+    proxies = normalize_proxy_for_curl(proxy_url) if proxy_url else None
+    t0 = time.perf_counter()
+    r = curl_requests.get("https://ipinfo.io/json", proxies=proxies, impersonate=impersonate or "chrome131", timeout=12)
+    el = int((time.perf_counter() - t0) * 1000)
+    if r.status_code == 200:
+        d = r.json()
+        return {
+            "ok": True,
+            "ip": d.get("ip"),
+            "country": d.get("country"),
+            "region": d.get("region"),
+            "city": d.get("city"),
+            "org": d.get("org"),
+            "latency_ms": el,
+        }
+    return {"ok": False, "error": f"HTTP {r.status_code}", "latency_ms": el}
+
+
+@router.get("/accounts/{pool_id}/check-ip")
+async def check_pool_account_exit_ip(pool_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    acc = db.get(SiwcPoolAccount, pool_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="号池账号不存在")
+    runtime = get_runtime_settings(db)
+    prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc.account_id).first() if acc.account_id else None
+    nonce = int(getattr(prof, "proxy_session_nonce", 0) or 0) if prof else 0
+    region = getattr(prof, "exit_region", None) if prof else None
+
+    try:
+        if acc.use_proxy:
+            ov, hint, reg = resolve_pool_account_proxy_context(db, acc)
+            async with open_runtime_proxy(runtime, account_proxy_url=ov, account_hint=hint, region_override=reg) as (proxy_url, _):
+                info = await asyncio.to_thread(_probe_exit_ip_sync, proxy_url or "", runtime.default_impersonate or "chrome131")
+        else:
+            info = await asyncio.to_thread(_probe_exit_ip_sync, "", runtime.default_impersonate or "chrome131")
+    except Exception as exc:
+        info = {"ok": False, "error": str(exc)}
+    return {
+        **info,
+        "pool_account_id": pool_id,
+        "use_proxy": bool(acc.use_proxy),
+        "session_nonce": nonce,
+        "exit_region": region,
+    }
+
+
+@router.post("/accounts/{pool_id}/rotate-ip")
+def rotate_pool_account_exit_ip(pool_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    acc = db.get(SiwcPoolAccount, pool_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="号池账号不存在")
+    if not acc.account_id:
+        raise HTTPException(status_code=400, detail="手动导入的外部号未关联主库账号，请在配置中直接修改自定义代理")
+    prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc.account_id).first()
+    if prof is None:
+        prof = BrowserProfile(account_id=acc.account_id, proxy_session_nonce=1)
+        db.add(prof)
+        new_nonce = 1
+    else:
+        new_nonce = int(prof.proxy_session_nonce or 0) + 1
+        prof.proxy_session_nonce = new_nonce
+        prof.updated_at = utcnow()
+    db.commit()
+    write_log(db, "system", f"SIWC 号池 #{pool_id} 轮换代理 Session Nonce -> {new_nonce}", target=acc.siwc_email or acc.label)
+    return {"ok": True, "pool_account_id": pool_id, "session_nonce": new_nonce}
+
+
+# ---------------------------------------------------------------------------
+# Encrypted Pool Backup Export / Import (#10)
+# ---------------------------------------------------------------------------
+
+@router.post("/backup/export")
+def export_pool_backup(
+    payload: PoolBackupExportRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    crypto = get_crypto()
+    accs = db.query(SiwcPoolAccount).order_by(SiwcPoolAccount.id.asc()).all()
+    items = []
+    for a in accs:
+        items.append({
+            "label": a.label,
+            "siwc_email": a.siwc_email,
+            "workspace_name": a.workspace_name,
+            "workspace_id": a.workspace_id,
+            "subject": a.subject,
+            "group_name": a.group_name,
+            "client_id": a.client_id,
+            "scopes": a.scopes,
+            "access_token": crypto.decrypt(a.access_token_enc) if a.access_token_enc else None,
+            "refresh_token": crypto.decrypt(a.refresh_token_enc) if a.refresh_token_enc else None,
+            "id_token": crypto.decrypt(a.id_token_enc) if a.id_token_enc else None,
+            "use_proxy": bool(a.use_proxy),
+            "proxy_url": a.proxy_url,
+            "allow_fast_mode": bool(getattr(a, "allow_fast_mode", True)),
+            "weight": a.weight,
+            "priority": a.priority,
+            "max_concurrency": a.max_concurrency,
+            "status": a.status,
+            "cached_models_json": a.cached_models_json,
+        })
+    raw_bundle = json.dumps(
+        {
+            "format": "team-rt-siwc-pool-v1",
+            "exported_at": dt_to_iso(utcnow()),
+            "policy": get_pool_policy(db),
+            "accounts": items,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    f = _derive_backup_fernet(payload.passphrase if payload else None)
+    encrypted_blob = f.encrypt(raw_bundle).decode("ascii")
+    write_log(db, "system", f"导出 SIWC 号池加密备份 ({len(items)} 个账号)")
+    return {
+        "ok": True,
+        "format": "team-rt-siwc-pool-v1",
+        "accounts_count": len(items),
+        "custom_passphrase": bool(payload and payload.passphrase and payload.passphrase.strip()),
+        "encrypted_blob": encrypted_blob,
+    }
+
+
+@router.post("/backup/import")
+def import_pool_backup(
+    payload: PoolBackupImportRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    f = _derive_backup_fernet(payload.passphrase)
+    try:
+        raw = f.decrypt(payload.encrypted_blob.strip().encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except (InvalidToken, Exception) as exc:
+        raise HTTPException(status_code=400, detail="备份解密失败：请检查密文完整性或解密口令") from exc
+
+    if not isinstance(data, dict) or data.get("format") != "team-rt-siwc-pool-v1":
+        raise HTTPException(status_code=400, detail="不支持的备份格式")
+
+    crypto = get_crypto()
+    created = 0
+    updated = 0
+    skipped = 0
+    for it in data.get("accounts") or []:
+        cid = str(it.get("client_id") or "").strip()
+        if not cid:
+            continue
+        existing = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.client_id == cid).first()
+        if existing is not None and not payload.overwrite_existing:
+            skipped += 1
+            continue
+        target = existing or SiwcPoolAccount(client_id=cid)
+        target.label = str(it.get("label") or "")[:160]
+        target.siwc_email = str(it.get("siwc_email") or "").lower()
+        target.workspace_name = it.get("workspace_name")
+        target.workspace_id = it.get("workspace_id")
+        target.subject = it.get("subject")
+        target.group_name = str(it.get("group_name") or "default")
+        target.scopes = it.get("scopes")
+        if it.get("access_token"):
+            target.access_token_enc = crypto.encrypt(str(it["access_token"]))
+        if it.get("refresh_token"):
+            target.refresh_token_enc = crypto.encrypt(str(it["refresh_token"]))
+        if it.get("id_token"):
+            target.id_token_enc = crypto.encrypt(str(it["id_token"]))
+        target.use_proxy = bool(it.get("use_proxy", True))
+        target.proxy_url = it.get("proxy_url")
+        target.allow_fast_mode = bool(it.get("allow_fast_mode", True))
+        target.weight = int(it.get("weight") or 1)
+        target.priority = int(it.get("priority") or 100)
+        target.max_concurrency = int(it.get("max_concurrency") or 3)
+        target.status = str(it.get("status") or "ready")
+        if it.get("cached_models_json"):
+            target.cached_models_json = it["cached_models_json"]
+        target.updated_at = utcnow()
+        if existing is None:
+            db.add(target)
+            created += 1
+        else:
+            updated += 1
+
+    if payload.restore_policy and isinstance(data.get("policy"), dict):
+        save_pool_policy(db, data["policy"])
+    db.commit()
+    write_log(db, "system", f"导入 SIWC 号池备份：新增 {created}、覆盖 {updated}、跳过 {skipped}")
+    return {"ok": True, "created": created, "updated": updated, "skipped": skipped}
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Share Grants Management (专属个人分发门户管理)
+# ---------------------------------------------------------------------------
+
+def _serialize_admin_grant(
+    grant: SiwcShareGrant,
+    *,
+    assigned_accounts: list[SiwcPoolAccount],
+    keys_count: int,
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    ready_cnt = sum(1 for a in assigned_accounts if a.status == "ready")
+    usd_5h_rem = 0.0
+    usd_7d_rem = 0.0
+    saved_usd = 0.0
+    for a in assigned_accounts:
+        est = compute_account_quota_estimation(a, policy=policy)
+        usd_5h_rem += est["usd_5h_remaining"] or 0.0
+        usd_7d_rem += est["usd_7d_remaining"] or 0.0
+        saved_usd += est["actual_saved_usd"] or 0.0
+    return {
+        "id": grant.id,
+        "name": grant.name,
+        "token_prefix": grant.token_prefix,
+        "enabled": bool(grant.enabled),
+        "expires_at": dt_to_iso(grant.expires_at),
+        "notes": grant.notes,
+        "max_api_keys": grant.max_api_keys,
+        "keys_count": keys_count,
+        "assigned_account_ids": [a.id for a in assigned_accounts],
+        "assigned_accounts": [
+            {
+                "id": a.id,
+                "label": a.label or a.siwc_email or f"#{a.id}",
+                "siwc_email": a.siwc_email,
+                "status": a.status,
+                "quota_primary_used_pct": a.quota_primary_used_pct,
+                "quota_secondary_used_pct": a.quota_secondary_used_pct,
+            }
+            for a in assigned_accounts
+        ],
+        "assigned_ready_count": ready_cnt,
+        "usd_5h_remaining": round(usd_5h_rem, 2),
+        "usd_7d_remaining": round(usd_7d_rem, 2),
+        "total_saved_usd": round(saved_usd, 3),
+        "locked_strategy": grant.locked_strategy,
+        "locked_service_tier": grant.locked_service_tier,
+        "locked_expose_fast_models": bool(grant.locked_expose_fast_models),
+        "locked_use_account_proxy": bool(grant.locked_use_account_proxy),
+        "locked_rpm_limit": grant.locked_rpm_limit,
+        "locked_tpm_limit": grant.locked_tpm_limit,
+        "locked_daily_token_limit": grant.locked_daily_token_limit,
+        "locked_total_token_limit": grant.locked_total_token_limit,
+        "locked_allowed_models": parse_allowed_models(grant.locked_allowed_models_json),
+        "last_accessed_at": dt_to_iso(grant.last_accessed_at),
+        "created_at": dt_to_iso(grant.created_at),
+        "updated_at": dt_to_iso(grant.updated_at),
+    }
+
+
+def _sync_grant_locked_policy_to_keys(db: Session, grant: SiwcShareGrant) -> None:
+    """Propagate admin-locked grant guardrails onto all personal API keys created under this grant."""
+    keys = db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant.id).all()
+    for k in keys:
+        k.strategy = grant.locked_strategy
+        k.default_service_tier = grant.locked_service_tier
+        k.expose_fast_models = bool(grant.locked_expose_fast_models)
+        k.use_account_proxy = bool(grant.locked_use_account_proxy)
+        k.rpm_limit = grant.locked_rpm_limit
+        k.tpm_limit = grant.locked_tpm_limit
+        k.daily_token_limit = grant.locked_daily_token_limit
+        k.total_token_limit = grant.locked_total_token_limit
+        k.allowed_models_json = grant.locked_allowed_models_json
+        k.expires_at = grant.expires_at
+        k.updated_at = utcnow()
+
+
+@router.get("/grants")
+def list_share_grants(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    policy = get_pool_policy(db)
+    grants = db.query(SiwcShareGrant).order_by(SiwcShareGrant.id.desc()).all()
+    accs_by_gid: dict[int, list[SiwcPoolAccount]] = {}
+    for a in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id.isnot(None)).all():
+        accs_by_gid.setdefault(int(a.assigned_grant_id), []).append(a)
+    keys_cnt_rows = (
+        db.query(GatewayApiKey.grant_id, func.count(GatewayApiKey.id))
+        .filter(GatewayApiKey.grant_id.isnot(None))
+        .group_by(GatewayApiKey.grant_id)
+        .all()
+    )
+    keys_cnt_map = {int(gid): int(cnt) for gid, cnt in keys_cnt_rows}
+    return [
+        _serialize_admin_grant(
+            g,
+            assigned_accounts=accs_by_gid.get(g.id, []),
+            keys_count=keys_cnt_map.get(g.id, 0),
+            policy=policy,
+        )
+        for g in grants
+    ]
+
+
+@router.post("/grants")
+def create_share_grant(
+    payload: ShareGrantCreateRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if payload.locked_strategy not in VALID_GATEWAY_STRATEGIES:
+        raise HTTPException(status_code=400, detail="不支持的调度策略")
+    stier = (payload.locked_service_tier or "auto").strip().lower()
+    if stier == "fast":
+        stier = "priority"
+    if stier not in VALID_SERVICE_TIERS:
+        raise HTTPException(status_code=400, detail="不支持的 Fast 档位")
+
+    raw_tok, prefix, tok_hash = generate_share_grant_token()
+    allowed_clean = [m.strip() for m in (payload.locked_allowed_models or []) if m.strip()]
+    grant = SiwcShareGrant(
+        name=payload.name.strip()[:128],
+        token_prefix=prefix,
+        token_hash=tok_hash,
+        enabled=True,
+        expires_at=_parse_iso_dt(payload.expires_at),
+        notes=(payload.notes or "").strip() or None,
+        locked_strategy=payload.locked_strategy,
+        locked_service_tier=stier,
+        locked_expose_fast_models=payload.locked_expose_fast_models,
+        locked_use_account_proxy=payload.locked_use_account_proxy,
+        locked_rpm_limit=payload.locked_rpm_limit,
+        locked_tpm_limit=payload.locked_tpm_limit,
+        locked_daily_token_limit=payload.locked_daily_token_limit,
+        locked_total_token_limit=payload.locked_total_token_limit,
+        locked_allowed_models_json=json.dumps(allowed_clean, ensure_ascii=False) if allowed_clean else None,
+        max_api_keys=payload.max_api_keys,
+    )
+    db.add(grant)
+    db.flush()
+
+    assigned: list[SiwcPoolAccount] = []
+    if payload.pool_account_ids:
+        targets = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.id.in_(payload.pool_account_ids)).all()
+        for acc in targets:
+            acc.assigned_grant_id = grant.id
+            acc.updated_at = utcnow()
+            assigned.append(acc)
+
+    db.commit()
+    db.refresh(grant)
+    write_log(db, "system", f"创建专属分发令牌「{grant.name}」，独立分配 {len(assigned)} 个号池账号（已移出公共池）")
+    return {
+        "share_token": raw_tok,
+        "share_path": f"/share?token={raw_tok}",
+        "grant": _serialize_admin_grant(grant, assigned_accounts=assigned, keys_count=0, policy=get_pool_policy(db)),
+    }
+
+
+@router.patch("/grants/{grant_id}")
+def update_share_grant(
+    grant_id: int,
+    payload: ShareGrantUpdateRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    grant = db.get(SiwcShareGrant, grant_id)
+    if grant is None:
+        raise HTTPException(status_code=404, detail="分发令牌不存在")
+
+    if payload.name is not None:
+        grant.name = payload.name.strip()[:128] or grant.name
+    if payload.enabled is not None:
+        grant.enabled = payload.enabled
+    if payload.expires_at is not None:
+        grant.expires_at = _parse_iso_dt(payload.expires_at)
+    if payload.notes is not None:
+        grant.notes = payload.notes.strip() or None
+    if payload.locked_strategy is not None:
+        if payload.locked_strategy not in VALID_GATEWAY_STRATEGIES:
+            raise HTTPException(status_code=400, detail="不支持的调度策略")
+        grant.locked_strategy = payload.locked_strategy
+    if payload.locked_service_tier is not None:
+        stier = payload.locked_service_tier.strip().lower()
+        if stier == "fast":
+            stier = "priority"
+        if stier not in VALID_SERVICE_TIERS:
+            raise HTTPException(status_code=400, detail="不支持的 Fast 档位")
+        grant.locked_service_tier = stier
+    if payload.locked_expose_fast_models is not None:
+        grant.locked_expose_fast_models = payload.locked_expose_fast_models
+    if payload.locked_use_account_proxy is not None:
+        grant.locked_use_account_proxy = payload.locked_use_account_proxy
+    if payload.locked_rpm_limit is not None:
+        grant.locked_rpm_limit = payload.locked_rpm_limit
+    if payload.locked_tpm_limit is not None:
+        grant.locked_tpm_limit = payload.locked_tpm_limit
+    if payload.locked_daily_token_limit is not None:
+        grant.locked_daily_token_limit = payload.locked_daily_token_limit
+    if payload.locked_total_token_limit is not None:
+        grant.locked_total_token_limit = payload.locked_total_token_limit
+    if payload.locked_allowed_models is not None:
+        allowed_clean = [m.strip() for m in payload.locked_allowed_models if m.strip()]
+        grant.locked_allowed_models_json = json.dumps(allowed_clean, ensure_ascii=False) if allowed_clean else None
+    if payload.max_api_keys is not None:
+        grant.max_api_keys = payload.max_api_keys
+
+    if payload.pool_account_ids is not None:
+        desired = set(payload.pool_account_ids)
+        # Release accounts removed from this grant back to public pool
+        prev_accs = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id == grant.id).all()
+        for a in prev_accs:
+            if a.id not in desired:
+                a.assigned_grant_id = None
+                a.updated_at = utcnow()
+        # Assign newly selected accounts to this grant
+        if desired:
+            for a in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.id.in_(list(desired))).all():
+                a.assigned_grant_id = grant.id
+                a.updated_at = utcnow()
+
+    grant.updated_at = utcnow()
+    _sync_grant_locked_policy_to_keys(db, grant)
+    db.commit()
+    db.refresh(grant)
+    assigned = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id == grant.id).all()
+    kcnt = db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant.id).count()
+    return _serialize_admin_grant(grant, assigned_accounts=assigned, keys_count=kcnt, policy=get_pool_policy(db))
+
+
+@router.post("/grants/{grant_id}/reset-token")
+def reset_share_grant_token(grant_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    grant = db.get(SiwcShareGrant, grant_id)
+    if grant is None:
+        raise HTTPException(status_code=404, detail="分发令牌不存在")
+    raw_tok, prefix, tok_hash = generate_share_grant_token()
+    grant.token_prefix = prefix
+    grant.token_hash = tok_hash
+    grant.updated_at = utcnow()
+    db.commit()
+    db.refresh(grant)
+    assigned = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id == grant.id).all()
+    kcnt = db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant.id).count()
+    write_log(db, "system", f"重置专属分发令牌「{grant.name}」")
+    return {
+        "share_token": raw_tok,
+        "share_path": f"/share?token={raw_tok}",
+        "grant": _serialize_admin_grant(grant, assigned_accounts=assigned, keys_count=kcnt, policy=get_pool_policy(db)),
+    }
+
+
+@router.delete("/grants/{grant_id}")
+def delete_share_grant(grant_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    grant = db.get(SiwcShareGrant, grant_id)
+    if grant is None:
+        raise HTTPException(status_code=404, detail="分发令牌不存在")
+    name = grant.name
+    # Release assigned accounts cleanly back to public pool
+    released = 0
+    for a in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id == grant.id).all():
+        a.assigned_grant_id = None
+        a.updated_at = utcnow()
+        released += 1
+    db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant.id).delete(synchronize_session=False)
+    db.delete(grant)
+    db.commit()
+    write_log(db, "system", f"删除专属分发「{name}」，已释放 {released} 个账号回公共号池")
+    return {"ok": True, "deleted_id": grant_id, "released_accounts": released}

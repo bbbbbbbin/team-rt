@@ -261,6 +261,9 @@ class SiwcPoolAccount(Base):
     account_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    assigned_grant_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("siwc_share_grants.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     label: Mapped[str] = mapped_column(String(160), default="", nullable=False)
     siwc_email: Mapped[str] = mapped_column(String(255), default="", nullable=False, index=True)
     workspace_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -318,19 +321,54 @@ class SiwcPoolAccount(Base):
     total_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_errors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_cached_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_cost_usd_micros: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
+class SiwcShareGrant(Base):
+    """Dedicated user share token granting isolated access to assigned SIWC pool account(s)."""
+
+    __tablename__ = "siwc_share_grants"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    token_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Admin-locked guardrails (cannot be overridden by the share recipient)
+    locked_strategy: Mapped[str] = mapped_column(String(32), default="quota_aware", nullable=False)
+    locked_service_tier: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
+    locked_expose_fast_models: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    locked_use_account_proxy: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    locked_rpm_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_tpm_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_daily_token_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_total_token_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_allowed_models_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    max_api_keys: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
 class GatewayApiKey(Base):
-    """Bearer API key (sk-tr-...) for calling the OpenAI-compatible SIWC gateway."""
+    """Bearer API key (sk-tr-...) for calling the OpenAI/Anthropic-compatible SIWC gateway."""
 
     __tablename__ = "gateway_api_keys"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    grant_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("siwc_share_grants.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     key_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
@@ -343,12 +381,19 @@ class GatewayApiKey(Base):
     default_service_tier: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
     expose_fast_models: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     model_aliases_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    allowed_models_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     rpm_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tpm_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    daily_token_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_token_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
 
     total_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_cached_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_cost_usd_micros: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
@@ -378,7 +423,9 @@ class GatewayRequestLog(Base):
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     ttft_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    est_cost_usd_micros: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
 
 

@@ -673,3 +673,427 @@ def test_fast_mode_strategies_quota_estimation_health_and_filters(test_client, m
     assert bf.status_code == 200 and bf.json()["affected"] == 1
 
 
+def test_v4_share_and_pool_dom_id_integrity(test_client):
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    for html_name, js_name, route in [
+        ("pool.html", "pool.js", "/pool"),
+        ("share.html", "share.js", "/share"),
+    ]:
+        resp = test_client.get(route)
+        assert resp.status_code == 200
+        html_txt = (root / "frontend" / html_name).read_text(encoding="utf-8")
+        js_txt = (root / "frontend" / js_name).read_text(encoding="utf-8")
+        html_ids = set(re.findall(r'id="([^"]+)"', html_txt))
+        js_ids = set(re.findall(r'\$\("([^"]+)"\)', js_txt))
+        missing = sorted(js_ids - html_ids)
+        assert not missing, f"{js_name} references missing DOM IDs in {html_name}: {missing}"
+
+
+def test_v4_policy_usd_cache_anthropic_guardrails_logs_rotate_and_backup(test_client, monkeypatch: pytest.MonkeyPatch):
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import Account, SiwcPoolAccount
+
+    gateway_service.scheduler_state.reset()
+    crypto = get_crypto()
+    now = utcnow()
+    models_json = json.dumps([
+        {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "context_window": 400000},
+        {"slug": "gpt-5.4-mini", "display_name": "GPT-5.4-Mini", "visibility": "list", "context_window": 200000},
+    ])
+
+    db = SessionLocal()
+    try:
+        main_acc = Account(email="v4owner@example.com", role="owner")
+        db.add(main_acc)
+        db.flush()
+        p1 = SiwcPoolAccount(
+            account_id=main_acc.id,
+            label="V4 Main",
+            siwc_email="v4owner@example.com",
+            group_name="v4grp",
+            client_id="oaiapp_v4_1",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("v4owner@example.com", client_id="oaiapp_v4_1")),
+            refresh_token_enc=crypto.encrypt("rt_v4_1"),
+            cached_models_json=models_json,
+            use_proxy=False,
+            allow_fast_mode=True,
+            quota_primary_used_pct=25,
+            quota_primary_reset_at=now + timedelta(hours=3),
+            quota_secondary_used_pct=10,
+            quota_secondary_reset_at=now + timedelta(days=5),
+            quota_synced_at=now,
+            status="ready",
+        )
+        db.add(p1)
+        db.commit()
+        db.refresh(p1)
+        pid = p1.id
+    finally:
+        db.close()
+
+    # 1. Policy GET/PUT & unified USD equivalence (#5, #9)
+    r_pol = test_client.put(
+        "/api/pool/policy",
+        json={
+            "soft_quota_limit_pct": 85,
+            "circuit_breaker_threshold": 5,
+            "circuit_breaker_cooldown_minutes": 10,
+            "log_retention_days": 7,
+            "window_5h_usd": 20.0,
+            "window_7d_usd": 100.0,
+            "price_input_per_m": 2.0,
+            "price_cached_per_m": 0.2,
+            "price_output_per_m": 10.0,
+            "fast_cost_multiplier": 2.0,
+        },
+    )
+    assert r_pol.status_code == 200
+    assert r_pol.json()["window_5h_usd"] == 20.0
+
+    accs = {a["id"]: a for a in test_client.get("/api/pool/accounts").json()}
+    qest = accs[pid]["quota_estimate"]
+    assert qest["usd_5h_total"] == 20.0
+    assert qest["usd_5h_remaining"] == 15.0  # 75% of $20
+    assert qest["usd_7d_total"] == 100.0
+    assert qest["usd_7d_remaining"] == 90.0  # 90% of $100
+
+    # 2. Rotate IP increments session nonce (#6)
+    r_rot1 = test_client.post(f"/api/pool/accounts/{pid}/rotate-ip")
+    assert r_rot1.status_code == 200 and r_rot1.json()["session_nonce"] == 1
+    r_rot2 = test_client.post(f"/api/pool/accounts/{pid}/rotate-ip")
+    assert r_rot2.status_code == 200 and r_rot2.json()["session_nonce"] == 2
+
+    # 3. Create API Key with allowed_models + total_token_limit guardrails (#2)
+    k_res = test_client.post(
+        "/api/pool/keys",
+        json={
+            "name": "Anthropic Guardrail Key",
+            "group_name": "v4grp",
+            "allowed_models": ["gpt-6.2-sol"],
+            "total_token_limit": 5000,
+            "use_account_proxy": False,
+        },
+    )
+    assert k_res.status_code == 200
+    raw_key = k_res.json()["api_key"]
+    key_id = k_res.json()["key"]["id"]
+
+    # Disallowed model -> 403
+    r_deny = test_client.post(
+        "/v1/messages",
+        headers={"x-api-key": raw_key},
+        json={"model": "gpt-5.4-mini", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r_deny.status_code == 403
+
+    # Mock upstream returning cached_tokens + reasoning + tool_use (#1, #3)
+    captured_payloads: list[dict] = []
+
+    async def fake_open_anthropic(*, access_token, payload, proxy_url="", impersonate="chrome131"):
+        captured_payloads.append(dict(payload))
+
+        async def _gen():
+            yield 'event: response.reasoning_summary_text.delta'
+            yield 'data: {"type":"response.reasoning_summary_text.delta","delta":"Step 1"}'
+            yield 'event: response.output_text.delta'
+            yield 'data: {"type":"response.output_text.delta","delta":"Hello Claude"}'
+            yield 'event: response.completed'
+            yield (
+                'data: {"type":"response.completed","response":{"id":"resp_ant_1","status":"completed",'
+                '"output":[{"type":"message","content":[{"type":"output_text","text":"Hello Claude"}]}],'
+                '"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":600},"output_tokens":200}}}'
+            )
+
+        return 200, {}, _gen(), None
+
+    monkeypatch.setattr(gateway_service, "_open_upstream_responses_stream", fake_open_anthropic)
+
+    # Non-streaming Anthropic /v1/messages
+    r_ant = test_client.post(
+        "/v1/messages",
+        headers={"x-api-key": raw_key, "anthropic-version": "2023-06-01"},
+        json={
+            "model": "gpt-6.2-sol",
+            "max_tokens": 256,
+            "system": "Be brief",
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [{"role": "user", "content": "Say hi"}],
+        },
+    )
+    assert r_ant.status_code == 200
+    body_ant = r_ant.json()
+    assert body_ant["type"] == "message"
+    assert body_ant["role"] == "assistant"
+    assert any(b.get("type") == "text" and "Hello Claude" in b.get("text", "") for b in body_ant["content"])
+    assert body_ant["usage"]["cache_read_input_tokens"] == 600
+    assert body_ant["usage"]["input_tokens"] == 400
+    assert body_ant["usage"]["output_tokens"] == 200
+    assert captured_payloads[-1]["reasoning"]["effort"] == "medium"
+
+    # Streaming Anthropic /v1/messages SSE
+    r_ant_sse = test_client.post(
+        "/v1/messages",
+        headers={"x-api-key": raw_key},
+        json={
+            "model": "gpt-6.2-sol",
+            "max_tokens": 256,
+            "stream": True,
+            "messages": [{"role": "user", "content": "Stream hi"}],
+        },
+    )
+    assert r_ant_sse.status_code == 200
+    assert "event: message_start" in r_ant_sse.text
+    assert "event: content_block_delta" in r_ant_sse.text
+    assert "Hello Claude" in r_ant_sse.text
+    assert "event: message_stop" in r_ant_sse.text
+
+    # /v1/messages/count_tokens
+    r_cnt = test_client.post(
+        "/v1/messages/count_tokens",
+        headers={"x-api-key": raw_key},
+        json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "Count these words please"}]},
+    )
+    assert r_cnt.status_code == 200 and r_cnt.json()["input_tokens"] >= 1
+
+    # Verify Prompt Cache hit rate & 7d trend in Health (#1, #8, #9)
+    hd = test_client.get("/api/pool/health").json()
+    assert hd["performance_24h"]["cached_tokens"] >= 1200
+    assert hd["performance_24h"]["cache_hit_rate_pct"] > 0
+    assert hd["headroom"]["usd_5h_remaining_total"] >= 15.0
+    assert hd["headroom"]["total_saved_usd"] > 0
+    assert len(hd["daily_trend_7d"]) == 7
+
+    # Enhanced logs filter & CSV export (#8)
+    logs_filtered = test_client.get(f"/api/pool/logs?api_key_id={key_id}&model=gpt-6.2").json()
+    assert len(logs_filtered) >= 2
+    assert logs_filtered[0]["cached_tokens"] == 600
+    csv_resp = test_client.get(f"/api/pool/logs/export.csv?api_key_id={key_id}")
+    assert csv_resp.status_code == 200
+    assert "cached_tokens" in csv_resp.text and "gpt-6.2-sol" in csv_resp.text
+
+    # Guardrail total_token_limit exceeded -> 429 (#2)
+    assert test_client.patch(f"/api/pool/keys/{key_id}", json={"total_token_limit": 100}).status_code == 200
+    r_lim = test_client.post(
+        "/v1/messages",
+        headers={"x-api-key": raw_key},
+        json={"model": "gpt-6.2-sol", "max_tokens": 64, "messages": [{"role": "user", "content": "over"}]},
+    )
+    assert r_lim.status_code == 429
+
+    # Guardrail expired key -> 401/403
+    past = (now - timedelta(hours=1)).isoformat() + "Z"
+    assert test_client.patch(f"/api/pool/keys/{key_id}", json={"total_token_limit": 0, "expires_at": past}).status_code == 200
+    r_exp = test_client.post(
+        "/v1/messages",
+        headers={"x-api-key": raw_key},
+        json={"model": "gpt-6.2-sol", "max_tokens": 64, "messages": [{"role": "user", "content": "expired"}]},
+    )
+    assert r_exp.status_code in {401, 403}
+
+    # 4. Encrypted Pool Backup Export / Import round-trip (#10)
+    b_exp = test_client.post("/api/pool/backup/export", json={"passphrase": "my-secret-passphrase"})
+    assert b_exp.status_code == 200
+    blob = b_exp.json()["encrypted_blob"]
+    assert b_exp.json()["accounts_count"] >= 1
+
+    # Wrong passphrase fails with 400
+    b_bad = test_client.post("/api/pool/backup/import", json={"encrypted_blob": blob, "passphrase": "wrong"})
+    assert b_bad.status_code == 400
+
+    # Delete account then restore cleanly from encrypted backup
+    assert test_client.delete(f"/api/pool/accounts/{pid}?revoke=false").status_code == 200
+    b_ok = test_client.post("/api/pool/backup/import", json={"encrypted_blob": blob, "passphrase": "my-secret-passphrase"})
+    assert b_ok.status_code == 200
+    assert b_ok.json()["created"] >= 1
+
+
+def test_v4_dedicated_share_grant_strict_isolation(test_client, monkeypatch: pytest.MonkeyPatch):
+    from backend.crypto import get_crypto
+    from backend.database import SessionLocal
+    from backend.models import SiwcPoolAccount
+
+    gateway_service.scheduler_state.reset()
+    crypto = get_crypto()
+    models_json = json.dumps([
+        {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "context_window": 400000},
+        {"slug": "gpt-5.4-mini", "display_name": "GPT-5.4-Mini", "visibility": "list", "context_window": 200000},
+    ])
+
+    db = SessionLocal()
+    try:
+        acc_pub = SiwcPoolAccount(
+            label="Public Node",
+            siwc_email="public-node@example.com",
+            group_name="default",
+            client_id="oaiapp_iso_pub",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("public-node@example.com", client_id="oaiapp_iso_pub")),
+            refresh_token_enc=crypto.encrypt("rt_iso_pub"),
+            cached_models_json=models_json,
+            use_proxy=False,
+            allow_fast_mode=True,
+            quota_primary_used_pct=20,
+            quota_secondary_used_pct=20,
+            status="ready",
+        )
+        acc_ded = SiwcPoolAccount(
+            label="Alice Dedicated",
+            siwc_email="secret-alice@example.com",
+            group_name="default",
+            client_id="oaiapp_iso_ded",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("secret-alice@example.com", client_id="oaiapp_iso_ded")),
+            refresh_token_enc=crypto.encrypt("rt_iso_ded"),
+            cached_models_json=models_json,
+            use_proxy=False,
+            allow_fast_mode=True,
+            quota_primary_used_pct=10,
+            quota_secondary_used_pct=10,
+            status="ready",
+        )
+        db.add_all([acc_pub, acc_ded])
+        db.commit()
+        db.refresh(acc_pub)
+        db.refresh(acc_ded)
+        pub_id, ded_id = acc_pub.id, acc_ded.id
+    finally:
+        db.close()
+
+    # 1. Admin creates Share Grant assigning acc_ded exclusively to Alice
+    g_res = test_client.post(
+        "/api/pool/grants",
+        json={
+            "name": "Alice 专属池",
+            "pool_account_ids": [ded_id],
+            "locked_strategy": "quota_aware",
+            "locked_service_tier": "default",  # Admin locks Fast OFF
+            "locked_expose_fast_models": False,
+            "locked_use_account_proxy": False,
+            "locked_allowed_models": ["gpt-6.2-sol"],
+            "max_api_keys": 2,
+            "notes": "仅供个人开发",
+        },
+    )
+    assert g_res.status_code == 200
+    g_data = g_res.json()
+    grant_id = g_data["grant"]["id"]
+    share_token = g_data["share_token"]
+    assert share_token.startswith("sh-tr-")
+    assert g_data["grant"]["assigned_account_ids"] == [ded_id]
+
+    # Verify scope filter in /api/pool/accounts
+    pub_list = test_client.get("/api/pool/accounts?scope=public").json()
+    sh_list = test_client.get("/api/pool/accounts?scope=shared").json()
+    assert pub_id in [a["id"] for a in pub_list]
+    assert ded_id not in [a["id"] for a in pub_list]
+    assert [a["id"] for a in sh_list] == [ded_id]
+
+    # 2. Unauthenticated /api/share/me returns 401
+    assert test_client.get("/api/share/me").status_code == 401
+
+    # 3. Alice authenticates via /api/share/auth -> sees strictly redacted account view
+    s_hdr = {"X-Share-Token": share_token}
+    me = test_client.get("/api/share/me", headers=s_hdr)
+    assert me.status_code == 200
+    me_data = me.json()
+    assert len(me_data["accounts"]) == 1
+    assert me_data["accounts"][0]["id"] == ded_id
+    assert me_data["accounts"][0]["masked_email"] == "se***@example.com"
+    assert "secret-alice@example.com" not in me.text
+    assert "access_token" not in me.text
+    assert "refresh_token" not in me.text
+    assert [m["id"] for m in me_data["models"]] == ["gpt-6.2-sol"]
+
+    # 4. Alice creates personal API keys (enforces max_api_keys=2)
+    sk1 = test_client.post("/api/share/keys", headers=s_hdr, json={"name": "Alice Laptop", "sticky_ttl_seconds": 300})
+    assert sk1.status_code == 200
+    alice_api_key = sk1.json()["api_key"]
+    sk2 = test_client.post("/api/share/keys", headers=s_hdr, json={"name": "Alice Desktop"})
+    assert sk2.status_code == 200
+    sk3 = test_client.post("/api/share/keys", headers=s_hdr, json={"name": "Alice Overflow"})
+    assert sk3.status_code == 400  # Exceeds max_api_keys=2
+
+    # 5. Admin creates a Public Pool API Key
+    pk_res = test_client.post("/api/pool/keys", json={"name": "Public Pool Key", "use_account_proxy": False})
+    assert pk_res.status_code == 200
+    pub_api_key = pk_res.json()["api_key"]
+
+    captured_tiers: list[str | None] = []
+
+    async def fake_open_iso(*, access_token, payload, proxy_url="", impersonate="chrome131"):
+        captured_tiers.append(payload.get("service_tier"))
+
+        async def _gen():
+            yield 'event: response.output_text.delta'
+            yield 'data: {"type":"response.output_text.delta","delta":"ISO OK"}'
+            yield 'event: response.completed'
+            yield 'data: {"type":"response.completed","response":{"id":"resp_iso","status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}'
+
+        return 200, {}, _gen(), None
+
+    monkeypatch.setattr(gateway_service, "_open_upstream_responses_stream", fake_open_iso)
+
+    # Public key hits ONLY acc_pub (never acc_ded)
+    r_pub = test_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {pub_api_key}"},
+        json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "pub"}]},
+    )
+    assert r_pub.status_code == 200
+    assert r_pub.headers.get("X-Pool-Account-Id") == str(pub_id)
+
+    # Alice's key hits ONLY acc_ded, obeys locked_service_tier="default" (even if she passes -fast!)
+    r_alice = test_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {alice_api_key}"},
+        json={"model": "gpt-6.2-sol-fast", "messages": [{"role": "user", "content": "alice"}]},
+    )
+    assert r_alice.status_code == 200
+    assert r_alice.headers.get("X-Pool-Account-Id") == str(ded_id)
+    assert r_alice.headers.get("X-Service-Tier") == "default"
+    assert captured_tiers[-1] is None  # Fast blocked by admin locked_service_tier="default"
+
+    # Alice's key is blocked on disallowed model
+    r_alice_bad = test_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {alice_api_key}"},
+        json={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "nope"}]},
+    )
+    assert r_alice_bad.status_code == 403
+
+    # Disable acc_pub -> Public key MUST NOT leak into acc_ded (returns 503!)
+    assert test_client.patch(f"/api/pool/accounts/{pub_id}", json={"status": "disabled"}).status_code == 200
+    r_pub_no_leak = test_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {pub_api_key}"},
+        json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "pub2"}]},
+    )
+    assert r_pub_no_leak.status_code == 503
+
+    # Alice can see her own logs in /api/share/logs
+    s_logs = test_client.get("/api/share/logs", headers=s_hdr).json()
+    assert len(s_logs) >= 1 and s_logs[0]["pool_label"] == "Alice Dedicated"
+
+    # 6. Admin resets token -> old token fails (401), new token succeeds
+    rst = test_client.post(f"/api/pool/grants/{grant_id}/reset-token")
+    assert rst.status_code == 200
+    new_token = rst.json()["share_token"]
+    assert test_client.get("/api/share/me", headers=s_hdr).status_code == 401
+    assert test_client.get("/api/share/me", headers={"X-Share-Token": new_token}).status_code == 200
+
+    # 7. Admin deletes grant -> acc_ded released back to public pool!
+    del_res = test_client.delete(f"/api/pool/grants/{grant_id}")
+    assert del_res.status_code == 200 and del_res.json()["released_accounts"] == 1
+    r_pub_reclaimed = test_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {pub_api_key}"},
+        json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "pub3"}]},
+    )
+    assert r_pub_reclaimed.status_code == 200
+    assert r_pub_reclaimed.headers.get("X-Pool-Account-Id") == str(ded_id)
+
+
+

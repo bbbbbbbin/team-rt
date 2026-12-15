@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from backend.crypto import dt_to_iso, utcnow
+from backend.database import get_db
+from backend.models import GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcShareGrant
+from backend.services.gateway_service import (
+    aggregate_pool_models,
+    build_account_log_stats_map,
+    compute_account_quota_estimation,
+    compute_pool_health_report,
+    generate_gateway_api_key,
+    get_pool_policy,
+    hash_gateway_api_key,
+    parse_allowed_models,
+    parse_model_aliases,
+    scheduler_state,
+)
+from backend.services.siwc_service import parse_cached_models
+
+router = APIRouter(prefix="/api/share", tags=["share-portal"])
+
+SHARE_COOKIE_NAME = "team_rt_share_token"
+
+
+def _mask_email(email: str | None) -> str:
+    s = (email or "").strip()
+    if "@" not in s:
+        return s[:3] + "***" if len(s) > 3 else s
+    local, dom = s.split("@", 1)
+    head = local[:2] if len(local) >= 2 else local[:1]
+    return f"{head}***@{dom}"
+
+
+def _extract_raw_share_token(
+    x_share_token: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    cookie_token: str | None = Cookie(default=None, alias=SHARE_COOKIE_NAME),
+) -> str:
+    if x_share_token and x_share_token.strip():
+        return x_share_token.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    if cookie_token and cookie_token.strip():
+        return cookie_token.strip()
+    return ""
+
+
+def _resolve_active_grant(db: Session, raw_token: str) -> SiwcShareGrant:
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="缺少专属分发令牌")
+    tok_hash = hash_gateway_api_key(raw_token)
+    grant = db.query(SiwcShareGrant).filter(SiwcShareGrant.token_hash == tok_hash).first()
+    if grant is None:
+        raise HTTPException(status_code=401, detail="分发令牌无效或已被管理员重置")
+    if not grant.enabled:
+        raise HTTPException(status_code=403, detail="该分发令牌已被管理员停用")
+    if grant.expires_at is not None and grant.expires_at <= utcnow():
+        raise HTTPException(status_code=403, detail="该分发令牌已过期")
+    return grant
+
+
+def require_share_grant(
+    raw_token: str = Depends(_extract_raw_share_token),
+    db: Session = Depends(get_db),
+) -> SiwcShareGrant:
+    return _resolve_active_grant(db, raw_token)
+
+
+class ShareAuthRequest(BaseModel):
+    token: str = Field(..., min_length=6)
+
+
+class ShareKeyCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    sticky_ttl_seconds: int = Field(default=600, ge=0, le=3600)
+    model_aliases: dict[str, str] = Field(default_factory=dict)
+
+
+class ShareKeyUpdateRequest(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    model_aliases: dict[str, str] | None = None
+
+
+def _serialize_share_grant_public(grant: SiwcShareGrant) -> dict[str, Any]:
+    return {
+        "id": grant.id,
+        "name": grant.name,
+        "token_prefix": grant.token_prefix,
+        "enabled": bool(grant.enabled),
+        "expires_at": dt_to_iso(grant.expires_at),
+        "notes": grant.notes,
+        "max_api_keys": grant.max_api_keys,
+        "locked_policy": {
+            "strategy": grant.locked_strategy,
+            "service_tier": grant.locked_service_tier,
+            "expose_fast_models": bool(grant.locked_expose_fast_models),
+            "use_account_proxy": bool(grant.locked_use_account_proxy),
+            "rpm_limit": grant.locked_rpm_limit,
+            "tpm_limit": grant.locked_tpm_limit,
+            "daily_token_limit": grant.locked_daily_token_limit,
+            "total_token_limit": grant.locked_total_token_limit,
+            "allowed_models": parse_allowed_models(grant.locked_allowed_models_json),
+        },
+        "created_at": dt_to_iso(grant.created_at),
+    }
+
+
+def _serialize_share_account_redacted(
+    acc: SiwcPoolAccount,
+    *,
+    recent_stats: dict[str, Any] | None = None,
+    pool_avg_pct_per_req: float = 0.0,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strictly redacted read-only pool account view for a dedicated share recipient."""
+    models = parse_cached_models(acc)
+    listed = [m["slug"] for m in models if m.get("visibility") == "list"]
+    rec = recent_stats or {}
+    est = compute_account_quota_estimation(acc, rec, pool_avg_pct_per_req=pool_avg_pct_per_req, policy=policy)
+    tot_in = acc.total_input_tokens or 0
+    tot_cached = getattr(acc, "total_cached_tokens", 0) or 0
+    return {
+        "id": acc.id,
+        "label": acc.label or f"专属账号 #{acc.id}",
+        "masked_email": _mask_email(acc.siwc_email),
+        "workspace_name": acc.workspace_name,
+        "status": acc.status,
+        "cooldown_until": dt_to_iso(acc.cooldown_until),
+        "allow_fast_mode": bool(getattr(acc, "allow_fast_mode", True)),
+        "inflight": scheduler_state.get_inflight(acc.id),
+        "max_concurrency": acc.max_concurrency,
+        "models_count": len(models),
+        "listed_models": listed,
+        "quota_primary_used_pct": acc.quota_primary_used_pct,
+        "quota_primary_reset_at": dt_to_iso(acc.quota_primary_reset_at),
+        "quota_secondary_used_pct": acc.quota_secondary_used_pct,
+        "quota_secondary_reset_at": dt_to_iso(acc.quota_secondary_reset_at),
+        "quota_limit_reached": bool(acc.quota_limit_reached),
+        "quota_synced_at": dt_to_iso(acc.quota_synced_at),
+        "quota_estimate": est,
+        "total_requests": acc.total_requests,
+        "total_input_tokens": tot_in,
+        "total_cached_tokens": tot_cached,
+        "cache_hit_rate_total": round(tot_cached * 100.0 / tot_in, 1) if tot_in > 0 else 0.0,
+        "total_output_tokens": acc.total_output_tokens,
+        "total_cost_usd": round((getattr(acc, "total_cost_usd_micros", 0) or 0) / 1_000_000.0, 3),
+        "recent_24h": {
+            "requests": int(rec.get("req_24h") or 0),
+            "success_rate": rec.get("success_rate_24h"),
+            "avg_latency_ms": rec.get("avg_latency_24h"),
+            "avg_ttft_ms": rec.get("avg_ttft_24h"),
+            "cache_hit_rate": rec.get("cache_hit_rate_24h"),
+            "est_cost_usd": rec.get("est_cost_usd_24h", 0.0),
+        },
+        "last_probe_latency_ms": acc.last_probe_latency_ms,
+        "last_used_at": dt_to_iso(acc.last_used_at),
+    }
+
+
+def _serialize_share_key(gk: GatewayApiKey) -> dict[str, Any]:
+    tot_in = gk.total_input_tokens or 0
+    tot_cached = getattr(gk, "total_cached_tokens", 0) or 0
+    return {
+        "id": gk.id,
+        "name": gk.name,
+        "key_prefix": gk.key_prefix,
+        "enabled": bool(gk.enabled),
+        "sticky_ttl_seconds": gk.sticky_ttl_seconds,
+        "model_aliases": parse_model_aliases(gk.model_aliases_json),
+        "total_requests": gk.total_requests,
+        "total_input_tokens": tot_in,
+        "total_cached_tokens": tot_cached,
+        "cache_hit_rate": round(tot_cached * 100.0 / tot_in, 1) if tot_in > 0 else 0.0,
+        "total_output_tokens": gk.total_output_tokens,
+        "total_cost_usd": round((getattr(gk, "total_cost_usd_micros", 0) or 0) / 1_000_000.0, 3),
+        "last_used_at": dt_to_iso(gk.last_used_at),
+        "created_at": dt_to_iso(gk.created_at),
+    }
+
+
+@router.post("/auth")
+def share_portal_login(
+    payload: ShareAuthRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    raw = payload.token.strip()
+    grant = _resolve_active_grant(db, raw)
+    grant.last_accessed_at = utcnow()
+    db.commit()
+    response.set_cookie(
+        key=SHARE_COOKIE_NAME,
+        value=raw,
+        httponly=True,
+        samesite="lax",
+        max_age=30 * 86400,
+    )
+    return {"ok": True, "grant": _serialize_share_grant_public(grant)}
+
+
+@router.post("/logout")
+def share_portal_logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(SHARE_COOKIE_NAME)
+    return {"ok": True}
+
+
+@router.get("/me")
+def share_portal_overview(
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    policy = get_pool_policy(db)
+    stats_map, pool_avg_pct = build_account_log_stats_map(db)
+    accs = (
+        db.query(SiwcPoolAccount)
+        .filter(SiwcPoolAccount.assigned_grant_id == grant.id)
+        .order_by(SiwcPoolAccount.priority.asc(), SiwcPoolAccount.id.asc())
+        .all()
+    )
+    health = compute_pool_health_report(db, grant_id=grant.id)
+    models = aggregate_pool_models(
+        db,
+        grant_id=grant.id,
+        expose_fast_models=bool(grant.locked_expose_fast_models),
+        allowed_models=parse_allowed_models(grant.locked_allowed_models_json),
+    )
+    keys = (
+        db.query(GatewayApiKey)
+        .filter(GatewayApiKey.grant_id == grant.id)
+        .order_by(GatewayApiKey.id.desc())
+        .all()
+    )
+    return {
+        "grant": _serialize_share_grant_public(grant),
+        "health": health,
+        "accounts": [
+            _serialize_share_account_redacted(
+                a, recent_stats=stats_map.get(a.id), pool_avg_pct_per_req=pool_avg_pct, policy=policy
+            )
+            for a in accs
+        ],
+        "models": models,
+        "keys": [_serialize_share_key(k) for k in keys],
+    }
+
+
+@router.get("/keys")
+def share_list_keys(
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = (
+        db.query(GatewayApiKey)
+        .filter(GatewayApiKey.grant_id == grant.id)
+        .order_by(GatewayApiKey.id.desc())
+        .all()
+    )
+    return [_serialize_share_key(k) for k in rows]
+
+
+@router.post("/keys")
+def share_create_key(
+    payload: ShareKeyCreateRequest,
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    existing_cnt = db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant.id).count()
+    if existing_cnt >= max(1, grant.max_api_keys or 3):
+        raise HTTPException(status_code=400, detail=f"已达到管理员限制的最大 API Key 数量上限 ({grant.max_api_keys})")
+
+    raw_key, prefix, key_hash = generate_gateway_api_key()
+    gk = GatewayApiKey(
+        grant_id=grant.id,
+        name=payload.name.strip()[:128],
+        key_prefix=prefix,
+        key_hash=key_hash,
+        # Strictly locked to admin ShareGrant policy (cannot be tampered by user)
+        group_name="",
+        strategy=grant.locked_strategy,
+        sticky_ttl_seconds=payload.sticky_ttl_seconds,
+        use_account_proxy=bool(grant.locked_use_account_proxy),
+        default_service_tier=grant.locked_service_tier,
+        expose_fast_models=bool(grant.locked_expose_fast_models),
+        allowed_models_json=grant.locked_allowed_models_json,
+        rpm_limit=grant.locked_rpm_limit,
+        tpm_limit=grant.locked_tpm_limit,
+        daily_token_limit=grant.locked_daily_token_limit,
+        total_token_limit=grant.locked_total_token_limit,
+        expires_at=grant.expires_at,
+        model_aliases_json=json.dumps(payload.model_aliases, ensure_ascii=False) if payload.model_aliases else None,
+        enabled=True,
+    )
+    db.add(gk)
+    db.commit()
+    db.refresh(gk)
+    return {"api_key": raw_key, "key": _serialize_share_key(gk)}
+
+
+@router.patch("/keys/{key_id}")
+def share_update_key(
+    key_id: int,
+    payload: ShareKeyUpdateRequest,
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    gk = db.get(GatewayApiKey, key_id)
+    if gk is None or gk.grant_id != grant.id:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    if payload.name is not None:
+        gk.name = payload.name.strip()[:128] or gk.name
+    if payload.enabled is not None:
+        gk.enabled = payload.enabled
+    if payload.model_aliases is not None:
+        gk.model_aliases_json = json.dumps(payload.model_aliases, ensure_ascii=False) if payload.model_aliases else None
+    gk.updated_at = utcnow()
+    db.commit()
+    db.refresh(gk)
+    return _serialize_share_key(gk)
+
+
+@router.delete("/keys/{key_id}")
+def share_delete_key(
+    key_id: int,
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    gk = db.get(GatewayApiKey, key_id)
+    if gk is None or gk.grant_id != grant.id:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    db.delete(gk)
+    db.commit()
+    return {"ok": True, "deleted_id": key_id}
+
+
+@router.get("/logs")
+def share_list_logs(
+    limit: int = Query(default=60, ge=1, le=200),
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    keys = db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant.id).all()
+    key_map = {k.id: k.name for k in keys}
+    if not key_map:
+        return []
+    rows = (
+        db.query(GatewayRequestLog)
+        .filter(GatewayRequestLog.api_key_id.in_(list(key_map.keys())))
+        .order_by(GatewayRequestLog.id.desc())
+        .limit(limit)
+        .all()
+    )
+    acc_labels = {
+        a.id: (a.label or f"专属账号 #{a.id}")
+        for a in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id == grant.id).all()
+    }
+    return [
+        {
+            "id": r.id,
+            "api_key_name": key_map.get(r.api_key_id, "-"),
+            "pool_label": acc_labels.get(r.pool_account_id, "-"),
+            "endpoint": r.endpoint,
+            "requested_model": r.requested_model,
+            "upstream_model": r.upstream_model,
+            "service_tier": r.service_tier or "default",
+            "status_code": r.status_code,
+            "latency_ms": r.latency_ms,
+            "ttft_ms": r.ttft_ms,
+            "input_tokens": r.input_tokens,
+            "cached_tokens": getattr(r, "cached_tokens", 0) or 0,
+            "output_tokens": r.output_tokens,
+            "est_cost_usd": round((getattr(r, "est_cost_usd_micros", 0) or 0) / 1_000_000.0, 4),
+            "error_code": r.error_code,
+            "created_at": dt_to_iso(r.created_at),
+        }
+        for r in rows
+    ]

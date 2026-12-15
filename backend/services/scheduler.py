@@ -8,8 +8,9 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from backend.crypto import utcnow
 from backend.database import SessionLocal
-from backend.models import Account, DeletedAccount, SiwcPoolAccount
+from backend.models import Account, DeletedAccount, GatewayRequestLog, SiwcPoolAccount
 from backend.services.backup_service import create_sqlite_backup
+from backend.services.gateway_service import get_pool_policy
 from backend.services.settings_service import get_runtime_settings, write_log
 from backend.services.siwc_service import ensure_valid_siwc_access_token, sync_pool_account_quota
 from backend.services.token_service import refresh_account_token
@@ -191,8 +192,17 @@ class RefreshScheduler:
                     .filter(DeletedAccount.deleted_at < cutoff)
                     .delete(synchronize_session=False)
                 )
+                pol = get_pool_policy(db)
+                log_cutoff = utcnow() - timedelta(days=int(pol.get("log_retention_days", 14)))
+                purged_logs = (
+                    db.query(GatewayRequestLog)
+                    .filter(GatewayRequestLog.created_at < log_cutoff)
+                    .delete(synchronize_session=False)
+                )
                 db.commit()
                 purge_note = f"，清理过期回收站 {purged} 条" if purged else ""
+                if purged_logs:
+                    purge_note += f"，清理过期网关日志 {purged_logs} 条"
                 write_log(
                     db,
                     "system",

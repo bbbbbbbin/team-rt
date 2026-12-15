@@ -4,6 +4,10 @@
   const state = {
     overview: null,
     accounts: [],
+    allAccounts: [],
+    grants: [],
+    policy: null,
+    ipCache: {},
     keys: [],
     logs: [],
     eligible: [],
@@ -66,6 +70,35 @@
     return String(v);
   }
 
+  function fmtUsd(val, digits = 2) {
+    if (val == null || Number.isNaN(Number(val))) return "--";
+    const num = Number(val);
+    return `$${num.toFixed(digits)}`;
+  }
+
+  function parseCommaList(raw) {
+    return String(raw || "")
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function toDatetimeLocalValue(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fromDatetimeLocalValue(val) {
+    const s = String(val || "").trim();
+    if (!s) return "";
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s;
+    return d.toISOString();
+  }
+
   function toast(msg, type = "ok") {
     const host = $("poolToastHost");
     if (!host) return;
@@ -114,6 +147,9 @@
     document.querySelectorAll(".pool-panel").forEach((panel) => {
       panel.classList.toggle("active", panel.id === `tab-${tabName}`);
     });
+    if (tabName === "grants") {
+      loadGrants().catch(() => {});
+    }
     if (tabName === "onboard" && state.eligible.length === 0) {
       loadEligibleAccounts().catch(() => {});
     }
@@ -173,6 +209,27 @@
       `    "input": [{"role": "user", "content": "Reply OK"}]`,
       `  }'`,
     ].join("\n");
+
+    const anthropicEl = $("snippetAnthropicCurl");
+    if (anthropicEl) {
+      anthropicEl.textContent = [
+        `# Claude Code / Anthropic SDK 环境变量直连`,
+        `export ANTHROPIC_BASE_URL="${window.location.origin}"`,
+        `export ANTHROPIC_AUTH_TOKEN="YOUR_API_KEY"`,
+        `export ANTHROPIC_MODEL="${sampleModel}"`,
+        ``,
+        `# 或直接 curl /v1/messages (支持 stream / tools / thinking / Prompt Cache)`,
+        `curl ${base}/messages \\`,
+        `  -H "x-api-key: YOUR_API_KEY" \\`,
+        `  -H "anthropic-version: 2023-06-01" \\`,
+        `  -H "Content-Type: application/json" \\`,
+        `  -d '{`,
+        `    "model": "${sampleModel}",`,
+        `    "max_tokens": 512,`,
+        `    "messages": [{"role": "user", "content": "Reply OK"}]`,
+        `  }'`,
+      ].join("\n");
+    }
 
     $("snippetPythonSdk").textContent = [
       `from openai import OpenAI`,
@@ -253,19 +310,30 @@
 
     // Center telemetry tiles
     const c = ov.counts || {};
-    $("kpiReadyCount").textContent = `${c.ready || 0} / ${c.total || 0}`;
-    $("kpiInflightSub").textContent = `并发 ${ov.inflight_total || 0} · Key ${ov.keys_enabled || 0}/${ov.keys_total || 0}`;
-
     const hr = h.headroom || {};
+    if (h.policy) state.policy = h.policy;
+    $("kpiReadyCount").textContent = `${c.ready || 0} / ${c.total || 0}`;
+    const scopeTxt = hr.shared_accounts_count
+      ? `公共 ${hr.public_accounts_count || 0} · 专属 ${hr.shared_accounts_count}`
+      : `并发 ${ov.inflight_total || 0}`;
+    $("kpiInflightSub").textContent = `${scopeTxt} · 并发 ${ov.inflight_total || 0} · Key ${ov.keys_enabled || 0}/${ov.keys_total || 0}`;
+
     const pAvg = hr.avg_5h_remaining_pct != null ? `${hr.avg_5h_remaining_pct}%` : "--";
     const sAvg = hr.avg_7d_remaining_pct != null ? `${hr.avg_7d_remaining_pct}%` : "--";
-    $("kpiQuotaAvg").textContent = `${pAvg} / ${sAvg}`;
-    const estTxt = hr.total_est_remaining_requests != null ? `全池预估约剩 ${fmtNum(hr.total_est_remaining_requests)} 次` : "点击刷额度同步预估";
-    $("kpiQuotaSub").textContent = estTxt;
+    if (hr.usd_5h_remaining_total != null || hr.usd_7d_remaining_total != null) {
+      $("kpiQuotaAvg").textContent = `5h ${fmtUsd(hr.usd_5h_remaining_total, 1)} / 7d ${fmtUsd(hr.usd_7d_remaining_total, 0)}`;
+      const estPart = hr.total_est_remaining_requests != null ? ` · 估 ${fmtNum(hr.total_est_remaining_requests)}次` : "";
+      const savedPart = hr.total_saved_usd ? ` · 已省 ${fmtUsd(hr.total_saved_usd, 2)}` : "";
+      $("kpiQuotaSub").textContent = `均剩 ${pAvg}/${sAvg}${estPart}${savedPart}`;
+    } else {
+      $("kpiQuotaAvg").textContent = `${pAvg} / ${sAvg}`;
+      const savedPart = hr.total_saved_usd ? ` · 累计已省 ${fmtUsd(hr.total_saved_usd, 2)}` : "";
+      $("kpiQuotaSub").textContent = `点击刷额度同步统一美元折算${savedPart}`;
+    }
 
     const p24 = h.performance_24h || {};
     $("kpiReq24h").textContent = `${p24.requests || 0} · ${p24.success_rate ?? 100}%`;
-    $("kpiTok24h").textContent = `TTFT ${p24.avg_ttft_ms || 0}ms · ${fmtNum((p24.input_tokens || 0) + (p24.output_tokens || 0))} tok · Fast ${p24.fast_share_pct || 0}%`;
+    $("kpiTok24h").textContent = `TTFT ${p24.avg_ttft_ms || 0}ms · Cache ${p24.cache_hit_rate_pct || 0}% · ${fmtUsd(p24.est_cost_usd_24h || 0, 2)} · Fast ${p24.fast_share_pct || 0}%`;
 
     const t = ov.tasks || {};
     const activeTasks = t.active_total || 0;
@@ -338,7 +406,7 @@
               ${g.cooling ? `<span class="muted mono"> · 冷${g.cooling}</span>` : ""}
             </div>
             <div class="mono muted">
-              5h剩 ${g.avg_5h_remaining_pct != null ? `${g.avg_5h_remaining_pct}%` : "--"} · 估 ${g.est_remaining_requests || 0}次 · 24h ${g.requests_24h} (${g.success_rate_24h}%)
+              5h剩 ${g.avg_5h_remaining_pct != null ? `${g.avg_5h_remaining_pct}%` : "--"}${g.usd_5h_remaining ? ` (${fmtUsd(g.usd_5h_remaining, 1)})` : ""} · 24h ${g.requests_24h} (${g.success_rate_24h}%)
             </div>
           </div>`)
           .join("")
@@ -352,12 +420,29 @@
             <td class="mono">${esc(m.model)}</td>
             <td class="mono">${m.requests}</td>
             <td class="mono">${m.fast_requests ? `⚡${m.fast_requests}` : "-"}</td>
-            <td class="mono">${m.success_rate}%</td>
+            <td class="mono">${m.cache_hit_rate != null ? `${m.cache_hit_rate}%` : "-"}</td>
+            <td class="mono">${fmtUsd(m.est_cost_usd || 0, 3)}</td>
             <td class="mono">${m.avg_latency_ms}ms</td>
-            <td class="mono">${fmtNum(m.tokens)}</td>
           </tr>`)
           .join("")
       : `<tr><td colspan="6" class="pool-empty">近 24h 暂无模型调用</td></tr>`;
+
+    // Deep Drawer: 7-Day Daily Trend
+    const dList = h.daily_trend_7d || [];
+    const dTbody = $("healthDailyTrendTbody");
+    if (dTbody) {
+      dTbody.innerHTML = dList.length
+        ? dList
+            .map((d) => `<tr>
+              <td class="mono">${esc(d.date_label)}</td>
+              <td class="mono">${d.requests}</td>
+              <td class="mono">${d.ok}${d.errors ? ` <span class="text-crimson">/${d.errors}错</span>` : ""}</td>
+              <td class="mono">${d.cache_hit_rate || 0}%</td>
+              <td class="mono">${fmtUsd(d.est_cost_usd || 0, 3)}</td>
+            </tr>`)
+            .join("")
+        : `<tr><td colspan="5" class="pool-empty">近 7 天暂无记录</td></tr>`;
+    }
 
     // Deep Drawer: Error Breakdown
     const eList = h.error_breakdown_24h || [];
@@ -442,16 +527,19 @@
     return `<span class="pool-badge pool-badge-${esc(st)}">${esc(labels[st] || st)}</span>`;
   }
 
-  function quotaBarRowHtml(label, usedPct, resetIso) {
+  function quotaBarRowHtml(label, usedPct, resetIso, usdRem = null, usdTot = null) {
     if (usedPct == null) return "";
     const pct = Math.max(0, Math.min(100, Number(usedPct)));
     const rem = Math.max(0, 100 - pct);
     const cls = pct >= 90 ? "crit" : pct >= 70 ? "warn" : "ok";
     const cd = fmtCountdown(resetIso);
+    const usdHtml = usdRem != null && usdTot != null
+      ? `<span class="quota-usd-tag" title="按全池统一基准换算">~${fmtUsd(usdRem, usdTot >= 50 ? 1 : 2)}/${fmtUsd(usdTot, 0)}</span>`
+      : "";
     return `<div class="pool-quota-row">
       <div class="pool-quota-head mono">
-        <span>${label} 剩余 <strong>${rem}%</strong> <span class="muted">(已用 ${pct}%)</span></span>
-        <span class="muted">${cd ? `重置 ${cd}` : ""}</span>
+        <span>${label} 剩 <strong>${rem}%</strong>${usdHtml}</span>
+        <span class="muted">${cd ? `重置 ${cd}` : `已用 ${pct}%`}</span>
       </div>
       <div class="pool-quota-track"><div class="pool-quota-fill ${cls}" style="width:${pct}%"></div></div>
     </div>`;
@@ -463,8 +551,8 @@
     let barsHtml = "";
     if (hasWham) {
       barsHtml = `<div class="acc-quota-bars" title="同步于 ${esc(fmtTime(a.quota_synced_at))}">
-        ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at)}
-        ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at)}
+        ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_remaining, est.usd_5h_total)}
+        ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_remaining, est.usd_7d_total)}
       </div>`;
     } else {
       const rl = a.upstream_ratelimit || {};
@@ -480,12 +568,14 @@
 
     const risk = est.risk_level || "unknown";
     const icon = risk === "exhausted" || risk === "critical" ? "🔴" : risk === "warning" ? "🟡" : risk === "healthy" ? "🟢" : "⚪";
-    const rateTxt = est.burn_rate_pct_per_hr ? `${est.burn_rate_pct_per_hr}%/h` : "";
+    const savedPart = est.actual_saved_usd ? `已省 ${fmtUsd(est.actual_saved_usd, 2)}` : "";
+    const ratePart = est.burn_rate_pct_per_hr ? `${est.burn_rate_pct_per_hr}%/h` : "";
+    const rightMeta = [savedPart, ratePart].filter(Boolean).join(" · ");
     return `<div class="acc-quota-box">
       ${barsHtml}
       <div class="acc-est-strip ${esc(risk)}">
         <span>${icon} ${esc(est.summary_text || "额度预估待同步")}</span>
-        ${rateTxt ? `<span class="mono">${esc(rateTxt)}</span>` : ""}
+        ${rightMeta ? `<span class="mono">${esc(rightMeta)}</span>` : ""}
       </div>
     </div>`;
   }
@@ -519,6 +609,16 @@
         .join("");
     pgSel.value = curPg;
 
+    const logAccSel = $("logAccountFilter");
+    if (logAccSel) {
+      const curLa = logAccSel.value;
+      const srcAccs = state.allAccounts.length ? state.allAccounts : state.accounts;
+      logAccSel.innerHTML =
+        `<option value="">全部号池账号</option>` +
+        srcAccs.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.label || a.siwc_email)}</option>`).join("");
+      logAccSel.value = curLa;
+    }
+
     const cardsHost = $("poolAccountsCards");
     const tbody = $("poolAccountsTbody");
 
@@ -539,6 +639,16 @@
         const ttft = rec.avg_ttft_ms ? `/${rec.avg_ttft_ms}` : "";
         const canReauth = a.account_id && (a.status === "reauth_required" || a.status === "ineligible");
         const fastOn = Boolean(a.allow_fast_mode);
+        const shareBadge = a.assigned_grant_id
+          ? `<span class="pool-badge pool-badge-purple" title="已专属分配（不参与公共池路由）">👤 ${esc(a.assigned_grant_name || `分发#${a.assigned_grant_id}`)}</span>`
+          : "";
+        const ipInfo = state.ipCache[a.id];
+        const ipHtml = ipInfo
+          ? `<div class="acc-card-ip-strip mono">
+              <span>🌐 ${ipInfo.ok ? `${esc(ipInfo.ip)} (${esc([ipInfo.country, ipInfo.city].filter(Boolean).join("·") || "未知")})` : `检测失败: ${esc(ipInfo.error || "-")}`}</span>
+              <span>${ipInfo.latency_ms ? `${ipInfo.latency_ms}ms · ` : ""}Nonce#${ipInfo.session_nonce ?? 0}</span>
+            </div>`
+          : "";
         const coolHtml = a.cooldown_until ? `<div class="acc-card-cool mono">⏳ 冷却至 ${fmtTime(a.cooldown_until)} (${fmtCountdown(a.cooldown_until)})</div>` : "";
         const errHtml = a.last_error
           ? `<div class="acc-card-alert" title="${esc(a.last_error)}">${esc(a.last_error_code ? `[${a.last_error_code}] ` : "")}${esc(a.last_error.slice(0, 96))}</div>`
@@ -550,6 +660,7 @@
               <input type="checkbox" data-pool-check="${a.id}" ${checked ? "checked" : ""} />
               ${statusBadgeHtml(a.status)}
               <span class="pool-badge pool-badge-cyan">${esc(a.group_name)}</span>
+              ${shareBadge}
               <span class="muted mono" style="font-size:11px">#${a.id}${a.account_id ? `·主${a.account_id}` : ""}</span>
             </div>
             <div class="acc-card-head-right">
@@ -573,16 +684,16 @@
               <div class="acc-stat-k">24h / 总请求</div>
               <div class="acc-stat-v mono">${rec.requests || 0} / ${a.total_requests}${rec.fast_requests ? ` ⚡${rec.fast_requests}` : ""}</div>
             </div>
-            <div class="acc-stat-tile">
+            <div class="acc-stat-tile" title="成功率与总错误数">
               <div class="acc-stat-k">成功率 / 错</div>
               <div class="acc-stat-v mono ${sr < 90 ? "text-crimson" : "text-emerald"}">${sr}% <span class="muted">(${a.total_errors})</span></div>
             </div>
-            <div class="acc-stat-tile" title="平均总延迟 / 首字TTFT">
-              <div class="acc-stat-k">延迟${ttft ? "/TTFT" : ""}</div>
-              <div class="acc-stat-v mono">${lat ? `${lat}${ttft}ms` : "-"}</div>
+            <div class="acc-stat-tile" title="Prompt Cache 命中率 / 平均延迟">
+              <div class="acc-stat-k">Cache / 延迟</div>
+              <div class="acc-stat-v mono">${a.cache_hit_rate_total || 0}% · ${lat ? `${lat}${ttft}ms` : "-"}</div>
             </div>
-            <div class="acc-stat-tile">
-              <div class="acc-stat-k">Token / 模型</div>
+            <div class="acc-stat-tile" title="支持模型数与累计 Token">
+              <div class="acc-stat-k">模型 / Token</div>
               <div class="acc-stat-v mono">
                 <button type="button" class="pool-model-link" data-acc-act="models" data-id="${a.id}" title="点击查看模型矩阵">${a.models_count}模</button>
                 <span class="muted"> · ${fmtNum((a.total_input_tokens || 0) + (a.total_output_tokens || 0))}</span>
@@ -590,12 +701,14 @@
             </div>
           </div>
 
-          ${coolHtml}${errHtml}
+          ${ipHtml}${coolHtml}${errHtml}
 
           <div class="acc-card-footer">
             <div class="acc-btn-group">
               <button type="button" class="acc-act-btn primary" data-acc-act="probe" data-id="${a.id}">🩺 探活</button>
               ${a.account_id ? `<button type="button" class="acc-act-btn cyan" data-acc-act="quota" data-id="${a.id}">📊 额度</button>` : ""}
+              <button type="button" class="acc-act-btn" data-acc-act="check_ip" data-id="${a.id}" title="实测此账号当前出口代理 IP">🌐 查IP</button>
+              ${a.account_id ? `<button type="button" class="acc-act-btn" data-acc-act="rotate_ip" data-id="${a.id}" title="递增 711 Session Nonce 立即切换出口 IP">🔀 换IP</button>` : ""}
               <button type="button" class="acc-act-btn" data-acc-act="refresh" data-id="${a.id}">🔄 刷AT</button>
               ${canReauth ? `<button type="button" class="acc-act-btn primary" data-acc-act="reauth" data-id="${a.id}">🔑 重登</button>` : ""}
               ${a.status === "cooling" || a.status === "ineligible" ? `<button type="button" class="acc-act-btn" data-acc-act="reset" data-id="${a.id}">♻ 清状态</button>` : ""}
@@ -629,9 +742,9 @@
           </td>
           <td>
             <div class="pool-quota-cell">
-              ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at)}
-              ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at)}
-              <div class="muted" style="font-size:11px">${esc(est.summary_text || "-")}</div>
+              ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_remaining, est.usd_5h_total)}
+              ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_remaining, est.usd_7d_total)}
+              <div class="muted" style="font-size:11px">${esc(est.summary_text || "-")}${est.actual_saved_usd ? ` · 已省 ${fmtUsd(est.actual_saved_usd, 2)}` : ""}</div>
             </div>
           </td>
           <td class="mono" style="font-size:12px">
@@ -893,6 +1006,15 @@
 
   function renderKeys() {
     const tbody = $("gatewayKeysTbody");
+    const logKeySel = $("logKeyFilter");
+    if (logKeySel) {
+      const curK = logKeySel.value;
+      logKeySel.innerHTML =
+        `<option value="">全部 API Key</option>` +
+        state.keys.map((k) => `<option value="${k.id}">${esc(k.name)} (${esc(k.key_prefix)})</option>`).join("");
+      logKeySel.value = curK;
+    }
+
     if (!state.keys.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">暂未创建网关 API Key，可在上方快速生成。</td></tr>`;
       return;
@@ -901,25 +1023,37 @@
     tbody.innerHTML = state.keys
       .map((k) => {
         const aliasEntries = Object.entries(k.model_aliases || {});
-        const aliasText = aliasEntries.length ? aliasEntries.map(([a, b]) => `${a}→${b}`).join(", ") : "-";
+        const aliasText = aliasEntries.length ? aliasEntries.map(([a, b]) => `${a}→${b}`).join(", ") : "";
+        const allowed = k.allowed_models || [];
+        const allowHtml = allowed.length ? `<div class="text-cyan">白名单: ${esc(allowed.join(", "))}</div>` : "";
+        const grantTag = k.grant_id
+          ? `<span class="pool-badge pool-badge-purple" style="margin-left:5px">👤 专属: ${esc(k.grant_name || `#${k.grant_id}`)}</span>`
+          : "";
+        const limits = [
+          k.rpm_limit ? `RPM ${k.rpm_limit}` : "",
+          k.tpm_limit ? `TPM ${fmtNum(k.tpm_limit)}` : "",
+          k.daily_token_limit ? `日 ${fmtNum(k.daily_token_limit)}` : "",
+          k.total_token_limit ? `总 ${fmtNum(k.total_token_limit)}` : "",
+          k.expires_at ? `止 ${fmtTime(k.expires_at)}` : "",
+        ].filter(Boolean);
         return `<tr>
           <td>
-            <div style="font-weight:600">${esc(k.name)}</div>
+            <div style="font-weight:600">${esc(k.name)}${grantTag}</div>
             <div class="muted mono" style="font-size:11.5px">${esc(k.key_prefix)}</div>
           </td>
           <td>${k.enabled ? `<span class="pool-badge pool-badge-ready">启用</span>` : `<span class="pool-badge pool-badge-disabled">停用</span>`}</td>
           <td class="mono" style="font-size:12px">
-            <div>组: ${esc(k.group_name || "全部")} · ${esc(k.strategy)}</div>
+            <div>${k.grant_id ? "专属池隔离" : `组: ${esc(k.group_name || "全部")}`} · ${esc(k.strategy)}</div>
             <div class="muted" style="font-size:11px">粘性 TTL ${k.sticky_ttl_seconds}s</div>
           </td>
           <td style="font-size:12px">
             <div><span class="pool-badge ${k.default_service_tier === "priority" ? "pool-badge-fast" : "pool-badge-disabled"}">${esc(tierLabel[k.default_service_tier] || k.default_service_tier)}</span> ${k.expose_fast_models ? `<span class="muted">-fast✅</span>` : ""}</div>
-            <div class="muted mono" style="font-size:11px;margin-top:3px">${k.use_account_proxy ? "代理隔离" : "直连"} · RPM: ${k.rpm_limit || "不限"}</div>
+            <div class="muted mono" style="font-size:11px;margin-top:3px">${k.use_account_proxy ? "代理隔离" : "直连"}${limits.length ? ` · ${esc(limits.join(" · "))}` : " · 无限流"}</div>
           </td>
-          <td class="mono" style="font-size:11.5px;max-width:210px;word-break:break-all">${esc(aliasText)}</td>
+          <td class="mono" style="font-size:11.5px;max-width:220px;word-break:break-all">${allowHtml}${esc(aliasText || (allowed.length ? "" : "-"))}</td>
           <td class="mono" style="font-size:12px">
-            <div>${k.total_requests} 次</div>
-            <div class="muted">${fmtNum(k.total_input_tokens)} in / ${fmtNum(k.total_output_tokens)} out</div>
+            <div>${k.total_requests} 次 · ${fmtUsd(k.total_cost_usd || 0, 3)}</div>
+            <div class="muted">${fmtNum(k.total_input_tokens)}in (${k.cache_hit_rate || 0}%C) / ${fmtNum(k.total_output_tokens)}out</div>
           </td>
           <td class="text-right">
             <div class="pool-row-actions">
@@ -936,7 +1070,7 @@
   function renderLogs() {
     const tbody = $("gatewayLogsTbody");
     if (!state.logs.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="pool-empty">暂无网关调用日志</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="pool-empty">暂无网关调用日志</td></tr>`;
       return;
     }
     tbody.innerHTML = state.logs
@@ -944,6 +1078,7 @@
         const ok = l.status_code >= 200 && l.status_code < 300;
         const fastBadge = l.service_tier === "priority" ? ` <span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
         const ttftTxt = l.ttft_ms ? `${l.ttft_ms}ms / ` : "";
+        const cPct = l.input_tokens > 0 && l.cached_tokens > 0 ? ` (${Math.round((l.cached_tokens * 100) / l.input_tokens)}%)` : "";
         return `<tr>
           <td class="mono" style="font-size:12px">${fmtTime(l.created_at)}</td>
           <td>${esc(l.api_key_name)}</td>
@@ -951,9 +1086,112 @@
           <td class="mono" style="font-size:12px">${esc(l.endpoint)} · ${esc(l.requested_model || "-")}${l.upstream_model && l.upstream_model !== l.requested_model ? ` → ${esc(l.upstream_model)}` : ""}${fastBadge}</td>
           <td><span class="pool-badge ${ok ? "pool-badge-ready" : "pool-badge-failed"}">${l.status_code}</span>${l.failover_attempts > 1 ? ` <span class="muted mono">×${l.failover_attempts}</span>` : ""}</td>
           <td class="mono">${ttftTxt}${l.latency_ms}ms</td>
-          <td class="mono">${l.input_tokens}/${l.output_tokens}</td>
-          <td class="muted" style="font-size:12px;max-width:220px;word-break:break-word">${esc(l.error_code ? `[${l.error_code}] ${l.error_message || ""}` : "OK")}</td>
+          <td class="mono" style="font-size:12px">${l.input_tokens} / <span class="text-cyan">${l.cached_tokens || 0}${cPct}</span> / ${l.output_tokens}</td>
+          <td class="mono" style="font-size:12px">${fmtUsd(l.est_cost_usd || 0, 4)}</td>
+          <td class="muted" style="font-size:12px;max-width:200px;word-break:break-word">${esc(l.error_code ? `[${l.error_code}] ${l.error_message || ""}` : "OK")}</td>
         </tr>`;
+      })
+      .join("");
+  }
+
+  function renderGrantAccountChecklist(hostId, selectedIds = [], currentGrantId = null) {
+    const host = $(hostId);
+    if (!host) return;
+    const accs = state.allAccounts.length ? state.allAccounts : state.accounts;
+    if (!accs.length) {
+      host.innerHTML = `<div class="muted" style="font-size:12px">当前号池暂无账号，请先接入 SIWC 账号。</div>`;
+      return;
+    }
+    const selSet = new Set((selectedIds || []).map(Number));
+    host.innerHTML = accs
+      .map((a) => {
+        const checked = selSet.has(a.id) ? "checked" : "";
+        const est = a.quota_estimate || {};
+        const usdStr = est.usd_5h_remaining != null ? `5h ~${fmtUsd(est.usd_5h_remaining, 1)}` : "";
+        let ownerNote = `<span class="text-emerald">公共池</span>`;
+        if (a.assigned_grant_id && a.assigned_grant_id !== currentGrantId) {
+          ownerNote = `<span style="color:#d8b4fe">已属: ${esc(a.assigned_grant_name || `#${a.assigned_grant_id}`)}</span>`;
+        } else if (a.assigned_grant_id && a.assigned_grant_id === currentGrantId) {
+          ownerNote = `<span style="color:#d8b4fe">当前已分配</span>`;
+        }
+        return `<label class="grant-acc-item">
+          <input type="checkbox" value="${a.id}" ${checked} />
+          <div class="grant-acc-item-meta">
+            <div class="grant-acc-item-name">#${a.id} ${esc(a.label || a.siwc_email || "未命名")}</div>
+            <div class="grant-acc-item-sub mono">${esc(a.status)} · ${ownerNote}${usdStr ? ` · ${usdStr}` : ""}</div>
+          </div>
+        </label>`;
+      })
+      .join("");
+  }
+
+  function renderGrants() {
+    const host = $("grantsListHost");
+    const badge = $("tabGrantsBadge");
+    if (badge) {
+      if (state.grants.length > 0) {
+        badge.textContent = String(state.grants.length);
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+    renderGrantAccountChecklist("grantAccountsChecklist", [], null);
+    if (!host) return;
+    if (!state.grants.length) {
+      host.innerHTML = `<div class="pool-empty">暂无专属分发记录，可在左侧创建并分配独立账号。</div>`;
+      return;
+    }
+    const tierLabel = { auto: "自动(-fast)", priority: "⚡强制Fast", default: "仅标准" };
+    host.innerHTML = state.grants
+      .map((g) => {
+        const accs = g.assigned_accounts || [];
+        const chips = accs.length
+          ? accs
+              .map((a) => {
+                const pRem = a.quota_primary_used_pct != null ? `${Math.max(0, 100 - a.quota_primary_used_pct)}%` : "--";
+                return `<span class="grant-acc-chip mono">#${a.id} ${esc(a.label)} (${esc(a.status)} · 5h剩${pRem})</span>`;
+              })
+              .join("")
+          : `<span class="muted" style="font-size:12px">未分配账号（请点击编辑分配）</span>`;
+        const pills = [
+          `策略: ${g.locked_strategy}`,
+          `Fast: ${tierLabel[g.locked_service_tier] || g.locked_service_tier}`,
+          g.locked_rpm_limit ? `RPM ${g.locked_rpm_limit}` : "RPM不限",
+          g.locked_tpm_limit ? `TPM ${fmtNum(g.locked_tpm_limit)}` : "",
+          g.locked_daily_token_limit ? `日限 ${fmtNum(g.locked_daily_token_limit)}` : "",
+          g.locked_total_token_limit ? `总限 ${fmtNum(g.locked_total_token_limit)}` : "",
+          (g.locked_allowed_models || []).length ? `白名单: ${g.locked_allowed_models.join(",")}` : "全模型",
+          g.expires_at ? `到期 ${fmtTime(g.expires_at)}` : "长期有效",
+        ].filter(Boolean);
+        return `<div class="grant-card ${g.enabled ? "" : "disabled"}">
+          <div class="grant-card-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:14.5px">${esc(g.name)}</strong>
+              ${g.enabled ? `<span class="pool-badge pool-badge-ready">启用</span>` : `<span class="pool-badge pool-badge-disabled">已停用</span>`}
+              <span class="muted mono" style="font-size:11.5px">${esc(g.token_prefix)}</span>
+            </div>
+            <div class="mono" style="font-size:12px;color:#6ee7b7">
+              5h ${fmtUsd(g.usd_5h_remaining, 1)} · 7d ${fmtUsd(g.usd_7d_remaining, 0)} · 已省 ${fmtUsd(g.total_saved_usd, 2)}
+            </div>
+          </div>
+          ${g.notes ? `<div class="muted" style="font-size:12px">备注：${esc(g.notes)}</div>` : ""}
+          <div class="grant-acc-chips">${chips}</div>
+          <div class="grant-policy-pills mono">
+            ${pills.map((p) => `<span class="grant-policy-pill">${esc(p)}</span>`).join("")}
+          </div>
+          <div class="grant-card-foot">
+            <div class="muted mono" style="font-size:11.5px">
+              专属账号 ${g.assigned_ready_count}/${accs.length} · 自建 Key ${g.keys_count}/${g.max_api_keys}${g.last_accessed_at ? ` · 最近访问 ${fmtTime(g.last_accessed_at)}` : ""}
+            </div>
+            <div class="pool-row-actions">
+              <button type="button" class="btn btn-xs btn-secondary" data-grant-act="edit" data-id="${g.id}">⚙ 编辑 / 调配账号</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-grant-act="reset_token" data-id="${g.id}">🔁 重置令牌</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-grant-act="toggle" data-id="${g.id}" data-enabled="${g.enabled ? "1" : "0"}">${g.enabled ? "停用" : "启用"}</button>
+              <button type="button" class="btn btn-xs btn-danger" data-grant-act="delete" data-id="${g.id}">删除</button>
+            </div>
+          </div>
+        </div>`;
       })
       .join("");
   }
@@ -966,13 +1204,24 @@
   async function loadAccounts() {
     const params = new URLSearchParams();
     if ($("accSearchInput").value.trim()) params.set("search", $("accSearchInput").value.trim());
+    if ($("accScopeFilter") && $("accScopeFilter").value) params.set("scope", $("accScopeFilter").value);
     if ($("accGroupFilter").value) params.set("group_name", $("accGroupFilter").value);
     if (state.activeStatusPill) params.set("status", state.activeStatusPill);
     if ($("accQuotaFilter").value) params.set("quota_filter", $("accQuotaFilter").value);
     if ($("accFastFilter").value) params.set("fast_mode", $("accFastFilter").value);
     if ($("accSortSelect").value) params.set("sort_by", $("accSortSelect").value);
     state.accounts = await api(`/api/pool/accounts?${params.toString()}`);
+    if (!params.get("search") && !params.get("scope") && !params.get("group_name") && !params.get("status") && !params.get("quota_filter") && !params.get("fast_mode")) {
+      state.allAccounts = state.accounts;
+    }
     renderAccounts();
+  }
+
+  async function loadGrants() {
+    const [grants, allAccs] = await Promise.all([api("/api/pool/grants"), api("/api/pool/accounts")]);
+    state.grants = grants || [];
+    state.allAccounts = allAccs || [];
+    renderGrants();
   }
 
   async function fetchTasksRaw() {
@@ -994,9 +1243,19 @@
     renderKeys();
   }
 
-  async function loadLogs() {
-    const params = new URLSearchParams({ limit: "80" });
+  function buildLogsQueryParams(limit = 80) {
+    const params = new URLSearchParams({ limit: String(limit) });
     if ($("logStatusFilter").value) params.set("status_filter", $("logStatusFilter").value);
+    if ($("logKeyFilter") && $("logKeyFilter").value) params.set("api_key_id", $("logKeyFilter").value);
+    if ($("logAccountFilter") && $("logAccountFilter").value) params.set("pool_account_id", $("logAccountFilter").value);
+    if ($("logTierFilter") && $("logTierFilter").value) params.set("service_tier", $("logTierFilter").value);
+    if ($("logModelInput") && $("logModelInput").value.trim()) params.set("model", $("logModelInput").value.trim());
+    if ($("logSearchInput") && $("logSearchInput").value.trim()) params.set("search", $("logSearchInput").value.trim());
+    return params;
+  }
+
+  async function loadLogs() {
+    const params = buildLogsQueryParams(80);
     state.logs = await api(`/api/pool/logs?${params.toString()}`);
     renderLogs();
   }
@@ -1011,7 +1270,7 @@
   }
 
   async function refreshAll() {
-    await Promise.all([loadOverview(), loadAccounts(), loadTasks(), loadKeys(), loadLogs()]);
+    await Promise.all([loadOverview(), loadAccounts(), loadGrants(), loadTasks(), loadKeys(), loadLogs()]);
   }
 
   // Modals
@@ -1043,6 +1302,11 @@
     $("editKeyServiceTier").value = k.default_service_tier || "auto";
     $("editKeySticky").value = String(k.sticky_ttl_seconds ?? 600);
     $("editKeyRpm").value = String(k.rpm_limit ?? 0);
+    $("editKeyTpm").value = String(k.tpm_limit ?? 0);
+    $("editKeyDailyTok").value = String(k.daily_token_limit ?? 0);
+    $("editKeyTotalTok").value = String(k.total_token_limit ?? 0);
+    $("editKeyExpires").value = toDatetimeLocalValue(k.expires_at);
+    $("editKeyAllowedModels").value = (k.allowed_models || []).join(", ");
     $("editKeyExposeFast").checked = Boolean(k.expose_fast_models);
     $("editKeyUseProxy").checked = Boolean(k.use_account_proxy);
     $("editKeyEnabled").checked = Boolean(k.enabled);
@@ -1080,6 +1344,58 @@
     $("taskLogsModalTitle").textContent = `任务 #${t.id} 日志 · ${t.email} (${t.status})`;
     $("taskLogsModalPre").textContent = (t.logs && t.logs.length) ? t.logs.join("\n") : (t.message || "(暂无日志)");
     $("taskLogsModal").classList.remove("hidden");
+  }
+
+  async function openPolicyModal() {
+    try {
+      const pol = await api("/api/pool/policy");
+      state.policy = pol;
+      $("polSoftQuotaPct").value = String(pol.soft_quota_limit_pct ?? 90);
+      $("polCbThreshold").value = String(pol.circuit_breaker_threshold ?? 4);
+      $("polCbCooldown").value = String(pol.circuit_breaker_cooldown_minutes ?? 15);
+      $("polLogDays").value = String(pol.log_retention_days ?? 14);
+      $("polUsd5h").value = String(pol.window_5h_usd ?? 12);
+      $("polUsd7d").value = String(pol.window_7d_usd ?? 80);
+      $("polPriceIn").value = String(pol.price_input_per_m ?? 2.5);
+      $("polPriceCached").value = String(pol.price_cached_per_m ?? 0.25);
+      $("polPriceOut").value = String(pol.price_output_per_m ?? 10);
+      $("polFastMult").value = String(pol.fast_cost_multiplier ?? 2);
+      $("poolPolicyModal").classList.remove("hidden");
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  function openEditGrantModal(grantId) {
+    const g = state.grants.find((x) => x.id === Number(grantId));
+    if (!g) return;
+    $("editGrantId").value = String(g.id);
+    $("editGrantModalTitle").textContent = `编辑专属分发 #${g.id} · ${g.name}`;
+    $("editGrantName").value = g.name || "";
+    $("editGrantMaxKeys").value = String(g.max_api_keys || 3);
+    $("editGrantExpires").value = toDatetimeLocalValue(g.expires_at);
+    $("editGrantNotes").value = g.notes || "";
+    $("editGrantEnabled").checked = Boolean(g.enabled);
+    $("editGrantStrategy").value = g.locked_strategy || "quota_aware";
+    $("editGrantServiceTier").value = g.locked_service_tier || "auto";
+    $("editGrantRpm").value = String(g.locked_rpm_limit || 0);
+    $("editGrantTpm").value = String(g.locked_tpm_limit || 0);
+    $("editGrantDailyTok").value = String(g.locked_daily_token_limit || 0);
+    $("editGrantTotalTok").value = String(g.locked_total_token_limit || 0);
+    $("editGrantAllowedModels").value = (g.locked_allowed_models || []).join(", ");
+    $("editGrantExposeFast").checked = Boolean(g.locked_expose_fast_models);
+    $("editGrantUseProxy").checked = Boolean(g.locked_use_account_proxy);
+    renderGrantAccountChecklist("editGrantAccountsChecklist", g.assigned_account_ids || [], g.id);
+    $("editGrantModal").classList.remove("hidden");
+  }
+
+  function showGrantTokenBanner(sharePath, rawToken) {
+    const fullUrl = `${window.location.origin}${sharePath}`;
+    $("newGrantShareUrl").textContent = fullUrl;
+    $("newGrantRawToken").textContent = rawToken;
+    $("btnOpenGrantLink").href = fullUrl;
+    $("newGrantBanner").classList.remove("hidden");
+    $("newGrantBanner").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
   function toggleInlineNoVnc(forceExpand = null) {
@@ -1200,6 +1516,28 @@
         } else {
           toast(`#${id} 无法同步额度：${r.reason || "未知原因"}`, "err");
         }
+      } else if (act === "check_ip") {
+        const r = await api(`/api/pool/accounts/${id}/check-ip`);
+        state.ipCache[id] = r;
+        if (r.ok) {
+          toast(`#${id} 当前出口 IP: ${r.ip} (${[r.country, r.city].filter(Boolean).join("·") || "未知"}, ${r.latency_ms}ms)`);
+        } else {
+          toast(`#${id} 出口 IP 检测失败: ${r.error || "未知错误"}`, "err");
+        }
+        renderAccounts();
+        return;
+      } else if (act === "rotate_ip") {
+        const r = await api(`/api/pool/accounts/${id}/rotate-ip`, { method: "POST" });
+        toast(`#${id} 已切换代理 Session (Nonce #${r.session_nonce})，正在检测新出口 IP...`);
+        try {
+          const ipRes = await api(`/api/pool/accounts/${id}/check-ip`);
+          state.ipCache[id] = ipRes;
+          if (ipRes.ok) {
+            toast(`#${id} 新出口 IP: ${ipRes.ip} (${[ipRes.country, ipRes.city].filter(Boolean).join("·") || "未知"})`);
+          }
+        } catch {}
+        renderAccounts();
+        return;
       } else if (act === "refresh") {
         await api(`/api/pool/accounts/${id}/refresh`, { method: "POST" });
         toast(`#${id} SIWC AT 已刷新`);
@@ -1380,6 +1718,7 @@
     $("kpiTasksCard").addEventListener("click", () => switchTab("tasks"));
     $("btnJumpOnboard").addEventListener("click", () => switchTab("onboard"));
     $("btnJumpTasksFromJob").addEventListener("click", () => switchTab("tasks"));
+    $("btnOpenPolicyModal").addEventListener("click", () => openPolicyModal());
     $("btnRefreshPoolAll").addEventListener("click", () => refreshAll().then(() => toast("已刷新")).catch((e) => toast(e.message, "err")));
     $("btnCopyBaseUrl").addEventListener("click", () => copyText(`${window.location.origin}/v1`, "网关 Base URL"));
 
@@ -1426,6 +1765,7 @@
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => loadAccounts().catch(() => {}), 200);
     });
+    $("accScopeFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
     $("accGroupFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
     $("accQuotaFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
     $("accFastFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
@@ -1433,6 +1773,7 @@
 
     $("btnResetAccFilters").addEventListener("click", () => {
       $("accSearchInput").value = "";
+      $("accScopeFilter").value = "";
       $("accGroupFilter").value = "";
       $("accQuotaFilter").value = "";
       $("accFastFilter").value = "";
@@ -1598,6 +1939,11 @@
             expose_fast_models: $("editKeyExposeFast").checked,
             sticky_ttl_seconds: Number($("editKeySticky").value || 0),
             rpm_limit: Number($("editKeyRpm").value || 0),
+            tpm_limit: Number($("editKeyTpm").value || 0),
+            daily_token_limit: Number($("editKeyDailyTok").value || 0),
+            total_token_limit: Number($("editKeyTotalTok").value || 0),
+            expires_at: fromDatetimeLocalValue($("editKeyExpires").value),
+            allowed_models: parseCommaList($("editKeyAllowedModels").value),
             use_account_proxy: $("editKeyUseProxy").checked,
             enabled: $("editKeyEnabled").checked,
             model_aliases: aliases,
@@ -1618,6 +1964,202 @@
     const closeTaskLogs = () => $("taskLogsModal").classList.add("hidden");
     $("btnCloseTaskLogsModal").addEventListener("click", closeTaskLogs);
     $("btnCloseTaskLogsModalFooter").addEventListener("click", closeTaskLogs);
+
+    // Policy & Encrypted Backup Modal
+    const closePolicyModal = () => $("poolPolicyModal").classList.add("hidden");
+    $("btnClosePolicyModal").addEventListener("click", closePolicyModal);
+    $("btnClosePolicyModalFooter").addEventListener("click", closePolicyModal);
+    $("poolPolicyForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        const res = await api("/api/pool/policy", {
+          method: "PUT",
+          body: JSON.stringify({
+            soft_quota_limit_pct: Number($("polSoftQuotaPct").value || 90),
+            circuit_breaker_threshold: Number($("polCbThreshold").value || 4),
+            circuit_breaker_cooldown_minutes: Number($("polCbCooldown").value || 15),
+            log_retention_days: Number($("polLogDays").value || 14),
+            window_5h_usd: Number($("polUsd5h").value || 12),
+            window_7d_usd: Number($("polUsd7d").value || 80),
+            price_input_per_m: Number($("polPriceIn").value || 2.5),
+            price_cached_per_m: Number($("polPriceCached").value || 0.25),
+            price_output_per_m: Number($("polPriceOut").value || 10),
+            fast_cost_multiplier: Number($("polFastMult").value || 2),
+          }),
+        });
+        state.policy = res;
+        toast("号池策略与统一美元换算基准已保存 ✅");
+        await Promise.all([loadOverview(), loadAccounts(), loadGrants()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    $("btnExportPoolBackup").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/pool/backup/export", {
+          method: "POST",
+          body: JSON.stringify({ passphrase: $("backupPassphraseInput").value || null }),
+        });
+        $("backupBlobTextarea").value = res.encrypted_blob || "";
+        toast(`已导出 ${res.accounts_count} 个号池账号加密备份 ✅`);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    $("btnCopyBackupBlob").addEventListener("click", () => {
+      const txt = $("backupBlobTextarea").value.trim();
+      if (!txt) {
+        toast("请先导出加密备份", "err");
+        return;
+      }
+      copyText(txt, "加密备份密文");
+    });
+
+    $("btnDownloadBackupBlob").addEventListener("click", () => {
+      const txt = $("backupBlobTextarea").value.trim();
+      if (!txt) {
+        toast("请先导出加密备份", "err");
+        return;
+      }
+      const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `siwc-pool-backup-${new Date().toISOString().slice(0, 10)}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+
+    $("btnImportPoolBackup").addEventListener("click", async () => {
+      const blob = $("backupBlobTextarea").value.trim();
+      if (!blob) {
+        toast("请先粘贴加密备份密文", "err");
+        return;
+      }
+      try {
+        const res = await api("/api/pool/backup/import", {
+          method: "POST",
+          body: JSON.stringify({
+            encrypted_blob: blob,
+            passphrase: $("backupPassphraseInput").value || null,
+            overwrite_existing: $("backupOverwriteCheck").checked,
+            restore_policy: $("backupRestorePolicyCheck").checked,
+          }),
+        });
+        toast(`备份恢复完成：新增 ${res.created}、覆盖 ${res.updated}、跳过 ${res.skipped}`);
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    // Dedicated Share Grants (/share) CRUD
+    $("btnCopyGrantLink").addEventListener("click", () => copyText($("newGrantShareUrl").textContent, "专属分发链接"));
+    $("btnCopyGrantToken").addEventListener("click", () => copyText($("newGrantRawToken").textContent, "专属分发令牌"));
+    $("btnRefreshGrants").addEventListener("click", () => loadGrants().then(() => toast("专属分发列表已刷新")).catch((e) => toast(e.message, "err")));
+
+    $("createGrantForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const selectedAccIds = Array.from($("grantAccountsChecklist").querySelectorAll("input[type='checkbox']:checked")).map((el) => Number(el.value));
+      try {
+        const res = await api("/api/pool/grants", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("grantNameInput").value.trim(),
+            pool_account_ids: selectedAccIds,
+            max_api_keys: Number($("grantMaxKeysInput").value || 3),
+            expires_at: fromDatetimeLocalValue($("grantExpiresInput").value) || null,
+            notes: $("grantNotesInput").value.trim() || null,
+            locked_strategy: $("grantStrategySelect").value,
+            locked_service_tier: $("grantServiceTierSelect").value,
+            locked_expose_fast_models: $("grantExposeFastCheck").checked,
+            locked_use_account_proxy: $("grantUseProxyCheck").checked,
+            locked_rpm_limit: Number($("grantRpmInput").value || 0),
+            locked_tpm_limit: Number($("grantTpmInput").value || 0),
+            locked_daily_token_limit: Number($("grantDailyTokInput").value || 0),
+            locked_total_token_limit: Number($("grantTotalTokInput").value || 0),
+            locked_allowed_models: parseCommaList($("grantAllowedModelsInput").value),
+          }),
+        });
+        showGrantTokenBanner(res.share_path, res.share_token);
+        $("grantNameInput").value = "";
+        $("grantNotesInput").value = "";
+        toast(`专属分发「${res.grant.name}」已创建（已隔离 ${selectedAccIds.length} 个账号）`);
+        await Promise.all([loadOverview(), loadAccounts(), loadGrants()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    $("grantsListHost").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("button[data-grant-act]");
+      if (!btn) return;
+      const act = btn.dataset.grantAct;
+      const id = Number(btn.dataset.id);
+      if (act === "edit") {
+        openEditGrantModal(id);
+        return;
+      }
+      try {
+        if (act === "reset_token") {
+          if (!confirm("确定重置此专属分发令牌？旧分发链接与登录态会立即失效（用户已有 API Key 仍保留）。")) return;
+          const res = await api(`/api/pool/grants/${id}/reset-token`, { method: "POST" });
+          showGrantTokenBanner(res.share_path, res.share_token);
+          toast("专属分发令牌已重置，请复制新链接发送给用户");
+        } else if (act === "toggle") {
+          const cur = btn.dataset.enabled === "1";
+          await api(`/api/pool/grants/${id}`, { method: "PATCH", body: JSON.stringify({ enabled: !cur }) });
+          toast(cur ? "已停用此专属分发" : "已启用此专属分发");
+        } else if (act === "delete") {
+          if (!confirm("确定删除此专属分发？关联个人 API Key 会被删除，专属账号将自动释放回公共号池。")) return;
+          const r = await api(`/api/pool/grants/${id}`, { method: "DELETE" });
+          toast(`已删除分发，释放 ${r.released_accounts} 个账号回公共号池`);
+        }
+        await Promise.all([loadOverview(), loadAccounts(), loadGrants(), loadKeys()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+
+    const closeEditGrant = () => $("editGrantModal").classList.add("hidden");
+    $("btnCloseEditGrantModal").addEventListener("click", closeEditGrant);
+    $("btnCancelEditGrantModal").addEventListener("click", closeEditGrant);
+    $("editGrantForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const id = Number($("editGrantId").value);
+      const selectedAccIds = Array.from($("editGrantAccountsChecklist").querySelectorAll("input[type='checkbox']:checked")).map((el) => Number(el.value));
+      try {
+        await api(`/api/pool/grants/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name: $("editGrantName").value.trim(),
+            enabled: $("editGrantEnabled").checked,
+            max_api_keys: Number($("editGrantMaxKeys").value || 3),
+            expires_at: fromDatetimeLocalValue($("editGrantExpires").value),
+            notes: $("editGrantNotes").value.trim(),
+            pool_account_ids: selectedAccIds,
+            locked_strategy: $("editGrantStrategy").value,
+            locked_service_tier: $("editGrantServiceTier").value,
+            locked_expose_fast_models: $("editGrantExposeFast").checked,
+            locked_use_account_proxy: $("editGrantUseProxy").checked,
+            locked_rpm_limit: Number($("editGrantRpm").value || 0),
+            locked_tpm_limit: Number($("editGrantTpm").value || 0),
+            locked_daily_token_limit: Number($("editGrantDailyTok").value || 0),
+            locked_total_token_limit: Number($("editGrantTotalTok").value || 0),
+            locked_allowed_models: parseCommaList($("editGrantAllowedModels").value),
+          }),
+        });
+        closeEditGrant();
+        toast("专属分发配置已更新并同步至名下 API Key ✅");
+        await Promise.all([loadOverview(), loadAccounts(), loadGrants(), loadKeys()]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
 
     // Eligible Team-RT accounts + batch enqueue
     $("btnSearchEligible").addEventListener("click", () => loadEligibleAccounts().catch((e) => toast(e.message, "err")));
@@ -1817,7 +2359,7 @@
       btn.addEventListener("click", () => {
         const target = btn.dataset.snip;
         document.querySelectorAll(".pool-snip-tab").forEach((b) => b.classList.toggle("active", b === btn));
-        ["chat", "responses", "python"].forEach((k) => {
+        ["chat", "responses", "anthropic", "python"].forEach((k) => {
           const pane = $(`snipPane-${k}`);
           if (pane) pane.classList.toggle("hidden", k !== target);
         });
@@ -1847,6 +2389,11 @@
             expose_fast_models: $("keyExposeFastCheck").checked,
             sticky_ttl_seconds: Number($("keyStickyInput").value || 600),
             rpm_limit: Number($("keyRpmInput").value || 0),
+            tpm_limit: Number($("keyTpmInput").value || 0),
+            daily_token_limit: Number($("keyDailyTokInput").value || 0),
+            total_token_limit: Number($("keyTotalTokInput").value || 0),
+            expires_at: fromDatetimeLocalValue($("keyExpiresInput").value) || null,
+            allowed_models: parseCommaList($("keyAllowedModelsInput").value),
             use_account_proxy: $("keyUseProxyCheck").checked,
             model_aliases: aliases,
           }),
@@ -1911,6 +2458,20 @@
     });
 
     $("logStatusFilter").addEventListener("change", () => loadLogs().catch(() => {}));
+    $("logKeyFilter").addEventListener("change", () => loadLogs().catch(() => {}));
+    $("logAccountFilter").addEventListener("change", () => loadLogs().catch(() => {}));
+    $("logTierFilter").addEventListener("change", () => loadLogs().catch(() => {}));
+    let logSearchTimer = null;
+    const scheduleLogLoad = () => {
+      clearTimeout(logSearchTimer);
+      logSearchTimer = setTimeout(() => loadLogs().catch(() => {}), 220);
+    };
+    $("logModelInput").addEventListener("input", scheduleLogLoad);
+    $("logSearchInput").addEventListener("input", scheduleLogLoad);
+    $("btnExportLogsCsv").addEventListener("click", () => {
+      const params = buildLogsQueryParams(2000);
+      window.location.href = `/api/pool/logs/export.csv?${params.toString()}`;
+    });
     $("btnRefreshLogs").addEventListener("click", () => loadLogs().then(() => toast("日志已刷新")).catch(() => {}));
 
     // Admin login gate

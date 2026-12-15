@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from backend.crypto import utcnow
 from backend.database import SessionLocal
-from backend.models import GatewayApiKey, GatewayRequestLog, SiwcPoolAccount
+from backend.models import AppSetting, GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcShareGrant
 from backend.services.settings_service import (
     get_runtime_settings,
     normalize_proxy_for_curl,
@@ -45,8 +45,130 @@ def generate_gateway_api_key() -> tuple[str, str, str]:
     return raw, prefix, key_hash
 
 
+def generate_share_grant_token() -> tuple[str, str, str]:
+    """Return (raw_share_token, masked_prefix, sha256_hash)."""
+    raw = f"sh-tr-{secrets.token_urlsafe(28)}"
+    prefix = f"{raw[:12]}...{raw[-4:]}"
+    tok_hash = hash_gateway_api_key(raw)
+    return raw, prefix, tok_hash
+
+
 def hash_gateway_api_key(raw_key: str) -> str:
     return hashlib.sha256((raw_key or "").strip().encode("utf-8")).hexdigest()
+
+
+def parse_allowed_models(raw_json: str | None) -> list[str]:
+    if not raw_json or not raw_json.strip():
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Unified Pool Policy (Soft Quota Guard, Circuit Breaker, USD Equivalence)
+# ---------------------------------------------------------------------------
+
+POOL_POLICY_SETTING_KEY = "siwc_pool_policy"
+
+DEFAULT_POOL_POLICY: dict[str, Any] = {
+    "soft_quota_limit_pct": 90,
+    "circuit_breaker_threshold": 3,
+    "circuit_breaker_cooldown_minutes": 15,
+    "log_retention_days": 14,
+    # Unified USD equivalence yardstick across ALL accounts
+    "window_5h_usd": 12.0,
+    "window_7d_usd": 80.0,
+    "price_input_per_m": 2.5,
+    "price_cached_per_m": 0.25,
+    "price_output_per_m": 15.0,
+    "fast_cost_multiplier": 2.0,
+}
+
+
+def get_pool_policy(db: Session) -> dict[str, Any]:
+    policy = dict(DEFAULT_POOL_POLICY)
+    row = db.get(AppSetting, POOL_POLICY_SETTING_KEY)
+    if row and row.value:
+        try:
+            saved = json.loads(row.value)
+            if isinstance(saved, dict):
+                for k, default_v in DEFAULT_POOL_POLICY.items():
+                    if k in saved and saved[k] is not None:
+                        if isinstance(default_v, int):
+                            policy[k] = max(0, int(saved[k]))
+                        elif isinstance(default_v, float):
+                            policy[k] = max(0.0, float(saved[k]))
+        except Exception:
+            pass
+    policy["soft_quota_limit_pct"] = max(50, min(100, int(policy["soft_quota_limit_pct"])))
+    policy["circuit_breaker_threshold"] = max(1, min(20, int(policy["circuit_breaker_threshold"])))
+    policy["circuit_breaker_cooldown_minutes"] = max(1, min(180, int(policy["circuit_breaker_cooldown_minutes"])))
+    policy["log_retention_days"] = max(1, min(90, int(policy["log_retention_days"])))
+    return policy
+
+
+def save_pool_policy(db: Session, updates: dict[str, Any]) -> dict[str, Any]:
+    cur = get_pool_policy(db)
+    for k, default_v in DEFAULT_POOL_POLICY.items():
+        if k in updates and updates[k] is not None:
+            if isinstance(default_v, int):
+                cur[k] = int(updates[k])
+            elif isinstance(default_v, float):
+                cur[k] = round(float(updates[k]), 4)
+    cur["soft_quota_limit_pct"] = max(50, min(100, int(cur["soft_quota_limit_pct"])))
+    cur["circuit_breaker_threshold"] = max(1, min(20, int(cur["circuit_breaker_threshold"])))
+    cur["circuit_breaker_cooldown_minutes"] = max(1, min(180, int(cur["circuit_breaker_cooldown_minutes"])))
+    cur["log_retention_days"] = max(1, min(90, int(cur["log_retention_days"])))
+
+    row = db.get(AppSetting, POOL_POLICY_SETTING_KEY)
+    encoded = json.dumps(cur, ensure_ascii=False)
+    now = utcnow()
+    if row is None:
+        db.add(AppSetting(key=POOL_POLICY_SETTING_KEY, value=encoded, updated_at=now))
+    else:
+        row.value = encoded
+        row.updated_at = now
+    db.commit()
+    return cur
+
+
+def extract_usage_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int]:
+    """Return (input_tokens, cached_tokens, output_tokens) from OpenAI Responses/Chat usage dict."""
+    u = usage or {}
+    in_tok = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
+    out_tok = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
+    details = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
+    cached_tok = int(details.get("cached_tokens") or u.get("cache_read_input_tokens") or 0) if isinstance(details, dict) else 0
+    cached_tok = max(0, min(in_tok, cached_tok))
+    return in_tok, cached_tok, out_tok
+
+
+def estimate_request_cost_usd_micros(
+    input_tokens: int,
+    cached_tokens: int,
+    output_tokens: int,
+    service_tier: str | None = None,
+    policy: dict[str, Any] | None = None,
+) -> int:
+    """Compute unified API-equivalent cost in micro-USD ($1.00 = 1_000_000)."""
+    pol = policy or DEFAULT_POOL_POLICY
+    in_t = max(0, int(input_tokens or 0))
+    c_t = max(0, min(in_t, int(cached_tokens or 0)))
+    uncached_in = in_t - c_t
+    out_t = max(0, int(output_tokens or 0))
+    usd = (
+        (uncached_in / 1_000_000.0) * float(pol["price_input_per_m"])
+        + (c_t / 1_000_000.0) * float(pol["price_cached_per_m"])
+        + (out_t / 1_000_000.0) * float(pol["price_output_per_m"])
+    )
+    if (service_tier or "").lower() == "priority":
+        usd *= float(pol.get("fast_cost_multiplier", 2.0))
+    return max(0, int(round(usd * 1_000_000)))
 
 
 def parse_model_aliases(raw_json: str | None) -> dict[str, str]:
@@ -121,8 +243,11 @@ def resolve_model_and_service_tier(
 
     req_tier = normalize_service_tier(request_service_tier)
     key_tier = normalize_service_tier(key_default_service_tier)
-    if suffix_fast:
-        eff_tier: str | None = "priority"
+    if key_tier == "default":
+        # Admin/key explicitly locked to standard speed only — block Fast escalation
+        eff_tier: str | None = None
+    elif suffix_fast:
+        eff_tier = "priority"
     elif req_tier is not None:
         eff_tier = req_tier
     else:
@@ -141,12 +266,15 @@ class PoolSchedulerState:
         self._sticky: dict[str, tuple[int, float]] = {}
         # api_key_id -> deque[monotonic_ts]
         self._rpm_windows: dict[int, deque[float]] = defaultdict(deque)
+        # api_key_id -> deque[(monotonic_ts, tokens)]
+        self._tpm_windows: dict[int, deque[tuple[float, int]]] = defaultdict(deque)
 
     def reset(self) -> None:
         self._inflight.clear()
         self._rr_cursor.clear()
         self._sticky.clear()
         self._rpm_windows.clear()
+        self._tpm_windows.clear()
 
     def get_inflight(self, pool_account_id: int) -> int:
         return max(0, self._inflight.get(pool_account_id, 0))
@@ -176,6 +304,27 @@ class PoolSchedulerState:
             return False
         win.append(now)
         return True
+
+    def check_tpm(self, api_key_id: int, tpm_limit: int) -> bool:
+        if not tpm_limit or tpm_limit <= 0:
+            return True
+        now = time.monotonic()
+        win = self._tpm_windows[api_key_id]
+        cutoff = now - 60.0
+        while win and win[0][0] < cutoff:
+            win.popleft()
+        used = sum(tok for _, tok in win)
+        return used < tpm_limit
+
+    def record_tpm(self, api_key_id: int, tokens: int) -> None:
+        if tokens <= 0:
+            return
+        now = time.monotonic()
+        win = self._tpm_windows[api_key_id]
+        cutoff = now - 60.0
+        while win and win[0][0] < cutoff:
+            win.popleft()
+        win.append((now, int(tokens)))
 
     def get_sticky(self, sticky_key: str | None) -> int | None:
         if not sticky_key:
@@ -209,8 +358,15 @@ class PoolSchedulerState:
         forced_pool_account_id: int | None = None,
         exclude_ids: set[int] | None = None,
         prefer_fast: bool = False,
+        grant_id: int | None = None,
+        soft_quota_limit_pct: int = 90,
     ) -> list[SiwcPoolAccount]:
-        """Return ordered candidate pool accounts ready to serve a request."""
+        """Return ordered candidate pool accounts ready to serve a request.
+
+        Isolation rule:
+          - grant_id is None  -> Public pool ONLY (`assigned_grant_id IS NULL`).
+          - grant_id is int   -> Dedicated personal pool ONLY (`assigned_grant_id == grant_id`).
+        """
         now = utcnow()
         excl = exclude_ids or set()
 
@@ -218,12 +374,18 @@ class PoolSchedulerState:
             acc = db.get(SiwcPoolAccount, forced_pool_account_id)
             if acc is None or acc.id in excl or acc.status == "disabled":
                 return []
+            if grant_id is not None and acc.assigned_grant_id != grant_id:
+                return []
             return [acc]
 
         q = db.query(SiwcPoolAccount)
-        grp = (group_name or "").strip()
-        if grp and grp != "*":
-            q = q.filter(SiwcPoolAccount.group_name == grp)
+        if grant_id is not None:
+            q = q.filter(SiwcPoolAccount.assigned_grant_id == grant_id)
+        else:
+            q = q.filter(SiwcPoolAccount.assigned_grant_id.is_(None))
+            grp = (group_name or "").strip()
+            if grp and grp != "*":
+                q = q.filter(SiwcPoolAccount.group_name == grp)
 
         rows = q.all()
         eligible: list[SiwcPoolAccount] = []
@@ -270,12 +432,11 @@ class PoolSchedulerState:
             )
         elif strat == "round_robin":
             eligible.sort(key=lambda a: a.id)
-            rr_key = grp or "*"
+            rr_key = f"g{grant_id}" if grant_id is not None else ((group_name or "").strip() or "*")
             idx = self._rr_cursor[rr_key] % len(eligible)
             self._rr_cursor[rr_key] = (idx + 1) % max(1, len(eligible))
             eligible = eligible[idx:] + eligible[:idx]
         elif strat == "quota_aware":
-            # Route to account with most remaining quota headroom first
             eligible.sort(
                 key=lambda a: (
                     _eff_used(a),
@@ -286,7 +447,6 @@ class PoolSchedulerState:
                 )
             )
         elif strat == "soonest_reset":
-            # codex-lb Fill-First style: drain accounts whose 5h window resets soonest first
             eligible.sort(
                 key=lambda a: (
                     1 if _eff_used(a) >= 95 else 0,
@@ -297,7 +457,6 @@ class PoolSchedulerState:
                 )
             )
         else:
-            # Weighted least-inflight (default)
             eligible.sort(
                 key=lambda a: (
                     self.get_inflight(a.id) / max(1, a.weight or 1),
@@ -306,6 +465,13 @@ class PoolSchedulerState:
                     a.id,
                 )
             )
+
+        # Soft quota protection: prefer accounts below soft_quota_limit_pct first
+        if 50 <= soft_quota_limit_pct < 100:
+            under_soft = [a for a in eligible if _eff_used(a) < soft_quota_limit_pct]
+            over_soft = [a for a in eligible if _eff_used(a) >= soft_quota_limit_pct]
+            if under_soft:
+                eligible = under_soft + over_soft
 
         # If Fast mode was requested, prefer accounts that explicitly allow Fast mode
         if prefer_fast:
@@ -334,12 +500,20 @@ def aggregate_pool_models(
     group_name: str = "",
     aliases: dict[str, str] | None = None,
     expose_fast_models: bool = True,
+    grant_id: int | None = None,
+    include_all_scopes: bool = False,
+    allowed_models: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate deduplicated OpenAI-format model objects from active pool accounts + aliases + optional -fast variants."""
     q = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.status.in_(["ready", "cooling"]))
-    grp = (group_name or "").strip()
-    if grp and grp != "*":
-        q = q.filter(SiwcPoolAccount.group_name == grp)
+    if not include_all_scopes:
+        if grant_id is not None:
+            q = q.filter(SiwcPoolAccount.assigned_grant_id == grant_id)
+        else:
+            q = q.filter(SiwcPoolAccount.assigned_grant_id.is_(None))
+            grp = (group_name or "").strip()
+            if grp and grp != "*":
+                q = q.filter(SiwcPoolAccount.group_name == grp)
 
     by_slug: dict[str, dict[str, Any]] = {}
     any_fast_allowed = False
@@ -400,9 +574,17 @@ def aggregate_pool_models(
             "is_fast": alias_name.lower().endswith("-fast") or target_slug.lower().endswith("-fast"),
         }
 
-    # Listed non-fast first, then listed fast, then hidden models
+    items = list(by_slug.values())
+    if allowed_models:
+        allow_set = {m.strip().lower() for m in allowed_models if m.strip()}
+        if allow_set and "*" not in allow_set:
+            items = [
+                m for m in items
+                if m["id"].lower() in allow_set or str(m.get("base_model") or "").lower() in allow_set
+            ]
+
     return sorted(
-        by_slug.values(),
+        items,
         key=lambda x: (0 if x.get("visibility") == "list" else 2, 1 if x.get("is_fast") else 0, x["id"]),
     )
 
@@ -727,6 +909,210 @@ async def _open_upstream_responses_stream(
     return resp.status_code, hdrs, _iter_lines(), session
 
 
+def anthropic_messages_to_responses_payload(
+    body: dict[str, Any],
+    upstream_model: str,
+    *,
+    service_tier: str | None = None,
+) -> dict[str, Any]:
+    """Translate Anthropic /v1/messages request body into official OpenAI SIWC /v1/responses payload."""
+    instructions_parts: list[str] = []
+    sys_raw = body.get("system")
+    if isinstance(sys_raw, str) and sys_raw.strip():
+        instructions_parts.append(sys_raw)
+    elif isinstance(sys_raw, list):
+        for blk in sys_raw:
+            if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+                instructions_parts.append(str(blk["text"]))
+            elif isinstance(blk, str) and blk.strip():
+                instructions_parts.append(blk)
+
+    input_items: list[dict[str, Any]] = []
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = msg.get("content")
+
+        if isinstance(content, str):
+            input_items.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            input_items.append({"role": role, "content": ""})
+            continue
+
+        if role == "assistant":
+            text_parts: list[dict[str, Any]] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "text":
+                    text_parts.append({"type": "output_text", "text": str(blk.get("text") or "")})
+                elif btype == "tool_use":
+                    if text_parts:
+                        input_items.append({"role": "assistant", "content": text_parts})
+                        text_parts = []
+                    args_obj = blk.get("input")
+                    args_str = args_obj if isinstance(args_obj, str) else json.dumps(args_obj or {}, ensure_ascii=False)
+                    input_items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": str(blk.get("id") or f"toolu_{secrets.token_hex(6)}"),
+                            "name": str(blk.get("name") or ""),
+                            "arguments": args_str,
+                        }
+                    )
+            if text_parts:
+                input_items.append({"role": "assistant", "content": text_parts})
+        else:
+            user_parts: list[dict[str, Any]] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "text":
+                    user_parts.append({"type": "input_text", "text": str(blk.get("text") or "")})
+                elif btype == "image":
+                    src = blk.get("source") or {}
+                    if isinstance(src, dict):
+                        if src.get("type") == "base64" and src.get("data"):
+                            mt = src.get("media_type") or "image/png"
+                            user_parts.append({"type": "input_image", "image_url": f"data:{mt};base64,{src['data']}"})
+                        elif src.get("type") == "url" and src.get("url"):
+                            user_parts.append({"type": "input_image", "image_url": src["url"]})
+                elif btype == "tool_result":
+                    if user_parts:
+                        input_items.append({"role": "user", "content": user_parts})
+                        user_parts = []
+                    raw_out = blk.get("content")
+                    if isinstance(raw_out, str):
+                        out_str = raw_out
+                    elif isinstance(raw_out, list):
+                        out_str = "\n".join(
+                            str(x.get("text") or "") if isinstance(x, dict) else str(x) for x in raw_out
+                        )
+                    else:
+                        out_str = json.dumps(raw_out or "", ensure_ascii=False)
+                    input_items.append(
+                        {
+                            "type": "function_call_output",
+                            "call_id": str(blk.get("tool_use_id") or ""),
+                            "output": out_str,
+                        }
+                    )
+            if user_parts:
+                input_items.append({"role": "user", "content": user_parts})
+
+    payload: dict[str, Any] = {
+        "model": upstream_model,
+        "input": input_items,
+        "store": False,
+        "stream": True,
+    }
+    if instructions_parts:
+        payload["instructions"] = "\n\n".join(instructions_parts)
+    max_tok = body.get("max_tokens")
+    if isinstance(max_tok, int) and max_tok > 0:
+        payload["max_output_tokens"] = max_tok
+    if body.get("temperature") is not None:
+        payload["temperature"] = body["temperature"]
+    if body.get("top_p") is not None:
+        payload["top_p"] = body["top_p"]
+
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+        budget = int(thinking.get("budget_tokens") or 0)
+        effort = "high" if budget >= 8192 else ("medium" if budget >= 2048 else "low")
+        payload["reasoning"] = {"effort": effort}
+
+    raw_tools = body.get("tools")
+    if isinstance(raw_tools, list) and raw_tools:
+        r_tools = []
+        for t in raw_tools:
+            if not isinstance(t, dict) or not t.get("name"):
+                continue
+            r_tools.append(
+                {
+                    "type": "function",
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                }
+            )
+        if r_tools:
+            payload["tools"] = r_tools
+
+    tc = body.get("tool_choice")
+    if isinstance(tc, dict):
+        tct = tc.get("type")
+        if tct == "auto":
+            payload["tool_choice"] = "auto"
+        elif tct == "any":
+            payload["tool_choice"] = "required"
+        elif tct == "tool" and tc.get("name"):
+            payload["tool_choice"] = {"type": "function", "name": tc["name"]}
+
+    if service_tier in {"priority", "default", "flex"}:
+        payload["service_tier"] = service_tier
+    return payload
+
+
+def build_anthropic_message_from_response_obj(
+    response_obj: dict[str, Any],
+    *,
+    requested_model: str,
+    collected_text: str,
+    collected_reasoning: str,
+    collected_tool_calls: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build standard Anthropic /v1/messages non-streaming JSON from Responses completion."""
+    msg_id = str(response_obj.get("id") or f"msg_{secrets.token_hex(12)}")
+    if not msg_id.startswith("msg_"):
+        msg_id = f"msg_{msg_id}"
+    in_tok, cached_tok, out_tok = extract_usage_tokens(response_obj.get("usage"))
+
+    blocks: list[dict[str, Any]] = []
+    if collected_reasoning:
+        blocks.append({"type": "thinking", "thinking": collected_reasoning})
+    if collected_text:
+        blocks.append({"type": "text", "text": collected_text})
+    for tc in collected_tool_calls:
+        fn = tc.get("function") or {}
+        raw_args = fn.get("arguments") or "{}"
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except Exception:
+            parsed_args = {"raw": str(raw_args)}
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": str(tc.get("id") or f"toolu_{secrets.token_hex(6)}"),
+                "name": str(fn.get("name") or ""),
+                "input": parsed_args if isinstance(parsed_args, dict) else {"value": parsed_args},
+            }
+        )
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+
+    stop_reason = "tool_use" if collected_tool_calls else ("max_tokens" if response_obj.get("status") == "incomplete" else "end_turn")
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": requested_model,
+        "content": blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": max(0, in_tok - cached_tok),
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": cached_tok,
+            "output_tokens": out_tok,
+        },
+    }
+
+
 def _apply_account_failure(pool_account_id: int, exc: SiwcUpstreamError) -> None:
     """Persist account health transition after an upstream error (isolated DB session)."""
     db = SessionLocal()
@@ -747,15 +1133,21 @@ def _apply_account_failure(pool_account_id: int, exc: SiwcUpstreamError) -> None
             acc.cooldown_until = None
             acc.consecutive_errors = (acc.consecutive_errors or 0) + 1
         elif exc.category == "rate_limit":
+            pol = get_pool_policy(db)
             acc.consecutive_errors = (acc.consecutive_errors or 0) + 1
-            # Exponential cooldown: 5m -> 15m -> 30m (or Retry-After)
-            backoff = exc.retry_after_seconds or min(1800, 300 * (2 ** min(2, acc.consecutive_errors - 1)))
+            base_cd = max(60, int(pol["circuit_breaker_cooldown_minutes"]) * 60)
+            backoff = exc.retry_after_seconds or min(3600, base_cd * (2 ** min(2, acc.consecutive_errors - 1)))
             acc.status = "cooling"
             acc.cooldown_until = now + timedelta(seconds=backoff)
         elif exc.category == "retryable":
+            pol = get_pool_policy(db)
             acc.consecutive_errors = (acc.consecutive_errors or 0) + 1
+            if acc.consecutive_errors >= int(pol["circuit_breaker_threshold"]):
+                backoff = max(60, int(pol["circuit_breaker_cooldown_minutes"]) * 60)
+            else:
+                backoff = exc.retry_after_seconds or 60
             acc.status = "cooling"
-            acc.cooldown_until = now + timedelta(seconds=exc.retry_after_seconds or 60)
+            acc.cooldown_until = now + timedelta(seconds=backoff)
         # Note: bad_request does NOT change account status or cooldown
         acc.updated_at = now
         db.commit()
@@ -778,6 +1170,7 @@ def _record_success_and_log(
     ttft_ms: int | None = None,
     service_tier: str | None = None,
     input_tokens: int = 0,
+    cached_tokens: int = 0,
     output_tokens: int = 0,
     failover_attempts: int = 1,
     error_code: str | None = None,
@@ -787,12 +1180,21 @@ def _record_success_and_log(
     db = SessionLocal()
     try:
         now = utcnow()
+        pol = get_pool_policy(db)
+        eff_tier = service_tier or "default"
+        cost_micros = (
+            estimate_request_cost_usd_micros(input_tokens, cached_tokens, output_tokens, eff_tier, pol)
+            if status_code == 200
+            else 0
+        )
         if pool_account_id is not None and status_code == 200:
             acc = db.get(SiwcPoolAccount, pool_account_id)
             if acc is not None:
                 acc.total_requests = (acc.total_requests or 0) + 1
                 acc.total_input_tokens = (acc.total_input_tokens or 0) + input_tokens
+                acc.total_cached_tokens = (acc.total_cached_tokens or 0) + cached_tokens
                 acc.total_output_tokens = (acc.total_output_tokens or 0) + output_tokens
+                acc.total_cost_usd_micros = (acc.total_cost_usd_micros or 0) + cost_micros
                 acc.consecutive_errors = 0
                 acc.last_used_at = now
                 if ratelimit_headers:
@@ -802,11 +1204,14 @@ def _record_success_and_log(
                     acc.cooldown_until = None
                 acc.updated_at = now
         if api_key_id is not None:
+            scheduler_state.record_tpm(api_key_id, input_tokens + output_tokens)
             gk = db.get(GatewayApiKey, api_key_id)
             if gk is not None:
                 gk.total_requests = (gk.total_requests or 0) + 1
                 gk.total_input_tokens = (gk.total_input_tokens or 0) + input_tokens
+                gk.total_cached_tokens = (gk.total_cached_tokens or 0) + cached_tokens
                 gk.total_output_tokens = (gk.total_output_tokens or 0) + output_tokens
+                gk.total_cost_usd_micros = (gk.total_cost_usd_micros or 0) + cost_micros
                 gk.last_used_at = now
                 gk.updated_at = now
 
@@ -816,7 +1221,7 @@ def _record_success_and_log(
             endpoint=endpoint,
             requested_model=requested_model,
             upstream_model=upstream_model,
-            service_tier=service_tier or "default",
+            service_tier=eff_tier,
             stream=stream,
             status_code=status_code,
             error_code=error_code,
@@ -825,7 +1230,9 @@ def _record_success_and_log(
             latency_ms=latency_ms,
             ttft_ms=ttft_ms,
             input_tokens=input_tokens,
+            cached_tokens=cached_tokens,
             output_tokens=output_tokens,
+            est_cost_usd_micros=cost_micros,
             created_at=now,
         )
         db.add(log_row)
@@ -884,6 +1291,7 @@ async def open_gateway_responses_stream(
     sticky_ttl_seconds: int = 600,
     use_account_proxy: bool = True,
     forced_pool_account_id: int | None = None,
+    grant_id: int | None = None,
 ) -> OpenedGatewayStream:
     """Select an eligible SIWC account, open upstream /v1/responses SSE stream, with transparent failover."""
     tried_ids: set[int] = set()
@@ -896,6 +1304,7 @@ async def open_gateway_responses_stream(
         db = SessionLocal()
         try:
             runtime = get_runtime_settings(db)
+            policy = get_pool_policy(db)
             candidates = scheduler_state.select_candidates(
                 db,
                 group_name=group_name,
@@ -904,6 +1313,8 @@ async def open_gateway_responses_stream(
                 forced_pool_account_id=forced_pool_account_id,
                 exclude_ids=tried_ids,
                 prefer_fast=wants_fast,
+                grant_id=grant_id,
+                soft_quota_limit_pct=int(policy["soft_quota_limit_pct"]),
             )
             if not candidates:
                 break
@@ -1043,9 +1454,10 @@ async def open_gateway_responses_stream(
 async def consume_responses_stream_to_object(
     stream_handle: OpenedGatewayStream,
 ) -> dict[str, Any]:
-    """Consume an OpenedGatewayStream completely into {response, text, tool_calls, input_tokens, output_tokens}."""
+    """Consume an OpenedGatewayStream completely into {response, text, reasoning, tool_calls, input_tokens, cached_tokens, output_tokens}."""
     completed_obj: dict[str, Any] = {}
     text_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     tool_calls_map: dict[str, dict[str, Any]] = {}
     tool_calls_order: list[str] = []
 
@@ -1063,6 +1475,8 @@ async def consume_responses_stream_to_object(
             etype = ev.get("type")
             if etype == "response.output_text.delta":
                 text_chunks.append(str(ev.get("delta") or ""))
+            elif etype == "response.reasoning_summary_text.delta":
+                reasoning_chunks.append(str(ev.get("delta") or ""))
             elif etype == "response.output_item.added":
                 item = ev.get("item") or {}
                 if item.get("type") == "function_call":
@@ -1086,13 +1500,15 @@ async def consume_responses_stream_to_object(
     finally:
         await stream_handle.close()
 
-    usage = completed_obj.get("usage") or {}
+    in_tok, cached_tok, out_tok = extract_usage_tokens(completed_obj.get("usage"))
     return {
         "response": completed_obj,
         "text": "".join(text_chunks),
+        "reasoning": "".join(reasoning_chunks),
         "tool_calls": [tool_calls_map[k] for k in tool_calls_order],
-        "input_tokens": int(usage.get("input_tokens") or 0),
-        "output_tokens": int(usage.get("output_tokens") or 0),
+        "input_tokens": in_tok,
+        "cached_tokens": cached_tok,
+        "output_tokens": out_tok,
     }
 
 
@@ -1103,6 +1519,88 @@ def record_gateway_outcome(**kwargs: Any) -> None:
 # ---------------------------------------------------------------------------
 # Quota Burn-Rate Estimation & Overall Pool Health Monitor Engine
 # ---------------------------------------------------------------------------
+
+def check_api_key_guardrails(
+    db: Session,
+    gk: GatewayApiKey,
+    *,
+    requested_model: str = "",
+    upstream_model: str = "",
+) -> tuple[int, str, str] | None:
+    """Enforce key expiry, parent grant expiry/enabled, allowed models, TPM, daily & total token limits.
+
+    Returns None if allowed, or (http_status, error_code, message) if blocked.
+    """
+    now = utcnow()
+    if gk.expires_at is not None and gk.expires_at <= now:
+        return 401, "api_key_expired", "API key has expired"
+
+    # If this key belongs to a dedicated Share Grant, enforce parent grant status & locked limits
+    eff_rpm = gk.rpm_limit or 0
+    eff_tpm = getattr(gk, "tpm_limit", 0) or 0
+    eff_daily = getattr(gk, "daily_token_limit", 0) or 0
+    eff_total = getattr(gk, "total_token_limit", 0) or 0
+    allowed_models = parse_allowed_models(getattr(gk, "allowed_models_json", None))
+
+    if getattr(gk, "grant_id", None) is not None:
+        grant = db.get(SiwcShareGrant, gk.grant_id)
+        if grant is None or not grant.enabled:
+            return 403, "share_grant_disabled", "Allocated share grant has been disabled by administrator"
+        if grant.expires_at is not None and grant.expires_at <= now:
+            return 403, "share_grant_expired", "Allocated share grant has expired"
+        # Enforce admin-locked guardrails (strictly overrides any key value)
+        if grant.locked_rpm_limit > 0:
+            eff_rpm = grant.locked_rpm_limit
+        if grant.locked_tpm_limit > 0:
+            eff_tpm = grant.locked_tpm_limit
+        if grant.locked_daily_token_limit > 0:
+            eff_daily = grant.locked_daily_token_limit
+        if grant.locked_total_token_limit > 0:
+            eff_total = grant.locked_total_token_limit
+        locked_m = parse_allowed_models(grant.locked_allowed_models_json)
+        if locked_m:
+            allowed_models = locked_m
+
+    if allowed_models and (requested_model or upstream_model):
+        allow_set = {m.lower() for m in allowed_models}
+        if "*" not in allow_set:
+            req_l = (requested_model or "").strip().lower()
+            up_l = (upstream_model or "").strip().lower()
+            base_req = req_l[:-5] if (req_l.endswith("-fast") or req_l.endswith(":fast")) else req_l
+            if req_l not in allow_set and up_l not in allow_set and base_req not in allow_set:
+                return 403, "model_not_allowed", f"Model '{requested_model or upstream_model}' is not permitted for this API key"
+
+    if eff_tpm > 0 and not scheduler_state.check_tpm(gk.id, eff_tpm):
+        return 429, "tpm_limit_exceeded", f"API key TPM limit ({eff_tpm} tokens/min) exceeded"
+
+    if eff_total > 0:
+        used_tot = (gk.total_input_tokens or 0) + (gk.total_output_tokens or 0)
+        if used_tot >= eff_total:
+            return 429, "total_token_limit_exceeded", f"API key total token budget ({eff_total}) exhausted"
+
+    if eff_daily > 0:
+        from sqlalchemy import func
+
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_in, day_out = (
+            db.query(
+                func.coalesce(func.sum(GatewayRequestLog.input_tokens), 0),
+                func.coalesce(func.sum(GatewayRequestLog.output_tokens), 0),
+            )
+            .filter(
+                GatewayRequestLog.api_key_id == gk.id,
+                GatewayRequestLog.created_at >= day_start,
+                GatewayRequestLog.status_code >= 200,
+                GatewayRequestLog.status_code < 300,
+            )
+            .first()
+            or (0, 0)
+        )
+        if int(day_in or 0) + int(day_out or 0) >= eff_daily:
+            return 429, "daily_token_limit_exceeded", f"API key daily token budget ({eff_daily}) exhausted"
+
+    return None
+
 
 def build_account_log_stats_map(db: Session) -> tuple[dict[int, dict[str, Any]], float]:
     """Aggregate recent 5h & 24h GatewayRequestLog metrics per pool_account_id + pool avg pct/req."""
@@ -1124,7 +1622,11 @@ def build_account_log_stats_map(db: Session) -> tuple[dict[int, dict[str, Any]],
                 "ok_24h": 0,
                 "err_24h": 0,
                 "fast_req_24h": 0,
+                "in_24h": 0,
+                "cached_24h": 0,
+                "out_24h": 0,
                 "tok_24h": 0,
+                "cost_micros_24h": 0,
                 "lat_sum": 0,
                 "lat_cnt": 0,
                 "ttft_sum": 0,
@@ -1140,7 +1642,11 @@ def build_account_log_stats_map(db: Session) -> tuple[dict[int, dict[str, Any]],
             st["err_24h"] += 1
         if (lg.service_tier or "").lower() == "priority":
             st["fast_req_24h"] += 1
+        st["in_24h"] += lg.input_tokens or 0
+        st["cached_24h"] += getattr(lg, "cached_tokens", 0) or 0
+        st["out_24h"] += lg.output_tokens or 0
         st["tok_24h"] += (lg.input_tokens or 0) + (lg.output_tokens or 0)
+        st["cost_micros_24h"] += getattr(lg, "est_cost_usd_micros", 0) or 0
         if lg.latency_ms and lg.latency_ms > 0:
             st["lat_sum"] += lg.latency_ms
             st["lat_cnt"] += 1
@@ -1152,8 +1658,9 @@ def build_account_log_stats_map(db: Session) -> tuple[dict[int, dict[str, Any]],
         st["success_rate_24h"] = round(st["ok_24h"] * 100.0 / st["req_24h"], 1) if st["req_24h"] else None
         st["avg_latency_24h"] = int(st["lat_sum"] / st["lat_cnt"]) if st["lat_cnt"] else None
         st["avg_ttft_24h"] = int(st["ttft_sum"] / st["ttft_cnt"]) if st["ttft_cnt"] else None
+        st["cache_hit_rate_24h"] = round(st["cached_24h"] * 100.0 / st["in_24h"], 1) if st["in_24h"] > 0 else None
+        st["est_cost_usd_24h"] = round(st["cost_micros_24h"] / 1_000_000.0, 4)
 
-    # Estimate pool-wide average primary % consumed per successful 5h request (when data exists)
     pct_sum = 0.0
     req_sum = 0
     for acc in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.quota_primary_used_pct.isnot(None)).all():
@@ -1171,10 +1678,15 @@ def compute_account_quota_estimation(
     recent: dict[str, Any] | None = None,
     *,
     pool_avg_pct_per_req: float = 0.0,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute remaining quota headroom, hourly burn-rate, exhaustion forecast & est remaining calls."""
+    """Compute remaining quota headroom, unified USD value, hourly burn-rate & exhaustion forecast."""
     now = utcnow()
     rec = recent or {}
+    pol = policy or DEFAULT_POOL_POLICY
+    win5_usd = float(pol.get("window_5h_usd", 12.0))
+    win7_usd = float(pol.get("window_7d_usd", 80.0))
+
     p_used = acc.quota_primary_used_pct
     s_used = acc.quota_secondary_used_pct
     p_rem = max(0, 100 - p_used) if p_used is not None else None
@@ -1182,6 +1694,13 @@ def compute_account_quota_estimation(
 
     rems = [x for x in (p_rem, s_rem) if x is not None]
     eff_rem = min(rems) if rems else None
+
+    # Unified USD equivalence for 5h & 7d windows (same yardstick across every account)
+    usd_5h_rem = round(win5_usd * (p_rem / 100.0), 2) if p_rem is not None else None
+    usd_7d_rem = round(win7_usd * (s_rem / 100.0), 2) if s_rem is not None else None
+    usd_cands = [x for x in (usd_5h_rem, usd_7d_rem) if x is not None]
+    usd_eff_rem = round(min(usd_cands), 2) if usd_cands else None
+    actual_saved_usd = round((getattr(acc, "total_cost_usd_micros", 0) or 0) / 1_000_000.0, 4)
 
     hours_to_p_reset: float | None = None
     if acc.quota_primary_reset_at is not None:
@@ -1213,30 +1732,29 @@ def compute_account_quota_estimation(
             est_remaining_requests = max(1, int(round(eff_rem / pool_avg_pct_per_req)))
             est_basis = "pool_avg"
         else:
-            # Typical ChatGPT Business/Plus ~120 standard calls per 5h rolling window (~0.83%/call)
             est_remaining_requests = max(1, int(round(eff_rem * 1.2)))
             est_basis = "baseline"
 
+    usd_hint = f" · 约 ${usd_eff_rem:.2f}" if usd_eff_rem is not None else ""
     if acc.quota_limit_reached or (eff_rem is not None and eff_rem <= 0):
         risk_level = "exhausted"
-        summary_text = "已触达窗口上限，冷却待重置"
+        summary_text = "已触达窗口上限 ($0.00)，冷却待重置"
     elif eff_rem is None:
         risk_level = "unknown"
-        summary_text = "未同步 5h/7d 窗口（按实际调用统计）" if not acc.account_id else "点击「刷额度」获取 5h/7d 预估"
+        summary_text = "未同步 5h/7d 窗口（按实际调用折算）" if not acc.account_id else "点击「刷额度」获取 5h/7d 美元折算"
     elif eff_rem <= 10 or (will_exhaust_before_reset and (hours_to_exhaust or 99) <= 0.8):
         risk_level = "critical"
-        summary_text = f"紧张：预估约剩 {est_remaining_requests} 次" + (
+        summary_text = f"紧张：约剩 {est_remaining_requests} 次{usd_hint}" + (
             f" · ~{hours_to_exhaust}h 耗尽" if hours_to_exhaust is not None else ""
         )
     elif eff_rem <= 30 or will_exhaust_before_reset:
         risk_level = "warning"
-        summary_text = f"偏高：预估约剩 {est_remaining_requests} 次" + (
-            f" · 按速率 ~{hours_to_exhaust}h 耗尽" if hours_to_exhaust is not None else ""
+        summary_text = f"偏高：约剩 {est_remaining_requests} 次{usd_hint}" + (
+            f" · ~{hours_to_exhaust}h 耗尽" if hours_to_exhaust is not None else ""
         )
     else:
         risk_level = "healthy"
-        basis_hint = "" if est_basis == "actual_5h" else " (估算)"
-        summary_text = f"充裕：预估约剩 {est_remaining_requests} 次{basis_hint}" + (
+        summary_text = f"充裕：约剩 {est_remaining_requests} 次{usd_hint}" + (
             f" · {burn_rate_pct_per_hr}%/h" if burn_rate_pct_per_hr else " · 重置前安全"
         )
 
@@ -1244,6 +1762,12 @@ def compute_account_quota_estimation(
         "primary_remaining_pct": p_rem,
         "secondary_remaining_pct": s_rem,
         "effective_remaining_pct": eff_rem,
+        "usd_5h_remaining": usd_5h_rem,
+        "usd_5h_total": win5_usd,
+        "usd_7d_remaining": usd_7d_rem,
+        "usd_7d_total": win7_usd,
+        "usd_effective_remaining": usd_eff_rem,
+        "actual_saved_usd": actual_saved_usd,
         "burn_rate_pct_per_hr": burn_rate_pct_per_hr,
         "hours_to_exhaust_5h": hours_to_exhaust,
         "will_exhaust_before_reset": will_exhaust_before_reset,
@@ -1254,12 +1778,25 @@ def compute_account_quota_estimation(
     }
 
 
-def compute_pool_health_report(db: Session) -> dict[str, Any]:
-    """Comprehensive pool health score, diagnostics, alerts, 24h hourly trend & per-group health."""
+def compute_pool_health_report(
+    db: Session,
+    *,
+    grant_id: int | None = None,
+    public_only: bool = False,
+) -> dict[str, Any]:
+    """Comprehensive pool health score, USD headroom, Prompt Cache stats, 24h & 7d trends & group health."""
     from backend.crypto import dt_to_iso
 
     now = utcnow()
-    rows = db.query(SiwcPoolAccount).all()
+    policy = get_pool_policy(db)
+    q_acc = db.query(SiwcPoolAccount)
+    if grant_id is not None:
+        q_acc = q_acc.filter(SiwcPoolAccount.assigned_grant_id == grant_id)
+    elif public_only:
+        q_acc = q_acc.filter(SiwcPoolAccount.assigned_grant_id.is_(None))
+    rows = q_acc.all()
+    row_ids = {r.id for r in rows}
+
     stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db)
 
     dist = {
@@ -1276,9 +1813,16 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
     sec_rems: list[int] = []
     total_est_reqs = 0
     est_accounts = 0
+    usd_5h_rem_total = 0.0
+    usd_5h_cap_total = 0.0
+    usd_7d_rem_total = 0.0
+    usd_7d_cap_total = 0.0
+    usd_eff_avail_total = 0.0
+    total_saved_usd_micros = 0
+    public_accounts_count = 0
+    shared_accounts_count = 0
     fast_enabled_count = 0
     stale_quota_count = 0
-    expired_cooldown_count = 0
     high_usage_count = 0
     soonest_reset_at = None
     soonest_cooldown_end_at = None
@@ -1287,9 +1831,14 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
     inflight_snap = scheduler_state.snapshot_inflight()
 
     for r in rows:
+        if getattr(r, "assigned_grant_id", None) is None:
+            public_accounts_count += 1
+        else:
+            shared_accounts_count += 1
+        total_saved_usd_micros += getattr(r, "total_cost_usd_micros", 0) or 0
+
         st = r.status
         if st == "cooling" and r.cooldown_until is not None and r.cooldown_until <= now:
-            expired_cooldown_count += 1
             st = "ready"
         dist[st] = dist.get(st, 0) + 1
         if r.quota_limit_reached and st in {"ready", "cooling"}:
@@ -1309,14 +1858,25 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
             if r.quota_synced_at is None or (now - r.quota_synced_at) > timedelta(minutes=30):
                 stale_quota_count += 1
 
-        est = compute_account_quota_estimation(r, stats_map.get(r.id), pool_avg_pct_per_req=pool_avg_pct_per_req)
+        est = compute_account_quota_estimation(
+            r,
+            stats_map.get(r.id),
+            pool_avg_pct_per_req=pool_avg_pct_per_req,
+            policy=policy,
+        )
         if st in {"ready", "cooling"}:
             if est["primary_remaining_pct"] is not None:
                 prim_rems.append(est["primary_remaining_pct"])
                 if est["primary_remaining_pct"] <= 20:
                     high_usage_count += 1
+                usd_5h_rem_total += est["usd_5h_remaining"] or 0.0
+                usd_5h_cap_total += est["usd_5h_total"]
             if est["secondary_remaining_pct"] is not None:
                 sec_rems.append(est["secondary_remaining_pct"])
+                usd_7d_rem_total += est["usd_7d_remaining"] or 0.0
+                usd_7d_cap_total += est["usd_7d_total"]
+            if est["usd_effective_remaining"] is not None:
+                usd_eff_avail_total += est["usd_effective_remaining"]
             if est["est_remaining_requests"] is not None:
                 total_est_reqs += est["est_remaining_requests"]
                 est_accounts += 1
@@ -1336,6 +1896,7 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
                 "req_24h": 0,
                 "ok_24h": 0,
                 "est_reqs": 0,
+                "usd_5h_rem": 0.0,
             },
         )
         gb["total"] += 1
@@ -1344,6 +1905,7 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
         gb["inflight"] += inflight_snap.get(r.id, 0)
         if st in {"ready", "cooling"} and est["primary_remaining_pct"] is not None:
             gb["prim_rems"].append(est["primary_remaining_pct"])
+            gb["usd_5h_rem"] += est["usd_5h_remaining"] or 0.0
         if st in {"ready", "cooling"} and est["est_remaining_requests"] is not None:
             gb["est_reqs"] += est["est_remaining_requests"]
         rec = stats_map.get(r.id)
@@ -1351,23 +1913,45 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
             gb["req_24h"] += rec["req_24h"]
             gb["ok_24h"] += rec["ok_24h"]
 
-    # 24h logs analysis: hourly trend, error breakdown, model breakdown, TTFT & Fast share
+    # 7d logs query (covers both 24h & 7d daily trend in one DB pass)
+    cutoff_7d = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
     cutoff_24h = now - timedelta(hours=24)
-    logs_24h = db.query(GatewayRequestLog).filter(GatewayRequestLog.created_at >= cutoff_24h).all()
+    q_logs = db.query(GatewayRequestLog).filter(GatewayRequestLog.created_at >= cutoff_7d)
+    if grant_id is not None:
+        grant_key_ids = [
+            k.id for k in db.query(GatewayApiKey.id).filter(GatewayApiKey.grant_id == grant_id).all()
+        ]
+        if grant_key_ids or row_ids:
+            from sqlalchemy import or_
+
+            conds = []
+            if grant_key_ids:
+                conds.append(GatewayRequestLog.api_key_id.in_(grant_key_ids))
+            if row_ids:
+                conds.append(GatewayRequestLog.pool_account_id.in_(row_ids))
+            q_logs = q_logs.filter(or_(*conds))
+        else:
+            q_logs = q_logs.filter(GatewayRequestLog.id == -1)
+
+    logs_7d = q_logs.all()
+    logs_24h = [x for x in logs_7d if x.created_at >= cutoff_24h]
 
     req_24h = len(logs_24h)
     ok_24h = sum(1 for x in logs_24h if 200 <= x.status_code < 300)
     err_24h = req_24h - ok_24h
     fast_24h = sum(1 for x in logs_24h if (x.service_tier or "").lower() == "priority")
     in_24h = sum(x.input_tokens or 0 for x in logs_24h)
+    cached_24h = sum(getattr(x, "cached_tokens", 0) or 0 for x in logs_24h)
     out_24h = sum(x.output_tokens or 0 for x in logs_24h)
+    cost_micros_24h = sum(getattr(x, "est_cost_usd_micros", 0) or 0 for x in logs_24h)
     lat_vals = [x.latency_ms for x in logs_24h if x.latency_ms and x.latency_ms > 0]
     ttft_vals = [x.ttft_ms for x in logs_24h if x.ttft_ms and x.ttft_ms > 0]
     avg_lat = int(sum(lat_vals) / len(lat_vals)) if lat_vals else 0
     avg_ttft = int(sum(ttft_vals) / len(ttft_vals)) if ttft_vals else 0
     success_rate_24h = round(ok_24h * 100.0 / req_24h, 1) if req_24h else 100.0
+    cache_hit_rate_24h = round(cached_24h * 100.0 / in_24h, 1) if in_24h > 0 else 0.0
 
-    # Hourly buckets (last 24h, oldest -> newest)
+    # Hourly buckets (last 24h)
     base_hour = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
     hourly_buckets = [
         {"hour_label": (base_hour + timedelta(hours=i)).strftime("%H:00"), "ok": 0, "err": 0, "lat_sum": 0, "cnt": 0}
@@ -1392,17 +1976,62 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
         mkey = lg.upstream_model or lg.requested_model or "unknown"
         mb = model_map.setdefault(
             mkey,
-            {"model": mkey, "requests": 0, "ok": 0, "fast_requests": 0, "tokens": 0, "lat_sum": 0, "lat_cnt": 0},
+            {"model": mkey, "requests": 0, "ok": 0, "fast_requests": 0, "tokens": 0, "cached": 0, "in_tok": 0, "cost_micros": 0, "lat_sum": 0, "lat_cnt": 0},
         )
         mb["requests"] += 1
         if 200 <= lg.status_code < 300:
             mb["ok"] += 1
         if (lg.service_tier or "").lower() == "priority":
             mb["fast_requests"] += 1
+        mb["in_tok"] += lg.input_tokens or 0
+        mb["cached"] += getattr(lg, "cached_tokens", 0) or 0
         mb["tokens"] += (lg.input_tokens or 0) + (lg.output_tokens or 0)
+        mb["cost_micros"] += getattr(lg, "est_cost_usd_micros", 0) or 0
         if lg.latency_ms and lg.latency_ms > 0:
             mb["lat_sum"] += lg.latency_ms
             mb["lat_cnt"] += 1
+
+    # 7-day daily trend buckets
+    daily_buckets = [
+        {
+            "date_label": (cutoff_7d + timedelta(days=i)).strftime("%m-%d"),
+            "requests": 0,
+            "ok": 0,
+            "errors": 0,
+            "tokens": 0,
+            "in_tok": 0,
+            "cached": 0,
+            "cost_micros": 0,
+        }
+        for i in range(7)
+    ]
+    for lg in logs_7d:
+        d_idx = (lg.created_at.replace(hour=0, minute=0, second=0, microsecond=0) - cutoff_7d).days
+        if 0 <= d_idx < 7:
+            dbk = daily_buckets[d_idx]
+            dbk["requests"] += 1
+            if 200 <= lg.status_code < 300:
+                dbk["ok"] += 1
+            else:
+                dbk["errors"] += 1
+            dbk["in_tok"] += lg.input_tokens or 0
+            dbk["cached"] += getattr(lg, "cached_tokens", 0) or 0
+            dbk["tokens"] += (lg.input_tokens or 0) + (lg.output_tokens or 0)
+            dbk["cost_micros"] += getattr(lg, "est_cost_usd_micros", 0) or 0
+
+    daily_trend_7d = [
+        {
+            "date_label": d["date_label"],
+            "requests": d["requests"],
+            "ok": d["ok"],
+            "errors": d["errors"],
+            "tokens": d["tokens"],
+            "cached_tokens": d["cached"],
+            "cache_hit_rate": round(d["cached"] * 100.0 / d["in_tok"], 1) if d["in_tok"] > 0 else 0.0,
+            "est_cost_usd": round(d["cost_micros"] / 1_000_000.0, 3),
+        }
+        for d in daily_buckets
+    ]
 
     hourly_trend = [
         {
@@ -1425,17 +2054,15 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
             "success_rate": round(m["ok"] * 100.0 / m["requests"], 1) if m["requests"] else 100.0,
             "fast_requests": m["fast_requests"],
             "tokens": m["tokens"],
+            "cache_hit_rate": round(m["cached"] * 100.0 / m["in_tok"], 1) if m["in_tok"] > 0 else 0.0,
+            "est_cost_usd": round(m["cost_micros"] / 1_000_000.0, 3),
             "avg_latency_ms": int(m["lat_sum"] / m["lat_cnt"]) if m["lat_cnt"] else 0,
         }
         for m in sorted(model_map.values(), key=lambda x: -x["requests"])[:10]
     ]
 
-    # Composite Health Score (0 - 100)
     active_pool = max(0, dist["total"] - dist["disabled"])
-    if active_pool == 0:
-        avail_score = 0
-    else:
-        avail_score = int(round((dist["ready"] / active_pool) * 100))
+    avail_score = 0 if active_pool == 0 else int(round((dist["ready"] / active_pool) * 100))
 
     avg_5h_rem = round(sum(prim_rems) / len(prim_rems), 1) if prim_rems else None
     avg_7d_rem = round(sum(sec_rems) / len(sec_rems), 1) if sec_rems else None
@@ -1481,7 +2108,6 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
     else:
         grade, grade_label = "critical", "危险"
 
-    # Actionable Diagnostic Alerts
     alerts: list[dict[str, Any]] = []
     if dist["total"] == 0:
         alerts.append({
@@ -1524,7 +2150,7 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
             "severity": "warning",
             "code": "high_quota_usage",
             "title": f"{high_usage_count} 个账号 5h 额度已用 ≥ 80%",
-            "detail": "建议在 API Key 路由启用「额度优先 (quota_aware)」或关闭高耗号的 Fast 模式。",
+            "detail": f"当前软保护阈值为 {policy['soft_quota_limit_pct']}%，超过后将自动优先绕开。",
             "action_key": "filter_tight_quota",
             "action_label": "查看紧张账号",
         })
@@ -1543,7 +2169,7 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
             "severity": "info",
             "code": "stale_quota",
             "title": f"{stale_quota_count} 个主库关联账号额度超过 30 分钟未刷新",
-            "detail": "点击立即批量拉取最新 5h / 7d 窗口余量与重置倒计时。",
+            "detail": "点击立即批量拉取最新 5h / 7d 窗口余量与美元折算。",
             "action_key": "sync_quota_all",
             "action_label": "立即刷新额度",
         })
@@ -1562,6 +2188,7 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
             "reauth_required": gb["reauth_required"],
             "inflight": gb["inflight"],
             "avg_5h_remaining_pct": g_avg_5h,
+            "usd_5h_remaining": round(gb["usd_5h_rem"], 2),
             "est_remaining_requests": gb["est_reqs"],
             "requests_24h": gb["req_24h"],
             "success_rate_24h": g_sr,
@@ -1571,6 +2198,7 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
         "score": score,
         "grade": grade,
         "grade_label": grade_label,
+        "policy": policy,
         "dimensions": {
             "availability": avail_score,
             "quota": quota_score,
@@ -1581,6 +2209,14 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
         "headroom": {
             "avg_5h_remaining_pct": avg_5h_rem,
             "avg_7d_remaining_pct": avg_7d_rem,
+            "usd_5h_remaining_total": round(usd_5h_rem_total, 2) if prim_rems else None,
+            "usd_5h_capacity_total": round(usd_5h_cap_total, 2) if prim_rems else None,
+            "usd_7d_remaining_total": round(usd_7d_rem_total, 2) if sec_rems else None,
+            "usd_7d_capacity_total": round(usd_7d_cap_total, 2) if sec_rems else None,
+            "usd_effective_available_total": round(usd_eff_avail_total, 2) if (prim_rems or sec_rems) else None,
+            "total_saved_usd": round(total_saved_usd_micros / 1_000_000.0, 3),
+            "public_accounts_count": public_accounts_count,
+            "shared_accounts_count": shared_accounts_count,
             "total_est_remaining_requests": total_est_reqs if est_accounts > 0 else None,
             "est_accounts": est_accounts,
             "fast_enabled_count": fast_enabled_count,
@@ -1597,9 +2233,13 @@ def compute_pool_health_report(db: Session) -> dict[str, Any]:
             "fast_requests": fast_24h,
             "fast_share_pct": round(fast_24h * 100.0 / req_24h, 1) if req_24h else 0.0,
             "input_tokens": in_24h,
+            "cached_tokens": cached_24h,
+            "cache_hit_rate_pct": cache_hit_rate_24h,
             "output_tokens": out_24h,
+            "est_cost_usd_24h": round(cost_micros_24h / 1_000_000.0, 3),
         },
         "hourly_trend_24h": hourly_trend,
+        "daily_trend_7d": daily_trend_7d,
         "error_breakdown_24h": error_breakdown,
         "model_breakdown_24h": model_breakdown,
         "group_health": group_health,

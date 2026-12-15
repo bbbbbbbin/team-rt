@@ -48,6 +48,7 @@
           <code id="poolBaseUrlText" class="mono">/v1</code>
           <button type="button" class="btn btn-xs btn-ghost" id="btnCopyBaseUrl">复制</button>
         </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btnOpenPolicyModal">⚙ 策略与备份</button>
         <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshPoolAll">↻ 刷新</button>
         <a href="/" class="btn btn-sm btn-ghost">← 返回主控台</a>
       </div>
@@ -85,14 +86,14 @@
               <div class="health-metric-sub" id="kpiInflightSub">并发 0 · Key 0/0</div>
             </div>
             <div class="health-metric-box">
-              <div class="health-metric-label">池内均剩额度 &amp; 预估次数</div>
+              <div class="health-metric-label">全池可用折算额度 (5h / 7d 统一换算)</div>
               <div class="health-metric-val mono text-cyan" id="kpiQuotaAvg">-- / --</div>
-              <div class="health-metric-sub" id="kpiQuotaSub">预估可用次数待同步</div>
+              <div class="health-metric-sub" id="kpiQuotaSub">均剩额度与预估次数待同步</div>
             </div>
             <div class="health-metric-box">
-              <div class="health-metric-label">24h 调用 / 成功率 / TTFT</div>
+              <div class="health-metric-label">24h 调用 / 成功率 / Cache 命中</div>
               <div class="health-metric-val mono" id="kpiReq24h">0 · 100%</div>
-              <div class="health-metric-sub mono" id="kpiTok24h">TTFT 0ms · 0 tok · Fast 0%</div>
+              <div class="health-metric-sub mono" id="kpiTok24h">TTFT 0ms · Cache 0% · $0.00 · Fast 0%</div>
             </div>
             <div class="health-metric-box health-metric-clickable" id="kpiTasksCard" title="点击跳转任务队列">
               <div class="health-metric-label">Fast 通道 / 模型 / 队列</div>
@@ -136,11 +137,20 @@
             <div class="health-group-list" id="healthGroupList"></div>
           </div>
           <div class="health-subcard">
-            <h4>24h 模型分布 &amp; Fast 占比</h4>
+            <h4>24h 模型分布 / Cache / 折算美元</h4>
             <div class="health-mini-table-wrap">
               <table class="pool-table pool-table-compact">
-                <thead><tr><th>模型</th><th>调用</th><th>Fast</th><th>成功率</th><th>均耗时</th><th>Token</th></tr></thead>
+                <thead><tr><th>模型</th><th>调用</th><th>Fast</th><th>Cache</th><th>折算$</th><th>均耗时</th></tr></thead>
                 <tbody id="healthModelBreakdownTbody"><tr><td colspan="6" class="pool-empty">近 24h 暂无调用</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="health-subcard">
+            <h4>7 天调用 / 缓存 / 省钱趋势</h4>
+            <div class="health-mini-table-wrap">
+              <table class="pool-table pool-table-compact">
+                <thead><tr><th>日期</th><th>请求</th><th>成功</th><th>Cache%</th><th>折算$</th></tr></thead>
+                <tbody id="healthDailyTrendTbody"><tr><td colspan="5" class="pool-empty">近 7 天暂无记录</td></tr></tbody>
               </table>
             </div>
           </div>
@@ -152,16 +162,20 @@
       </div>
     </section>
 
-    <!-- Primary Tab Navigation (5 Tabs) -->
+    <!-- Primary Tab Navigation (6 Tabs) -->
     <nav class="pool-tabs" role="tablist">
       <button type="button" class="pool-tab active" data-tab="accounts">◈ 号池账号卡片</button>
+      <button type="button" class="pool-tab" data-tab="grants">
+        🎁 专属分发 (/share)
+        <span class="pool-tab-badge hidden" id="tabGrantsBadge">0</span>
+      </button>
       <button type="button" class="pool-tab" data-tab="onboard">⚡ SIWC 授权 &amp; OSS 开关</button>
       <button type="button" class="pool-tab" data-tab="tasks">
         📋 任务队列 &amp; noVNC
         <span class="pool-tab-badge hidden" id="tabTasksBadge">0</span>
       </button>
       <button type="button" class="pool-tab" data-tab="keys">🔑 API Key 与路由</button>
-      <button type="button" class="pool-tab" data-tab="playground">▶ 流式测试台 &amp; 模型</button>
+      <button type="button" class="pool-tab" data-tab="playground">▶ 流式测试台 &amp; 日志</button>
     </nav>
 
     <main class="pool-content">
@@ -182,6 +196,11 @@
         <div class="pool-filter-bar">
           <div class="pool-filter-inputs">
             <input type="text" id="accSearchInput" class="pool-input pool-search-wide" placeholder="搜标签 / 邮箱 / 空间 / 分组 / 模型 / 错误码 / #ID..." />
+            <select id="accScopeFilter" class="pool-select pool-select-compact">
+              <option value="">全部归属</option>
+              <option value="public">仅公共号池</option>
+              <option value="shared">仅专属分配</option>
+            </select>
             <select id="accGroupFilter" class="pool-select pool-select-compact">
               <option value="">全部分组</option>
             </select>
@@ -278,7 +297,130 @@
         </div>
       </section>
 
-      <!-- TAB 2: SIWC Onboarding & OSS Toggle -->
+      <!-- TAB 2: Dedicated Share Grants (/share) -->
+      <section id="tab-grants" class="pool-panel">
+        <div id="newGrantBanner" class="pool-secret-banner hidden">
+          <div style="min-width:0;flex:1">
+            <strong>专属分发链接已生成（令牌仅展示本次，请发给接收人）：</strong>
+            <code id="newGrantShareUrl" class="mono"></code>
+            <span class="muted mono" style="margin-left:8px;font-size:12px" id="newGrantRawToken"></span>
+          </div>
+          <div class="pool-split-row" style="flex-shrink:0">
+            <button type="button" class="btn btn-sm btn-primary" id="btnCopyGrantLink">复制分发链接</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnCopyGrantToken">仅复制令牌</button>
+            <a id="btnOpenGrantLink" href="/share" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">打开门户 ↗</a>
+          </div>
+        </div>
+
+        <div class="pool-two-col pool-two-col-grants">
+          <!-- Left: Create Share Grant -->
+          <div class="pool-card">
+            <div class="pool-card-head">
+              <div>
+                <h3>新建专属分发令牌（独立分配账号 · 与公共池严格隔离）</h3>
+                <p class="muted">勾选分配给个人的账号会立即移出公共号池；接收人打开 <code>/share</code> 输入令牌即可查看专属账号额度并自助生成自己的 API Key，其余路由与限流参数均由管理员锁死。</p>
+              </div>
+            </div>
+            <form id="createGrantForm" class="pool-form-stack">
+              <div class="pool-form-grid">
+                <label class="field">
+                  <span>接收人 / 分发名称</span>
+                  <input type="text" id="grantNameInput" placeholder="例如：张三 · 专属主力池" required />
+                </label>
+                <label class="field">
+                  <span>最多允许自建 API Key 数</span>
+                  <input type="number" id="grantMaxKeysInput" value="3" min="1" max="20" />
+                </label>
+                <label class="field">
+                  <span>令牌到期时间（留空=永不过期）</span>
+                  <input type="datetime-local" id="grantExpiresInput" />
+                </label>
+                <label class="field">
+                  <span>备注（对接收人可见）</span>
+                  <input type="text" id="grantNotesInput" placeholder="例如：仅供编程助手使用" />
+                </label>
+              </div>
+
+              <div class="field">
+                <span>选择专属分配的号池账号（勾选后移出公共号池）</span>
+                <div id="grantAccountsChecklist" class="grant-acc-checklist">
+                  <div class="muted" style="font-size:12px">加载号池账号中...</div>
+                </div>
+              </div>
+
+              <div class="grant-locked-box">
+                <div class="grant-locked-title">🔒 管理员锁定策略（个人端只读，不可修改）</div>
+                <div class="pool-form-grid">
+                  <label class="field">
+                    <span>锁定调度策略</span>
+                    <select id="grantStrategySelect">
+                      <option value="quota_aware">额度优先均衡 (quota_aware)</option>
+                      <option value="soonest_reset">先重置先消耗 (soonest_reset)</option>
+                      <option value="least_inflight">最小并发加权 (least_inflight)</option>
+                      <option value="round_robin">轮询 (round_robin)</option>
+                      <option value="priority">优先级优先 (priority)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>锁定 Fast 通道档位</span>
+                    <select id="grantServiceTierSelect">
+                      <option value="auto">跟随请求 / -fast 后缀 (auto)</option>
+                      <option value="priority">⚡ 强制 Fast (priority)</option>
+                      <option value="default">仅标准速度 (default · 禁Fast)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>锁定 RPM / TPM (0=不限)</span>
+                    <div class="pool-split-row">
+                      <input type="number" id="grantRpmInput" value="0" min="0" max="10000" placeholder="RPM" title="每分钟请求数上限" />
+                      <input type="number" id="grantTpmInput" value="0" min="0" max="100000000" placeholder="TPM" title="每分钟 Token 上限" />
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>锁定日 Token / 总 Token 上限 (0=不限)</span>
+                    <div class="pool-split-row">
+                      <input type="number" id="grantDailyTokInput" value="0" min="0" max="1000000000" placeholder="日上限" title="单日 Token 上限" />
+                      <input type="number" id="grantTotalTokInput" value="0" min="0" max="2000000000" placeholder="总上限" title="累计总 Token 上限" />
+                    </div>
+                  </label>
+                </div>
+                <label class="field" style="margin-top:8px">
+                  <span>锁定模型白名单（逗号分隔，留空=全部可用模型）</span>
+                  <input type="text" id="grantAllowedModelsInput" class="mono" placeholder="例如：gpt-6.2-sol, gpt-6.2-sol-fast" />
+                </label>
+                <div class="pool-split-row" style="margin-top:8px;flex-wrap:wrap;gap:14px">
+                  <label class="pool-checkbox-row" style="margin:0">
+                    <input type="checkbox" id="grantExposeFastCheck" checked />
+                    <span>允许暴露 *-fast 虚拟模型</span>
+                  </label>
+                  <label class="pool-checkbox-row" style="margin:0">
+                    <input type="checkbox" id="grantUseProxyCheck" checked />
+                    <span>强制账号代理隔离</span>
+                  </label>
+                </div>
+              </div>
+
+              <button type="submit" class="btn btn-primary">+ 创建专属分发令牌</button>
+            </form>
+          </div>
+
+          <!-- Right: Existing Share Grants List -->
+          <div class="pool-card">
+            <div class="pool-card-head">
+              <div>
+                <h3>已创建的专属分发列表</h3>
+                <p class="muted">可随时增减分配账号、调整锁定限流、重置分发令牌，或删除分发（账号自动回归公共号池）。</p>
+              </div>
+              <button type="button" class="btn btn-xs btn-secondary" id="btnRefreshGrants">↻ 刷新</button>
+            </div>
+            <div id="grantsListHost" class="grants-cards-list">
+              <div class="pool-empty">暂无专属分发记录</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SIWC Onboarding & OSS Toggle -->
       <section id="tab-onboard" class="pool-panel">
         <div id="browserJobCard" class="pool-job-card hidden">
           <div class="pool-job-head">
@@ -507,7 +649,25 @@
                     <input type="number" id="keyRpmInput" value="0" min="0" max="10000" title="RPM限流(0=不限)" />
                   </div>
                 </label>
+                <label class="field">
+                  <span>TPM / 日 Token 上限 (0=不限)</span>
+                  <div class="pool-split-row">
+                    <input type="number" id="keyTpmInput" value="0" min="0" max="100000000" title="每分钟 Token 上限" placeholder="TPM" />
+                    <input type="number" id="keyDailyTokInput" value="0" min="0" max="1000000000" title="每日 Token 上限" placeholder="日Token" />
+                  </div>
+                </label>
+                <label class="field">
+                  <span>总 Token 上限 / 到期时间</span>
+                  <div class="pool-split-row">
+                    <input type="number" id="keyTotalTokInput" value="0" min="0" max="2000000000" title="累计总 Token 上限" placeholder="总Token" />
+                    <input type="datetime-local" id="keyExpiresInput" title="Key 过期时间（留空永不过期）" />
+                  </div>
+                </label>
               </div>
+              <label class="field">
+                <span>模型白名单（逗号分隔，留空=全部可用模型）</span>
+                <input type="text" id="keyAllowedModelsInput" class="mono" placeholder="例如：gpt-6.2-sol, gpt-6.2-sol-fast" />
+              </label>
               <label class="pool-checkbox-row">
                 <input type="checkbox" id="keyExposeFastCheck" checked />
                 <span>在 /v1/models 中自动暴露 `*-fast` 模型条目（客户端下拉框直接切换 Fast）</span>
@@ -534,6 +694,7 @@
             <div class="pool-snippet-tabs">
               <button type="button" class="pool-snip-tab active" data-snip="chat">Chat + Fast (curl)</button>
               <button type="button" class="pool-snip-tab" data-snip="responses">Responses + Fast (curl)</button>
+              <button type="button" class="pool-snip-tab" data-snip="anthropic">Claude Code (/v1/messages)</button>
               <button type="button" class="pool-snip-tab" data-snip="python">Python OpenAI SDK</button>
             </div>
             <div class="pool-snippet-block" id="snipPane-chat">
@@ -549,6 +710,13 @@
                 <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetRespCurl">复制</button>
               </div>
               <pre id="snippetRespCurl" class="pool-code mono"></pre>
+            </div>
+            <div class="pool-snippet-block hidden" id="snipPane-anthropic">
+              <div class="pool-snippet-head">
+                <span>POST /v1/messages（Anthropic 协议兼容 · Claude Code 直连）</span>
+                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetAnthropicCurl">复制</button>
+              </div>
+              <pre id="snippetAnthropicCurl" class="pool-code mono"></pre>
             </div>
             <div class="pool-snippet-block hidden" id="snipPane-python">
               <div class="pool-snippet-head">
@@ -567,9 +735,9 @@
                 <th>名称 / 前缀</th>
                 <th>状态</th>
                 <th>分组 / 调度 / 粘性</th>
-                <th>Fast 策略 / 代理 / RPM</th>
-                <th>模型别名</th>
-                <th>调用 / Token</th>
+                <th>Fast / 限流护栏</th>
+                <th>白名单 / 别名</th>
+                <th>调用 / Token / Cache / $</th>
                 <th class="text-right">操作</th>
               </tr>
             </thead>
@@ -692,8 +860,22 @@
                 <option value="ok">仅成功 (2xx)</option>
                 <option value="error">仅失败 (4xx/5xx)</option>
               </select>
+              <select id="logKeyFilter" class="pool-select pool-select-compact">
+                <option value="">全部 API Key</option>
+              </select>
+              <select id="logAccountFilter" class="pool-select pool-select-compact">
+                <option value="">全部号池账号</option>
+              </select>
+              <select id="logTierFilter" class="pool-select pool-select-compact">
+                <option value="">全部通道</option>
+                <option value="priority">⚡ 仅 Fast</option>
+                <option value="default">仅标准</option>
+              </select>
+              <input type="text" id="logModelInput" class="pool-input pool-input-sm" placeholder="筛选模型..." />
+              <input type="text" id="logSearchInput" class="pool-input pool-input-sm" placeholder="搜错误码/接口..." />
             </div>
             <div class="pool-toolbar-right">
+              <button type="button" class="btn btn-sm btn-secondary" id="btnExportLogsCsv">⬇ 导出 CSV</button>
               <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshLogs">↻ 刷新日志</button>
             </div>
           </div>
@@ -707,12 +889,13 @@
                   <th>接口 / 模型 / 档位</th>
                   <th>状态 / 重试</th>
                   <th>TTFT / 总耗时</th>
-                  <th>Token (in/out)</th>
+                  <th>Token (in/cache/out)</th>
+                  <th>折算$</th>
                   <th>备注</th>
                 </tr>
               </thead>
               <tbody id="gatewayLogsTbody">
-                <tr><td colspan="8" class="pool-empty">暂无调用记录</td></tr>
+                <tr><td colspan="9" class="pool-empty">暂无调用记录</td></tr>
               </tbody>
             </table>
           </div>
@@ -822,7 +1005,25 @@
               <input type="number" id="editKeyRpm" min="0" max="10000" />
             </div>
           </label>
+          <label class="field">
+            <span>TPM / 日 Token 上限 (0=不限)</span>
+            <div class="pool-split-row">
+              <input type="number" id="editKeyTpm" min="0" max="100000000" />
+              <input type="number" id="editKeyDailyTok" min="0" max="1000000000" />
+            </div>
+          </label>
+          <label class="field">
+            <span>总 Token 上限 / 到期时间</span>
+            <div class="pool-split-row">
+              <input type="number" id="editKeyTotalTok" min="0" max="2000000000" />
+              <input type="datetime-local" id="editKeyExpires" />
+            </div>
+          </label>
         </div>
+        <label class="field">
+          <span>模型白名单（逗号分隔，留空=全部可用模型）</span>
+          <input type="text" id="editKeyAllowedModels" class="mono" placeholder="gpt-6.2-sol, gpt-6.2-sol-fast" />
+        </label>
         <label class="pool-checkbox-row">
           <input type="checkbox" id="editKeyExposeFast" />
           <span>在 /v1/models 中暴露 `*-fast` 虚拟模型</span>
@@ -889,6 +1090,192 @@
     </div>
   </div>
 
-  <script src="/static/pool.js?v=3"></script>
+  <!-- Pool Policy & Encrypted Backup Modal (#5, #9, #10) -->
+  <div id="poolPolicyModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide" style="max-height:90vh;overflow-y:auto">
+      <div class="pool-modal-head">
+        <h3>⚙ 号池调度策略 · 统一美元换算 · 加密备份</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnClosePolicyModal">✕</button>
+      </div>
+      <form id="poolPolicyForm" class="pool-form-stack">
+        <div class="grant-locked-box">
+          <div class="grant-locked-title">🛡 路由软保护、熔断器与日志留存</div>
+          <div class="pool-form-grid">
+            <label class="field">
+              <span>5h 额度软保护阈值 (%) — 超过后优先绕开</span>
+              <input type="number" id="polSoftQuotaPct" min="50" max="100" value="90" />
+            </label>
+            <label class="field">
+              <span>连续报错熔断次数阈值</span>
+              <input type="number" id="polCbThreshold" min="1" max="20" value="4" />
+            </label>
+            <label class="field">
+              <span>熔断自动冷却时长 (分钟)</span>
+              <input type="number" id="polCbCooldown" min="1" max="180" value="15" />
+            </label>
+            <label class="field">
+              <span>调用日志自动留存天数 (定时清理)</span>
+              <input type="number" id="polLogDays" min="1" max="90" value="14" />
+            </label>
+          </div>
+        </div>
+
+        <div class="grant-locked-box">
+          <div class="grant-locked-title">💵 统一美元换算基准（所有号池账号与总览使用同一把尺子）</div>
+          <div class="pool-form-grid">
+            <label class="field">
+              <span>单号满血 5h 窗口等效额度 (USD $)</span>
+              <input type="number" id="polUsd5h" step="0.5" min="0.1" max="1000" value="12" />
+            </label>
+            <label class="field">
+              <span>单号满血 7d 窗口等效额度 (USD $)</span>
+              <input type="number" id="polUsd7d" step="1" min="0.5" max="10000" value="80" />
+            </label>
+            <label class="field">
+              <span>Input / Cached 单价 ($ / 1M tok)</span>
+              <div class="pool-split-row">
+                <input type="number" id="polPriceIn" step="0.05" min="0" max="500" value="2.5" title="非缓存输入单价 $/1M" />
+                <input type="number" id="polPriceCached" step="0.05" min="0" max="500" value="0.25" title="Prompt Cache 命中单价 $/1M" />
+              </div>
+            </label>
+            <label class="field">
+              <span>Output 单价 ($ / 1M) · Fast 倍率</span>
+              <div class="pool-split-row">
+                <input type="number" id="polPriceOut" step="0.1" min="0" max="500" value="10" title="输出单价 $/1M" />
+                <input type="number" id="polFastMult" step="0.1" min="1" max="10" value="2" title="Fast(priority)通道倍率" />
+              </div>
+            </label>
+          </div>
+        </div>
+        <div class="pool-modal-footer" style="margin-top:4px">
+          <button type="submit" class="btn btn-primary">保存策略并重新折算</button>
+        </div>
+      </form>
+
+      <div class="grant-locked-box" style="margin-top:14px">
+        <div class="grant-locked-title">📦 SIWC 号池加密备份导出 / 迁移恢复（不含明文泄露）</div>
+        <div class="pool-split-row" style="margin-bottom:8px;flex-wrap:wrap">
+          <input type="password" id="backupPassphraseInput" placeholder="可选：自定义加密/解密口令（留空则使用本机主密钥）" style="flex:1;min-width:220px" />
+          <button type="button" class="btn btn-sm btn-secondary" id="btnExportPoolBackup">⬇ 导出加密备份</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnCopyBackupBlob">复制密文</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnDownloadBackupBlob">下载 .txt</button>
+        </div>
+        <textarea id="backupBlobTextarea" rows="4" class="mono" placeholder="导出后会显示加密备份密文；迁移恢复时请粘贴备份密文并点击下方「导入恢复号池」..."></textarea>
+        <div class="pool-step-actions" style="justify-content:space-between;margin-top:10px">
+          <div class="pool-split-row" style="flex-wrap:wrap;gap:14px">
+            <label class="pool-checkbox-row" style="margin:0">
+              <input type="checkbox" id="backupOverwriteCheck" />
+              <span>覆盖同 client_id 已有账号</span>
+            </label>
+            <label class="pool-checkbox-row" style="margin:0">
+              <input type="checkbox" id="backupRestorePolicyCheck" checked />
+              <span>同时恢复策略配置</span>
+            </label>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="btnImportPoolBackup">⬆ 导入恢复号池</button>
+        </div>
+      </div>
+
+      <div class="pool-modal-footer">
+        <button type="button" class="btn btn-secondary" id="btnClosePolicyModalFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Dedicated Share Grant Modal -->
+  <div id="editGrantModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide" style="max-height:90vh;overflow-y:auto">
+      <div class="pool-modal-head">
+        <h3 id="editGrantModalTitle">编辑专属分发</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseEditGrantModal">✕</button>
+      </div>
+      <form id="editGrantForm" class="pool-form-stack">
+        <input type="hidden" id="editGrantId" />
+        <div class="pool-form-grid">
+          <label class="field">
+            <span>接收人 / 分发名称</span>
+            <input type="text" id="editGrantName" required />
+          </label>
+          <label class="field">
+            <span>最多 API Key 数</span>
+            <input type="number" id="editGrantMaxKeys" min="1" max="20" />
+          </label>
+          <label class="field">
+            <span>到期时间（留空永不过期）</span>
+            <input type="datetime-local" id="editGrantExpires" />
+          </label>
+          <label class="field">
+            <span>备注</span>
+            <input type="text" id="editGrantNotes" />
+          </label>
+        </div>
+        <label class="pool-checkbox-row">
+          <input type="checkbox" id="editGrantEnabled" />
+          <span>启用此专属分发令牌（停用后该用户门户与自建 Key 均不可访问）</span>
+        </label>
+        <div class="field">
+          <span>调配专属账号（取消勾选将自动释放回公共号池）</span>
+          <div id="editGrantAccountsChecklist" class="grant-acc-checklist"></div>
+        </div>
+        <div class="grant-locked-box">
+          <div class="grant-locked-title">🔒 管理员锁定策略（修改后会立即同步至该用户全部已有 API Key）</div>
+          <div class="pool-form-grid">
+            <label class="field">
+              <span>锁定调度策略</span>
+              <select id="editGrantStrategy">
+                <option value="quota_aware">额度优先均衡 (quota_aware)</option>
+                <option value="soonest_reset">先重置先消耗 (soonest_reset)</option>
+                <option value="least_inflight">最小并发加权 (least_inflight)</option>
+                <option value="round_robin">轮询 (round_robin)</option>
+                <option value="priority">优先级优先 (priority)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>锁定 Fast 档位</span>
+              <select id="editGrantServiceTier">
+                <option value="auto">跟随请求 / -fast (auto)</option>
+                <option value="priority">⚡ 强制 Fast (priority)</option>
+                <option value="default">仅标准速度 (default)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>锁定 RPM / TPM</span>
+              <div class="pool-split-row">
+                <input type="number" id="editGrantRpm" min="0" max="10000" />
+                <input type="number" id="editGrantTpm" min="0" max="100000000" />
+              </div>
+            </label>
+            <label class="field">
+              <span>锁定日 Token / 总 Token</span>
+              <div class="pool-split-row">
+                <input type="number" id="editGrantDailyTok" min="0" max="1000000000" />
+                <input type="number" id="editGrantTotalTok" min="0" max="2000000000" />
+              </div>
+            </label>
+          </div>
+          <label class="field" style="margin-top:8px">
+            <span>锁定模型白名单（逗号分隔，留空=全部）</span>
+            <input type="text" id="editGrantAllowedModels" class="mono" />
+          </label>
+          <div class="pool-split-row" style="margin-top:8px;flex-wrap:wrap;gap:14px">
+            <label class="pool-checkbox-row" style="margin:0">
+              <input type="checkbox" id="editGrantExposeFast" />
+              <span>暴露 *-fast 虚拟模型</span>
+            </label>
+            <label class="pool-checkbox-row" style="margin:0">
+              <input type="checkbox" id="editGrantUseProxy" />
+              <span>强制账号代理隔离</span>
+            </label>
+          </div>
+        </div>
+        <div class="pool-modal-footer">
+          <button type="button" class="btn btn-secondary" id="btnCancelEditGrantModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存专属分发</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/pool.js?v=4"></script>
 </body>
 </html>
