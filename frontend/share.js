@@ -618,16 +618,19 @@
     tbody.innerHTML = state.logs
       .map((l) => {
         const ok = l.status_code >= 200 && l.status_code < 300;
-        const fastBadge = l.service_tier === "priority" ? ` <span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
+        const fastBadge = l.service_tier === "priority" ? `<span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
         return `<tr>
-          <td class="mono" style="font-size:12px">${fmtTime(l.created_at)}</td>
-          <td>${esc(l.api_key_name)}</td>
-          <td>${esc(l.pool_label)}</td>
-          <td class="mono" style="font-size:12px">${esc(l.endpoint)} · ${esc(l.requested_model || "-")}${fastBadge}</td>
-          <td><span class="pool-badge ${ok ? "pool-badge-ready" : "pool-badge-failed"}">${l.status_code}</span></td>
+          <td class="mono log-time-cell">${fmtTime(l.created_at)}</td>
+          <td style="white-space:nowrap">${esc(l.api_key_name)}</td>
+          <td style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.pool_label)}">${esc(l.pool_label)}</td>
+          <td class="mono log-endpoint-cell">
+            <div class="log-model-line"><span>${esc(l.requested_model || "-")}</span>${fastBadge}</div>
+            <div class="log-ep-sub">${esc(l.endpoint)}</div>
+          </td>
+          <td style="white-space:nowrap"><span class="pool-badge ${ok ? "pool-badge-ready" : "pool-badge-failed"}">${l.status_code}</span></td>
           <td class="mono log-timing-cell" style="font-size:12px">${renderShareLogTimingCell(l)}</td>
-          <td class="mono" style="font-size:12px">${l.input_tokens} / <span class="text-cyan">${l.cached_tokens || 0}</span> / ${l.output_tokens}</td>
-          <td class="mono" style="font-size:12px">${fmtUsd(l.est_cost_usd || 0, 4)}</td>
+          <td class="mono" style="font-size:12px;white-space:nowrap">${l.input_tokens} / <span class="text-cyan">${l.cached_tokens || 0}</span> / ${l.output_tokens}</td>
+          <td class="mono" style="font-size:12px;white-space:nowrap">${fmtUsd(l.est_cost_usd || 0, 4)}</td>
         </tr>`;
       })
       .join("");

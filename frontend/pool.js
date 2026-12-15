@@ -1371,18 +1371,26 @@
     tbody.innerHTML = state.logs
       .map((l) => {
         const ok = l.status_code >= 200 && l.status_code < 300;
-        const fastBadge = l.service_tier === "priority" ? ` <span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
+        const fastBadge = l.service_tier === "priority" ? `<span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
         const cPct = l.input_tokens > 0 && l.cached_tokens > 0 ? ` (${Math.round((l.cached_tokens * 100) / l.input_tokens)}%)` : "";
+        const modelStr = `${l.requested_model || "-"}${l.upstream_model && l.upstream_model !== l.requested_model ? ` → ${l.upstream_model}` : ""}`;
+        const noteFull = l.error_code ? `[${l.error_code}] ${l.error_message || ""}`.trim() : "OK";
+        const noteHtml = l.error_code
+          ? `<div class="log-note-text is-err" data-log-note-toggle="1" title="点击展开 / 收起完整报错信息">${esc(noteFull)}</div>`
+          : `<span class="muted" style="font-size:12px">OK</span>`;
         return `<tr>
-          <td class="mono" style="font-size:12px">${fmtTime(l.created_at)}</td>
-          <td>${esc(l.api_key_name)}</td>
-          <td>${esc(l.pool_label)}</td>
-          <td class="mono" style="font-size:12px">${esc(l.endpoint)} · ${esc(l.requested_model || "-")}${l.upstream_model && l.upstream_model !== l.requested_model ? ` → ${esc(l.upstream_model)}` : ""}${fastBadge}</td>
-          <td><span class="pool-badge ${ok ? "pool-badge-ready" : "pool-badge-failed"}">${l.status_code}</span>${l.failover_attempts > 1 ? ` <span class="muted mono">×${l.failover_attempts}</span>` : ""}</td>
+          <td class="mono log-time-cell">${fmtTime(l.created_at)}</td>
+          <td style="white-space:nowrap">${esc(l.api_key_name)}</td>
+          <td style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.pool_label)}">${esc(l.pool_label)}</td>
+          <td class="mono log-endpoint-cell">
+            <div class="log-model-line"><span>${esc(modelStr)}</span>${fastBadge}</div>
+            <div class="log-ep-sub">${esc(l.endpoint)}</div>
+          </td>
+          <td style="white-space:nowrap"><span class="pool-badge ${ok ? "pool-badge-ready" : "pool-badge-failed"}">${l.status_code}</span>${l.failover_attempts > 1 ? ` <span class="muted mono">×${l.failover_attempts}</span>` : ""}</td>
           <td class="mono log-timing-cell" style="font-size:12px">${renderLogTimingCell(l)}</td>
-          <td class="mono" style="font-size:12px">${l.input_tokens} / <span class="text-cyan">${l.cached_tokens || 0}${cPct}</span> / ${l.output_tokens}</td>
-          <td class="mono" style="font-size:12px">${fmtUsd(l.est_cost_usd || 0, 4)}</td>
-          <td class="muted" style="font-size:12px;max-width:200px;word-break:break-word">${esc(l.error_code ? `[${l.error_code}] ${l.error_message || ""}` : "OK")}</td>
+          <td class="mono" style="font-size:12px;white-space:nowrap">${l.input_tokens} / <span class="text-cyan">${l.cached_tokens || 0}${cPct}</span> / ${l.output_tokens}</td>
+          <td class="mono" style="font-size:12px;white-space:nowrap">${fmtUsd(l.est_cost_usd || 0, 4)}</td>
+          <td class="log-note-cell">${noteHtml}</td>
         </tr>`;
       })
       .join("");
@@ -3155,6 +3163,11 @@
       const params = buildLogsQueryParams(2000);
       window.location.href = `/api/pool/logs/export.csv?${params.toString()}`;
     });
+    $("gatewayLogsTbody").addEventListener("click", (ev) => {
+      const note = ev.target.closest("[data-log-note-toggle]");
+      if (note) note.classList.toggle("expanded");
+    });
+
     $("btnRefreshLogs").addEventListener("click", () => loadLogs().then(() => toast("日志已刷新")).catch(() => {}));
 
     // Admin login gate
