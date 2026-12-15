@@ -756,6 +756,112 @@ def chat_completions_to_responses_payload(
     if service_tier in {"priority", "default", "flex"}:
         payload["service_tier"] = service_tier
 
+    return sanitize_siwc_tools_payload(payload)
+
+
+SIWC_ALLOWED_TOOL_TYPES = {
+    "function",
+    "custom",
+    "web_search",
+    "namespace",
+    "programmatic_tool_calling",
+}
+
+
+def _sanitize_siwc_tool_item(tool: dict[str, Any], *, strip_defer_loading: bool = False) -> dict[str, Any] | None:
+    """Filter/normalize a single Responses tool entry to OpenAI SIWC's supported tool subset."""
+    if not isinstance(tool, dict):
+        return None
+    ttype = str(tool.get("type") or "").strip().lower()
+    if not ttype:
+        return None
+
+    # Normalize web_search_preview* -> web_search (SIWC supports 'web_search')
+    if ttype.startswith("web_search"):
+        cleaned = dict(tool)
+        cleaned["type"] = "web_search"
+        return cleaned
+
+    if ttype not in SIWC_ALLOWED_TOOL_TYPES:
+        return None
+
+    cleaned = dict(tool)
+    if strip_defer_loading:
+        cleaned.pop("defer_loading", None)
+
+    if ttype == "namespace" and isinstance(cleaned.get("tools"), list):
+        nested = []
+        for nt in cleaned["tools"]:
+            snt = _sanitize_siwc_tool_item(nt, strip_defer_loading=strip_defer_loading)
+            if snt is not None:
+                nested.append(snt)
+        if not nested:
+            return None
+        cleaned["tools"] = nested
+
+    return cleaned
+
+
+def sanitize_siwc_tools_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strip unsupported server-side tools (e.g. tool_search, file_search, code_interpreter, mcp)
+    rejected by OpenAI User Subscription Sharing (SIWC), while preserving function/custom/web_search/namespace.
+    """
+    raw_tools = payload.get("tools")
+    if isinstance(raw_tools, list):
+        had_tool_search = any(
+            isinstance(t, dict) and str(t.get("type") or "").strip().lower().startswith("tool_search")
+            for t in raw_tools
+        )
+        # Always strip defer_loading because SIWC does not support tool_search
+        sanitized: list[dict[str, Any]] = []
+        dropped_types: set[str] = set()
+        for t in raw_tools:
+            if not isinstance(t, dict):
+                continue
+            orig_type = str(t.get("type") or "").strip().lower()
+            s = _sanitize_siwc_tool_item(t, strip_defer_loading=True)
+            if s is not None:
+                sanitized.append(s)
+            elif orig_type:
+                dropped_types.add(orig_type)
+
+        if dropped_types or had_tool_search:
+            logger.debug("SIWC tool sanitizer stripped unsupported tool types: %s", sorted(dropped_types))
+
+        if sanitized:
+            payload["tools"] = sanitized
+        else:
+            payload.pop("tools", None)
+
+    # Also sanitize tool_choice if it targets a stripped tool type or if no tools remain
+    tc = payload.get("tool_choice")
+    if tc is not None:
+        if "tools" not in payload:
+            if tc != "none":
+                payload.pop("tool_choice", None)
+        elif isinstance(tc, dict):
+            tc_type = str(tc.get("type") or "").strip().lower()
+            if tc_type.startswith("web_search"):
+                tc_copy = dict(tc)
+                tc_copy["type"] = "web_search"
+                payload["tool_choice"] = tc_copy
+            elif tc_type and tc_type not in SIWC_ALLOWED_TOOL_TYPES and tc_type not in {"allowed_tools"}:
+                payload["tool_choice"] = "auto"
+
+    # Strip any historical tool_search_call / tool_search_output items from resumed Responses sessions
+    raw_input = payload.get("input")
+    if isinstance(raw_input, list):
+        filtered_input = [
+            it
+            for it in raw_input
+            if not (
+                isinstance(it, dict)
+                and str(it.get("type") or "").strip().lower() in {"tool_search_call", "tool_search_output"}
+            )
+        ]
+        if len(filtered_input) != len(raw_input):
+            payload["input"] = filtered_input
+
     return payload
 
 
@@ -778,7 +884,7 @@ def normalize_responses_payload(
             payload["service_tier"] = norm
         else:
             payload.pop("service_tier", None)
-    return payload
+    return sanitize_siwc_tools_payload(payload)
 
 
 def build_chat_completion_from_response_obj(
@@ -1035,7 +1141,18 @@ def anthropic_messages_to_responses_payload(
     if isinstance(raw_tools, list) and raw_tools:
         r_tools = []
         for t in raw_tools:
-            if not isinstance(t, dict) or not t.get("name"):
+            if not isinstance(t, dict):
+                continue
+            ttype = str(t.get("type") or "").strip().lower()
+            # Map Anthropic server web_search_* to SIWC web_search; drop server tool_search_* / bash_* / computer_*
+            if ttype.startswith("web_search"):
+                r_tools.append({"type": "web_search"})
+                continue
+            if ttype and ttype not in {"custom", "function"}:
+                # Server-side Anthropic built-in tool (e.g. tool_search_tool_regex_*, code_execution_*)
+                if not t.get("input_schema"):
+                    continue
+            if not t.get("name"):
                 continue
             r_tools.append(
                 {
@@ -1060,7 +1177,7 @@ def anthropic_messages_to_responses_payload(
 
     if service_tier in {"priority", "default", "flex"}:
         payload["service_tier"] = service_tier
-    return payload
+    return sanitize_siwc_tools_payload(payload)
 
 
 def build_anthropic_message_from_response_obj(
@@ -1337,8 +1454,8 @@ async def open_gateway_responses_stream(
         finally:
             db.close()
 
-        # Respect per-account allow_fast_mode guard
-        req_payload = dict(payload)
+        # Respect per-account allow_fast_mode guard & SIWC tool compatibility
+        req_payload = sanitize_siwc_tools_payload(dict(payload))
         eff_tier = str(req_payload.get("service_tier") or "default")
         if wants_fast and not allow_fast:
             req_payload.pop("service_tier", None)

@@ -1136,4 +1136,73 @@ def test_v4_dedicated_share_grant_strict_isolation(test_client, monkeypatch: pyt
     assert r_pub_reclaimed.headers.get("X-Pool-Account-Id") == str(ded_id)
 
 
+def test_siwc_tool_search_and_unsupported_tools_sanitized():
+    # 1. /v1/responses payload with tool_search, file_search, web_search_preview, defer_loading & namespace
+    resp_body = {
+        "model": "gpt-6.2-sol",
+        "input": [
+            {"role": "user", "content": "check files"},
+            {"type": "tool_search_call", "id": "ts_1", "arguments": "{}"},
+            {"type": "tool_search_output", "call_id": "ts_1", "output": "[]"},
+        ],
+        "tools": [
+            {"type": "tool_search"},
+            {"type": "file_search", "vector_store_ids": ["vs_1"]},
+            {"type": "web_search_preview", "search_context_size": "medium"},
+            {"type": "function", "name": "read_file", "defer_loading": True, "parameters": {"type": "object"}},
+            {"type": "custom", "name": "apply_patch", "description": "patch"},
+            {
+                "type": "namespace",
+                "name": "fs",
+                "tools": [
+                    {"type": "function", "name": "ls", "defer_loading": True, "parameters": {"type": "object"}},
+                    {"type": "tool_search"},
+                ],
+            },
+        ],
+        "tool_choice": {"type": "tool_search"},
+    }
+    norm = gateway_service.normalize_responses_payload(resp_body, "gpt-6.2-sol")
+    tool_types = [t["type"] for t in norm["tools"]]
+    assert tool_types == ["web_search", "function", "custom", "namespace"]
+    assert "defer_loading" not in norm["tools"][1]
+    assert len(norm["tools"][3]["tools"]) == 1
+    assert "defer_loading" not in norm["tools"][3]["tools"][0]
+    assert norm["tool_choice"] == "auto"
+    assert len(norm["input"]) == 1
+
+    # 2. /v1/chat/completions strips unsupported tools when mixed with function tools
+    chat_p = gateway_service.chat_completions_to_responses_payload(
+        {
+            "model": "gpt-6.2-sol",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "tool_search"},
+                {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+            ],
+        },
+        "gpt-6.2-sol",
+    )
+    assert [t["type"] for t in chat_p["tools"]] == ["function"]
+    assert chat_p["tools"][0]["name"] == "get_weather"
+
+    # 3. /v1/messages (Claude Code) drops server tool_search_tool_regex, maps web_search, keeps custom function
+    ant_p = gateway_service.anthropic_messages_to_responses_payload(
+        {
+            "model": "gpt-6.2-sol",
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"name": "Bash", "description": "run cmd", "input_schema": {"type": "object", "properties": {}}},
+            ],
+        },
+        "gpt-6.2-sol",
+    )
+    assert [t["type"] for t in ant_p["tools"]] == ["web_search", "function"]
+    assert ant_p["tools"][1]["name"] == "Bash"
+
+
+
 
