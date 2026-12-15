@@ -25,6 +25,7 @@ from backend.config import get_settings
 from backend.crypto import dt_to_iso, generate_totp, get_crypto, utcnow
 from backend.database import SessionLocal
 from backend.models import Account, BrowserProfile, LoginTask, SiwcPoolAccount, SiwcTask, Team, TeamMember
+from backend.services.ban_detection import detect_account_banned_reason
 from backend.services.browser_engine import cloak_spawn_args, ensure_cloak_binary, use_cloak_browser
 from backend.services.profile_service import (
     SLIM_BROWSER_ARGS,
@@ -124,6 +125,18 @@ def classify_siwc_error(
 
     code_l = code.lower()
     msg_l = message.lower()
+
+    if (
+        code_l in {"account_deactivated", "account_suspended", "user_deactivated", "workspace_deactivated", "account_banned"}
+        or any(k in msg_l for k in ("account has been deactivated", "account was deactivated", "account is suspended", "user is deactivated", "banned"))
+    ):
+        return SiwcUpstreamError(
+            message or "账号已被 OpenAI 封禁或停用",
+            status_code=status_code or 403,
+            code="account_banned",
+            category="ineligible",
+            raw_body=body_text[:600],
+        )
 
     if code_l == "subscription_sharing_user_not_eligible" or "not eligible for subscription sharing" in msg_l:
         return SiwcUpstreamError(
@@ -562,8 +575,114 @@ def resolve_pool_workspace_id(db: Session, pool_acc: SiwcPoolAccount) -> str | N
     return None
 
 
-async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str, Any]:
+_AUTO_RELOGIN_COOLDOWN_SEC = 6 * 3600  # Max 1 auto-relogin per account every 6 hours
+_AUTO_RELOGIN_LAST_TS: dict[int, float] = {}
+
+
+def _mark_linked_account_and_pool_banned(
+    db: Session,
+    linked: Account,
+    pool_acc: SiwcPoolAccount,
+    reason: str,
+) -> None:
+    now = utcnow()
+    clean_reason = (reason or "账号已被 OpenAI 封禁/停用")[:400]
+    linked.auth_status = "banned"
+    linked.last_error = f"账号已被封禁/停用：{clean_reason}"
+    linked.updated_at = now
+    for p in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.account_id == linked.id).all():
+        p.status = "ineligible"
+        p.last_error_code = "account_banned"
+        p.last_error = f"🚫 账号已被 OpenAI 封禁/停用：{clean_reason}"
+        p.cooldown_until = None
+        p.updated_at = now
+    db.commit()
+
+
+def _maybe_enqueue_auto_relogin(
+    db: Session,
+    linked: Account,
+    *,
+    trigger_reason: str,
+) -> tuple[bool, str]:
+    """Safely enqueue a web session re-login for a linked main account with ban & 6h anti-loop guards."""
+    from backend.models import LoginTask
+    from backend.services.token_service import detect_account_banned_reason
+
+    if linked.auth_status == "banned" or detect_account_banned_reason(linked.last_error or ""):
+        return False, "账号已标记封禁，已跳过自动重登"
+    if not linked.password_enc:
+        return False, "关联主号未保存登录密码，无法自动重登"
+
+    # Skip if already queued / running / waiting human
+    active_task = (
+        db.query(LoginTask)
+        .filter(
+            LoginTask.account_id == linked.id,
+            LoginTask.status.in_(["queued", "running", "needs_human"]),
+        )
+        .first()
+    )
+    if active_task is not None:
+        return True, f"主号 #{linked.id} 已在登录队列中 (#{active_task.id})，完成后将自动同步额度"
+
+    # Strict 6-hour cooldown (memory + DB check) to prevent infinite login loops
+    now_m = time.monotonic()
+    last_m = _AUTO_RELOGIN_LAST_TS.get(linked.id, 0.0)
+    if last_m > 0 and (now_m - last_m) < _AUTO_RELOGIN_COOLDOWN_SEC:
+        return False, "6 小时内已自动尝试重登过该主号，已跳过防循环（可手动点「🔑 重登主号」）"
+
+    cutoff_6h = utcnow() - timedelta(hours=6)
+    recent_task = (
+        db.query(LoginTask)
+        .filter(
+            LoginTask.account_id == linked.id,
+            LoginTask.created_at >= cutoff_6h,
+            LoginTask.message.like("%自动触发网页重登%"),
+        )
+        .first()
+    )
+    if recent_task is not None:
+        _AUTO_RELOGIN_LAST_TS[linked.id] = now_m
+        return False, "6 小时内已自动尝试重登过该主号，已跳过防循环（可手动点「🔑 重登主号」）"
+
+    task = LoginTask(
+        account_id=linked.id,
+        mode="session_only",
+        force_relogin=True,
+        status="queued",
+        step="queued",
+        message=f"SIWC 号池额度同步失效，自动触发网页重登（{trigger_reason[:80]}）",
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    _AUTO_RELOGIN_LAST_TS[linked.id] = now_m
+    try:
+        from backend.services.login_worker import login_queue
+
+        login_queue.notify()
+    except Exception:
+        pass
+    write_log(
+        db,
+        "auth",
+        f"SIWC 号池额度同步发现主号 #{linked.id} ({linked.email}) 会话失效，已自动加入网页重登队列 (Task #{task.id})",
+        target=linked.email,
+    )
+    return True, f"主号 #{linked.id} 网页会话失效，已自动加入重登队列 (Task #{task.id})，登录成功后将自动刷新额度"
+
+
+async def sync_pool_account_quota(
+    db: Session,
+    pool_account_id: int,
+    *,
+    auto_relogin: bool | None = None,
+) -> dict[str, Any]:
     """Refresh 5h/7d ChatGPT plan quota windows for a SIWC pool account via linked ChatGPT AT."""
+    from backend.services.gateway_service import get_pool_policy
+    from backend.services.token_service import detect_account_banned_reason
+
     pool_acc = db.get(SiwcPoolAccount, pool_account_id)
     if pool_acc is None:
         return {"ok": False, "reason": "not_found"}
@@ -583,9 +702,27 @@ async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str
     if linked is None:
         return {"ok": False, "supported": False, "reason": "关联的主库账号已不存在"}
 
+    if auto_relogin is None:
+        auto_relogin = bool(get_pool_policy(db).get("auto_relogin_on_quota_fail", True))
+
+    # Immediate short-circuit if account is already known banned
+    ban_why = (
+        (linked.last_error or "账号已封禁")
+        if linked.auth_status == "banned"
+        else detect_account_banned_reason(linked.last_error or "")
+    )
+    if ban_why:
+        _mark_linked_account_and_pool_banned(db, linked, pool_acc, str(ban_why))
+        return {
+            "ok": False,
+            "banned": True,
+            "reason": f"🚫 账号已被 OpenAI 封禁/停用：{ban_why}",
+        }
+
     crypto = get_crypto()
     now = utcnow()
     chatgpt_at = crypto.decrypt(linked.access_token_enc) if linked.access_token_enc else None
+    refresh_err_text = ""
     if (not chatgpt_at or (linked.at_expires_at and linked.at_expires_at <= now + timedelta(minutes=2))) and (
         linked.refresh_token_enc or linked.session_token_enc
     ):
@@ -596,10 +733,23 @@ async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str
             db.refresh(linked)
             chatgpt_at = crypto.decrypt(linked.access_token_enc) if linked.access_token_enc else None
         except Exception as exc:
+            refresh_err_text = str(exc)
             logger.debug("sync_pool_account_quota refresh linked acc=%s failed: %s", linked.id, exc)
+            ban_hit = detect_account_banned_reason(refresh_err_text)
+            if ban_hit:
+                _mark_linked_account_and_pool_banned(db, linked, pool_acc, ban_hit)
+                return {"ok": False, "banned": True, "reason": f"🚫 账号已被 OpenAI 封禁/停用：{ban_hit}"}
 
     if not chatgpt_at:
-        return {"ok": False, "supported": False, "reason": "关联主库账号暂无有效 ChatGPT AT（需先在主控台获取/刷新 AT）"}
+        if auto_relogin:
+            enq_ok, enq_msg = _maybe_enqueue_auto_relogin(db, linked, trigger_reason=refresh_err_text or "缺少有效网页 AT")
+            return {
+                "ok": False,
+                "supported": True,
+                "auto_relogin_enqueued": enq_ok,
+                "reason": enq_msg,
+            }
+        return {"ok": False, "supported": False, "reason": "关联主库账号暂无有效 ChatGPT AT（需先在主控台或点「🔑 重登主号」获取 AT）"}
 
     runtime = get_runtime_settings(db)
     use_px = pool_acc.use_proxy
@@ -624,6 +774,11 @@ async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str
                 impersonate=runtime.default_impersonate or "chrome131",
             )
     except SiwcUpstreamError as exc:
+        ban_hit = detect_account_banned_reason(f"{exc.code} {exc} {exc.raw_body}")
+        if ban_hit or exc.code == "account_banned":
+            _mark_linked_account_and_pool_banned(db, linked, pool_acc, ban_hit or str(exc))
+            return {"ok": False, "banned": True, "reason": f"🚫 账号已被 OpenAI 封禁/停用：{ban_hit or exc}"}
+
         # One fallback attempt if linked AT was revoked but linked account still has RT/ST
         if exc.category == "reauth" and (linked.refresh_token_enc or linked.session_token_enc):
             try:
@@ -642,9 +797,22 @@ async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str
                             impersonate=runtime.default_impersonate or "chrome131",
                         )
                 else:
+                    if auto_relogin:
+                        enq_ok, enq_msg = _maybe_enqueue_auto_relogin(db, linked, trigger_reason=str(exc))
+                        return {"ok": False, "auto_relogin_enqueued": enq_ok, "reason": enq_msg}
                     return {"ok": False, "reason": str(exc)}
             except Exception as exc2:
+                ban_hit2 = detect_account_banned_reason(str(exc2))
+                if ban_hit2:
+                    _mark_linked_account_and_pool_banned(db, linked, pool_acc, ban_hit2)
+                    return {"ok": False, "banned": True, "reason": f"🚫 账号已被 OpenAI 封禁/停用：{ban_hit2}"}
+                if auto_relogin:
+                    enq_ok, enq_msg = _maybe_enqueue_auto_relogin(db, linked, trigger_reason=str(exc2))
+                    return {"ok": False, "auto_relogin_enqueued": enq_ok, "reason": enq_msg}
                 return {"ok": False, "reason": str(exc2)}
+        elif exc.category == "reauth" and auto_relogin:
+            enq_ok, enq_msg = _maybe_enqueue_auto_relogin(db, linked, trigger_reason=str(exc))
+            return {"ok": False, "auto_relogin_enqueued": enq_ok, "reason": enq_msg}
         else:
             return {"ok": False, "reason": str(exc)}
 
@@ -668,7 +836,7 @@ async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str
     pool_acc.quota_source = "wham"
     pool_acc.quota_synced_at = now
 
-    if limit_reached and pool_acc.status == "ready":
+    if limit_reached and pool_acc.status in {"ready", "cooling"}:
         reset_target = qdata["primary_reset_at"] or qdata["secondary_reset_at"] or (now + timedelta(minutes=30))
         if reset_target > now:
             pool_acc.status = "cooling"
@@ -989,23 +1157,37 @@ async def probe_pool_account(
             pool_acc.last_error_code = exc.code or exc.category
             pool_acc.last_error = str(exc)
             pool_acc.consecutive_errors = (pool_acc.consecutive_errors or 0) + 1
-            if exc.category == "ineligible":
-                pool_acc.status = "ineligible"
-                pool_acc.cooldown_until = None
-            elif exc.category == "rate_limit":
-                pool_acc.status = "cooling"
-                pool_acc.cooldown_until = now + timedelta(seconds=exc.retry_after_seconds or 300)
-            elif exc.category == "reauth":
-                pool_acc.status = "reauth_required"
-                pool_acc.cooldown_until = None
-            pool_acc.updated_at = now
-            db.commit()
+            ban_hit = detect_account_banned_reason(f"{exc.code} {exc} {exc.raw_body}")
+            if exc.code == "account_banned" or ban_hit:
+                linked = db.get(Account, pool_acc.account_id) if pool_acc.account_id else None
+                if linked is not None:
+                    _mark_linked_account_and_pool_banned(db, linked, pool_acc, ban_hit or str(exc))
+                else:
+                    pool_acc.status = "ineligible"
+                    pool_acc.cooldown_until = None
+                    pool_acc.last_error_code = "account_banned"
+                    pool_acc.last_error = f"🚫 账号已被 OpenAI 封禁/停用：{ban_hit or exc}"
+                    pool_acc.updated_at = now
+                    db.commit()
+            else:
+                if exc.category == "ineligible":
+                    pool_acc.status = "ineligible"
+                    pool_acc.cooldown_until = None
+                elif exc.category == "rate_limit":
+                    pool_acc.status = "cooling"
+                    pool_acc.cooldown_until = now + timedelta(seconds=exc.retry_after_seconds or 300)
+                elif exc.category == "reauth":
+                    pool_acc.status = "reauth_required"
+                    pool_acc.cooldown_until = None
+                pool_acc.updated_at = now
+                db.commit()
         return {
             "ok": False,
             "pool_account_id": pool_account_id,
             "status": pool_acc.status if pool_acc else "error",
-            "error_code": exc.code,
-            "error": str(exc),
+            "banned": bool(pool_acc and pool_acc.last_error_code == "account_banned"),
+            "error_code": (pool_acc.last_error_code if pool_acc else None) or exc.code,
+            "error": (pool_acc.last_error if pool_acc else None) or str(exc),
         }
 
     pool_acc = db.get(SiwcPoolAccount, pool_account_id)

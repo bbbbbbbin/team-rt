@@ -217,6 +217,7 @@ class PoolPolicyUpdateRequest(BaseModel):
     circuit_breaker_cooldown_minutes: int | None = Field(default=None, ge=1, le=180)
     log_retention_days: int | None = Field(default=None, ge=1, le=90)
     auto_quota_sync_minutes: int | None = Field(default=None, ge=0, le=1440)
+    auto_relogin_on_quota_fail: bool | None = None
     warp_proxy_url: str | None = None
     price_input_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
     price_cached_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
@@ -579,7 +580,7 @@ def update_pool_policy_endpoint(
     write_log(
         db,
         "system",
-        f"更新 SIWC 号池策略: soft_limit={updated['soft_quota_limit_pct']}%, auto_sync={updated.get('auto_quota_sync_minutes', 30)}m, warp={updated.get('warp_proxy_url') or 'direct'}, price_in=${updated['price_input_per_m']}/M",
+        f"更新 SIWC 号池策略: soft_limit={updated['soft_quota_limit_pct']}%, auto_sync={updated.get('auto_quota_sync_minutes', 30)}m, auto_relogin={updated.get('auto_relogin_on_quota_fail', True)}, warp={updated.get('warp_proxy_url') or 'direct'}, price_in=${updated['price_input_per_m']}/M",
     )
     return updated
 
@@ -836,7 +837,12 @@ async def probe_single_pool_account(
         raise HTTPException(status_code=404, detail="号池账号不存在")
     res = await probe_pool_account(db, pool_id, model=(payload.model if payload else None))
     acc = db.get(SiwcPoolAccount, pool_id)
-    return {**res, "account": _serialize_pool_account(acc) if acc else None}
+    linked_map = {}
+    if acc and acc.account_id:
+        linked = db.get(Account, acc.account_id)
+        if linked is not None:
+            linked_map[linked.id] = str(linked.auth_status or "")
+    return {**res, "account": _serialize_pool_account(acc, linked_auth_map=linked_map) if acc else None}
 
 
 @router.post("/accounts/probe-all")
@@ -916,7 +922,12 @@ async def sync_single_pool_account_quota(
         raise HTTPException(status_code=404, detail="号池账号不存在")
     res = await sync_pool_account_quota(db, pool_id)
     acc = db.get(SiwcPoolAccount, pool_id)
-    return {**res, "account": _serialize_pool_account(acc) if acc else None}
+    linked_map = {}
+    if acc and acc.account_id:
+        linked = db.get(Account, acc.account_id)
+        if linked is not None:
+            linked_map[linked.id] = str(linked.auth_status or "")
+    return {**res, "account": _serialize_pool_account(acc, linked_auth_map=linked_map) if acc else None}
 
 
 @router.post("/accounts/sync-quota-all")
@@ -947,7 +958,16 @@ async def sync_batch_pool_accounts_quota(
 
     results = await asyncio.gather(*(_one(pid) for pid in ids))
     ok_cnt = sum(1 for r in results if r.get("ok"))
-    return {"total": len(results), "succeeded": ok_cnt, "failed": len(results) - ok_cnt, "results": results}
+    auto_relogin_cnt = sum(1 for r in results if r.get("auto_relogin_enqueued"))
+    banned_cnt = sum(1 for r in results if r.get("banned"))
+    return {
+        "total": len(results),
+        "succeeded": ok_cnt,
+        "failed": len(results) - ok_cnt,
+        "auto_relogin_count": auto_relogin_cnt,
+        "banned_count": banned_cnt,
+        "results": results,
+    }
 
 
 @router.post("/accounts/batch")

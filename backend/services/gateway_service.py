@@ -16,7 +16,8 @@ from sqlalchemy.orm import Session
 
 from backend.crypto import utcnow
 from backend.database import SessionLocal
-from backend.models import AppSetting, GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcShareGrant
+from backend.models import Account, AppSetting, GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcShareGrant
+from backend.services.ban_detection import detect_account_banned_reason
 from backend.services.settings_service import (
     get_runtime_settings,
     normalize_proxy_for_curl,
@@ -101,6 +102,8 @@ DEFAULT_POOL_POLICY: dict[str, Any] = {
     "circuit_breaker_cooldown_minutes": 15,
     "log_retention_days": 14,
     "auto_quota_sync_minutes": 30,
+    # When quota sync fails because the linked web AT/ST is revoked/expired, auto-enqueue web relogin (6h cooldown/account, skips banned)
+    "auto_relogin_on_quota_fail": True,
     # Default API request egress proxy (WARP SOCKS5 on host; Docker rewrites 127.0.0.1 -> host.docker.internal)
     "warp_proxy_url": "socks5h://127.0.0.1:40000",
     # Unified token pricing yardstick across ALL accounts (actual USD computed from tokens + cache + fast tier)
@@ -109,6 +112,14 @@ DEFAULT_POOL_POLICY: dict[str, Any] = {
     "price_output_per_m": 15.0,
     "fast_cost_multiplier": 2.0,
 }
+
+
+def _coerce_policy_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(val)
 
 
 def get_pool_policy(db: Session) -> dict[str, Any]:
@@ -120,7 +131,9 @@ def get_pool_policy(db: Session) -> dict[str, Any]:
             if isinstance(saved, dict):
                 for k, default_v in DEFAULT_POOL_POLICY.items():
                     if k in saved and saved[k] is not None:
-                        if isinstance(default_v, int):
+                        if isinstance(default_v, bool):
+                            policy[k] = _coerce_policy_bool(saved[k])
+                        elif isinstance(default_v, int):
                             policy[k] = max(0, int(saved[k]))
                         elif isinstance(default_v, float):
                             policy[k] = max(0.0, float(saved[k]))
@@ -133,6 +146,7 @@ def get_pool_policy(db: Session) -> dict[str, Any]:
     policy["circuit_breaker_cooldown_minutes"] = max(1, min(180, int(policy["circuit_breaker_cooldown_minutes"])))
     policy["log_retention_days"] = max(1, min(90, int(policy["log_retention_days"])))
     policy["auto_quota_sync_minutes"] = max(0, min(1440, int(policy.get("auto_quota_sync_minutes", 30))))
+    policy["auto_relogin_on_quota_fail"] = bool(policy.get("auto_relogin_on_quota_fail", True))
     return policy
 
 
@@ -140,7 +154,9 @@ def save_pool_policy(db: Session, updates: dict[str, Any]) -> dict[str, Any]:
     cur = get_pool_policy(db)
     for k, default_v in DEFAULT_POOL_POLICY.items():
         if k in updates and updates[k] is not None:
-            if isinstance(default_v, int):
+            if isinstance(default_v, bool):
+                cur[k] = _coerce_policy_bool(updates[k])
+            elif isinstance(default_v, int):
                 cur[k] = int(updates[k])
             elif isinstance(default_v, float):
                 cur[k] = round(float(updates[k]), 4)
@@ -150,6 +166,8 @@ def save_pool_policy(db: Session, updates: dict[str, Any]) -> dict[str, Any]:
     cur["circuit_breaker_threshold"] = max(1, min(20, int(cur["circuit_breaker_threshold"])))
     cur["circuit_breaker_cooldown_minutes"] = max(1, min(180, int(cur["circuit_breaker_cooldown_minutes"])))
     cur["log_retention_days"] = max(1, min(90, int(cur["log_retention_days"])))
+    cur["auto_quota_sync_minutes"] = max(0, min(1440, int(cur.get("auto_quota_sync_minutes", 30))))
+    cur["auto_relogin_on_quota_fail"] = bool(cur.get("auto_relogin_on_quota_fail", True))
 
     row = db.get(AppSetting, POOL_POLICY_SETTING_KEY)
     encoded = json.dumps(cur, ensure_ascii=False)
@@ -1256,8 +1274,49 @@ def build_anthropic_message_from_response_obj(
     }
 
 
+_RATE_LIMIT_QUOTA_SYNC_DEBOUNCE_SEC = 300
+_RATE_LIMIT_QUOTA_SYNC_LAST_TS: dict[int, float] = {}
+
+
+def _schedule_debounced_quota_sync_on_429(pool_account_id: int) -> bool:
+    """Trigger a non-blocking, per-account 5-minute debounced quota sync right after a 429 rate_limit error."""
+    now_mono = time.monotonic()
+    last_ts = _RATE_LIMIT_QUOTA_SYNC_LAST_TS.get(pool_account_id, 0.0)
+    if last_ts > 0.0 and (now_mono - last_ts) < _RATE_LIMIT_QUOTA_SYNC_DEBOUNCE_SEC:
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+
+    _RATE_LIMIT_QUOTA_SYNC_LAST_TS[pool_account_id] = now_mono
+
+    async def _run() -> None:
+        from backend.services.siwc_service import sync_pool_account_quota
+
+        wdb = SessionLocal()
+        try:
+            res = await sync_pool_account_quota(wdb, pool_account_id, auto_relogin=None)
+            logger.info(
+                "429 debounced quota sync pool_acc=%s ok=%s limit_reached=%s auto_relogin=%s banned=%s",
+                pool_account_id,
+                res.get("ok"),
+                res.get("limit_reached"),
+                res.get("auto_relogin_enqueued"),
+                res.get("banned"),
+            )
+        except Exception as exc:
+            logger.debug("429 debounced quota sync failed pool_acc=%s: %s", pool_account_id, exc)
+        finally:
+            wdb.close()
+
+    loop.create_task(_run(), name=f"siwc-429-quota-sync-{pool_account_id}")
+    return True
+
+
 def _apply_account_failure(pool_account_id: int, exc: SiwcUpstreamError) -> None:
     """Persist account health transition after an upstream error (isolated DB session)."""
+    should_sync_quota_429 = False
     db = SessionLocal()
     try:
         acc = db.get(SiwcPoolAccount, pool_account_id)
@@ -1267,7 +1326,19 @@ def _apply_account_failure(pool_account_id: int, exc: SiwcUpstreamError) -> None
         acc.total_errors = (acc.total_errors or 0) + 1
         acc.last_error_code = exc.code or exc.category
         acc.last_error = str(exc)[:500]
-        if exc.category == "ineligible":
+        ban_hit = detect_account_banned_reason(f"{exc.code} {exc} {exc.raw_body}")
+        if exc.code == "account_banned" or ban_hit:
+            acc.status = "ineligible"
+            acc.cooldown_until = None
+            acc.consecutive_errors = (acc.consecutive_errors or 0) + 1
+            acc.last_error_code = "account_banned"
+            acc.last_error = f"🚫 账号已被 OpenAI 封禁/停用：{ban_hit or exc}"[:500]
+            if acc.account_id:
+                linked = db.get(Account, acc.account_id)
+                if linked is not None:
+                    linked.auth_status = "banned"
+                    linked.last_error = acc.last_error
+        elif exc.category == "ineligible":
             acc.status = "ineligible"
             acc.cooldown_until = None
             acc.consecutive_errors = (acc.consecutive_errors or 0) + 1
@@ -1279,9 +1350,25 @@ def _apply_account_failure(pool_account_id: int, exc: SiwcUpstreamError) -> None
             pol = get_pool_policy(db)
             acc.consecutive_errors = (acc.consecutive_errors or 0) + 1
             base_cd = max(60, int(pol["circuit_breaker_cooldown_minutes"]) * 60)
-            backoff = exc.retry_after_seconds or min(3600, base_cd * (2 ** min(2, acc.consecutive_errors - 1)))
+            if exc.retry_after_seconds:
+                cooldown_target = now + timedelta(seconds=exc.retry_after_seconds)
+            elif (
+                acc.quota_primary_reset_at is not None
+                and acc.quota_primary_reset_at > now
+                and (acc.quota_limit_reached or (acc.quota_primary_used_pct is not None and acc.quota_primary_used_pct >= 98))
+            ):
+                # 5h window confirmed exhausted: cool until reset (capped at 6h)
+                cooldown_target = min(acc.quota_primary_reset_at, now + timedelta(hours=6))
+            elif (exc.code or "") == "subscription_sharing_usage_limit_exceeded":
+                backoff = min(3600, max(900, base_cd * (2 ** min(1, acc.consecutive_errors - 1))))
+                cooldown_target = now + timedelta(seconds=backoff)
+            else:
+                backoff = min(3600, base_cd * (2 ** min(2, acc.consecutive_errors - 1)))
+                cooldown_target = now + timedelta(seconds=backoff)
             acc.status = "cooling"
-            acc.cooldown_until = now + timedelta(seconds=backoff)
+            acc.cooldown_until = cooldown_target
+            if acc.account_id is not None:
+                should_sync_quota_429 = True
         elif exc.category == "retryable":
             pol = get_pool_policy(db)
             acc.consecutive_errors = (acc.consecutive_errors or 0) + 1
@@ -1298,6 +1385,9 @@ def _apply_account_failure(pool_account_id: int, exc: SiwcUpstreamError) -> None
         db.rollback()
     finally:
         db.close()
+
+    if should_sync_quota_429:
+        _schedule_debounced_quota_sync_on_429(pool_account_id)
 
 
 def _record_success_and_log(

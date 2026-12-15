@@ -849,8 +849,9 @@
         const sr = rec.requests > 0 && rec.success_rate != null ? rec.success_rate : a.success_rate_total;
         const lat = rec.avg_latency_ms || a.last_probe_latency_ms || 0;
         const ttft = rec.avg_ttft_ms ? `/${rec.avg_ttft_ms}` : "";
-        const mainExpired = Boolean(a.account_id && a.linked_auth_status === "expired");
-        const needsSiwcReauth = Boolean(a.account_id && (a.status === "reauth_required" || a.status === "ineligible"));
+        const isBanned = Boolean(a.linked_auth_status === "banned" || a.last_error_code === "account_banned");
+        const mainExpired = Boolean(!isBanned && a.account_id && a.linked_auth_status === "expired");
+        const needsSiwcReauth = Boolean(!isBanned && a.account_id && (a.status === "reauth_required" || a.status === "ineligible"));
         const fastOn = Boolean(a.allow_fast_mode);
         const shareBadge = a.assigned_grant_id
           ? `<span class="pool-badge pool-badge-purple" title="已专属分配（不参与公共池路由）">👤 ${esc(a.assigned_grant_name || `分发#${a.assigned_grant_id}`)}</span>`
@@ -864,25 +865,33 @@
             </div>`
           : "";
         const coolHtml = a.cooldown_until ? `<div class="acc-card-cool mono">⏳ 冷却至 ${fmtTime(a.cooldown_until)} (${fmtCountdown(a.cooldown_until)})</div>` : "";
+        const banStripHtml = isBanned
+          ? `<div class="acc-card-ban-strip">🚫 账号已被 OpenAI 封禁/停用，已自动移出路由且跳过自动重登，建议直接移除。</div>`
+          : "";
         const mainWarnHtml = mainExpired
-          ? `<div class="acc-card-warn-strip">⚠ 关联主号 #${a.account_id} 网页会话已吊销，无法拉取 5h/7d 额度（点下方「🔑 重登主号」修复）</div>`
+          ? `<div class="acc-card-warn-strip">⚠ 关联主号 #${a.account_id} 网页会话已吊销，刷额度时将自动触发重登（或点下方「🔑 重登主号」立即修复）</div>`
           : "";
         const errHtml = a.last_error
           ? `<div class="acc-card-alert" title="${esc(a.last_error)}">${esc(a.last_error_code ? `[${a.last_error_code}] ` : "")}${esc(a.last_error.slice(0, 96))}</div>`
           : "";
-        const urgentBtnHtml = needsSiwcReauth
+        const urgentBtnHtml = isBanned
+          ? `<button type="button" class="acc-act-btn danger" data-acc-act="delete" data-id="${a.id}" title="吊销并移除该封禁账号">🗑 移除封禁号</button>`
+          : needsSiwcReauth
           ? `<button type="button" class="acc-act-btn warn" data-acc-act="reauth" data-id="${a.id}" title="重新执行 SIWC 授权入池">🔑 重授权</button>`
           : mainExpired
           ? `<button type="button" class="acc-act-btn warn" data-acc-act="relogin_main" data-id="${a.id}" title="重新登录主号 #${a.account_id} 恢复 5h/7d 额度同步">🔑 重登主号</button>`
           : a.status === "cooling"
           ? `<button type="button" class="acc-act-btn" data-acc-act="reset" data-id="${a.id}" title="手动清除冷却并恢复就绪">♻ 清冷却</button>`
           : "";
+        const cardStatusBadge = isBanned
+          ? `<span class="pool-badge pool-badge-banned">🚫 已封禁</span>`
+          : statusBadgeHtml(a.status);
 
-        return `<article class="acc-card status-${esc(a.status)} ${checked ? "selected" : ""}">
+        return `<article class="acc-card status-${esc(a.status)} ${isBanned ? "is-banned" : ""} ${checked ? "selected" : ""}">
           <div class="acc-card-head">
             <div class="acc-card-head-left">
               <input type="checkbox" data-pool-check="${a.id}" ${checked ? "checked" : ""} />
-              ${statusBadgeHtml(a.status)}
+              ${cardStatusBadge}
               <span class="pool-badge pool-badge-cyan">${esc(a.group_name)}</span>
               ${shareBadge}
               <span class="muted mono" style="font-size:11px">#${a.id}${a.account_id ? `·主${a.account_id}` : ""}</span>
@@ -925,12 +934,12 @@
             </div>
           </div>
 
-          ${ipHtml}${coolHtml}${mainWarnHtml}${errHtml}
+          ${ipHtml}${coolHtml}${banStripHtml}${mainWarnHtml}${errHtml}
 
           <div class="acc-card-footer">
             <div class="acc-btn-group">
-              <button type="button" class="acc-act-btn primary" data-acc-act="probe" data-id="${a.id}">🩺 探活</button>
-              ${a.account_id ? `<button type="button" class="acc-act-btn cyan" data-acc-act="quota" data-id="${a.id}">📊 额度</button>` : ""}
+              ${!isBanned ? `<button type="button" class="acc-act-btn primary" data-acc-act="probe" data-id="${a.id}">🩺 探活</button>` : ""}
+              ${!isBanned && a.account_id ? `<button type="button" class="acc-act-btn cyan" data-acc-act="quota" data-id="${a.id}">📊 额度</button>` : ""}
               ${urgentBtnHtml}
             </div>
             <div class="acc-btn-group">
@@ -962,7 +971,8 @@
         const est = a.quota_estimate || {};
         const rec = a.recent_24h || {};
         const fastOn = Boolean(a.allow_fast_mode);
-        const canReauth = a.account_id && (a.status === "reauth_required" || a.status === "ineligible");
+        const isBanned = Boolean(a.linked_auth_status === "banned" || a.last_error_code === "account_banned");
+        const canReauth = !isBanned && a.account_id && (a.status === "reauth_required" || a.status === "ineligible");
         return `<tr>
           <td><input type="checkbox" data-pool-check="${a.id}" ${checked} /></td>
           <td>
@@ -973,7 +983,7 @@
             <div class="muted mono" style="font-size:11.5px">${esc(a.siwc_email || "-")}${a.workspace_name ? ` · ${esc(a.workspace_name)}` : ""}</div>
           </td>
           <td>
-            ${statusBadgeHtml(a.status)}
+            ${isBanned ? `<span class="pool-badge pool-badge-banned">🚫 已封禁</span>` : statusBadgeHtml(a.status)}
             <button type="button" class="fast-pill-btn ${fastOn ? "on" : ""}" style="margin-left:4px" data-acc-act="toggle_fast" data-id="${a.id}" data-fast="${fastOn ? "1" : "0"}">⚡${fastOn ? "ON" : "OFF"}</button>
           </td>
           <td>
@@ -1991,6 +2001,7 @@
       $("polCbCooldown").value = String(pol.circuit_breaker_cooldown_minutes ?? 15);
       $("polLogDays").value = String(pol.log_retention_days ?? 14);
       $("polAutoSyncMins").value = String(pol.auto_quota_sync_minutes ?? 30);
+      if ($("polAutoReloginCheck")) $("polAutoReloginCheck").checked = pol.auto_relogin_on_quota_fail !== false;
       $("polWarpProxyUrl").value = pol.warp_proxy_url || "";
       $("polPriceIn").value = String(pol.price_input_per_m ?? 2.5);
       $("polPriceCached").value = String(pol.price_cached_per_m ?? 0.25);
@@ -2218,6 +2229,8 @@
         const r = await api(`/api/pool/accounts/${id}/probe`, { method: "POST", body: JSON.stringify({}) });
         if (r.ok) {
           toast(`#${id} 探活通过 ✅ (${r.probe_model}, ${r.latency_ms}ms)`);
+        } else if (r.banned) {
+          toast(`🚫 #${id} 检测到账号已被 OpenAI 封禁/停用，已自动移出号池`, "err");
         } else {
           toast(`#${id} 探活未通过：${r.status} (${r.error_code || r.error})`, "err");
         }
@@ -2225,6 +2238,10 @@
         const r = await api(`/api/pool/accounts/${id}/sync-quota`, { method: "POST" });
         if (r.ok) {
           toast(`#${id} 额度已更新：5h 已用 ${r.primary_used_pct ?? "-"}% / 7d 已用 ${r.secondary_used_pct ?? "-"}%`);
+        } else if (r.banned) {
+          toast(`🚫 #${id} ${r.reason || "账号已被 OpenAI 封禁/停用，已移出号池"}`, "err");
+        } else if (r.auto_relogin_enqueued) {
+          toast(`🔄 #${id} ${r.reason || "已自动触发主号网页重登，成功后将自动回刷额度"}`);
         } else {
           toast(`#${id} 无法同步额度：${r.reason || "未知原因"}`, "err");
         }
@@ -2543,7 +2560,11 @@
       btn.textContent = "刷额度中...";
       try {
         const r = await api("/api/pool/accounts/sync-quota-all", { method: "POST", body: JSON.stringify({}) });
-        toast(`批量额度同步完成：成功 ${r.succeeded} / 总计 ${r.total}`);
+        const extras = [
+          r.auto_relogin_count ? `自动触发 ${r.auto_relogin_count} 个主号重登` : "",
+          r.banned_count ? `发现 ${r.banned_count} 个封禁号` : "",
+        ].filter(Boolean);
+        toast(`批量额度同步完成：成功 ${r.succeeded} / 总计 ${r.total}${extras.length ? `（${extras.join("，")}）` : ""}`, r.banned_count ? "err" : "ok");
         await Promise.all([loadOverview(), loadAccounts()]);
       } catch (e) {
         toast(e.message, "err");
@@ -2620,7 +2641,11 @@
       if (!ids.length) return;
       try {
         const r = await api("/api/pool/accounts/sync-quota-all", { method: "POST", body: JSON.stringify({ pool_account_ids: ids }) });
-        toast(`已刷额度：成功 ${r.succeeded}/${r.total}`);
+        const extras = [
+          r.auto_relogin_count ? `自动触发 ${r.auto_relogin_count} 个主号重登` : "",
+          r.banned_count ? `发现 ${r.banned_count} 个封禁号` : "",
+        ].filter(Boolean);
+        toast(`已刷额度：成功 ${r.succeeded}/${r.total}${extras.length ? `（${extras.join("，")}）` : ""}`, r.banned_count ? "err" : "ok");
         await Promise.all([loadOverview(), loadAccounts()]);
       } catch (e) {
         toast(e.message, "err");
@@ -2788,6 +2813,7 @@
             circuit_breaker_cooldown_minutes: Number($("polCbCooldown").value || 15),
             log_retention_days: Number($("polLogDays").value || 14),
             auto_quota_sync_minutes: Number($("polAutoSyncMins").value ?? 30),
+            auto_relogin_on_quota_fail: $("polAutoReloginCheck") ? $("polAutoReloginCheck").checked : true,
             warp_proxy_url: $("polWarpProxyUrl").value.trim(),
             price_input_per_m: Number($("polPriceIn").value || 2.5),
             price_cached_per_m: Number($("polPriceCached").value || 0.25),

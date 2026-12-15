@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from backend.config import get_settings
 from backend.crypto import generate_totp, get_crypto, utcnow
 from backend.database import SessionLocal
-from backend.models import Account, BrowserProfile, LoginTask, Team, TeamInvite, TeamMember
+from backend.models import Account, BrowserProfile, LoginTask, SiwcPoolAccount, Team, TeamInvite, TeamMember
 from backend.services.ban_detection import detect_account_banned_reason
 from backend.services.browser_engine import launch_cloak_context, use_cloak_browser
 from backend.services.profile_service import (
@@ -542,6 +542,20 @@ class LoginQueueManager:
                 if acc:
                     acc.auth_status = resolved_status
                     acc.last_error = error
+                    if resolved_status == "banned":
+                        now = utcnow()
+                        linked_pools = (
+                            db.query(SiwcPoolAccount)
+                            .filter(SiwcPoolAccount.account_id == acc.id)
+                            .all()
+                        )
+                        ban_note = f"🚫 关联主号已被 OpenAI 封禁/停用：{error[:300]}"
+                        for p in linked_pools:
+                            p.status = "ineligible"
+                            p.cooldown_until = None
+                            p.last_error_code = "account_banned"
+                            p.last_error = ban_note
+                            p.updated_at = now
                 db.commit()
             write_log(
                 db,
@@ -711,10 +725,59 @@ class LoginQueueManager:
                     )
                     await asyncio.sleep(1.2)
                     continue
+                await self._sync_linked_pool_quotas_after_login(task_id, account_id, email)
                 return
         finally:
             if callback_server is not None:
                 await callback_server.stop()
+
+    async def _sync_linked_pool_quotas_after_login(self, task_id: int, account_id: int, email: str) -> None:
+        """Best-effort auto-sync 5h/7d quotas for linked SIWC pool accounts immediately after a successful login."""
+        db = SessionLocal()
+        try:
+            t = db.get(LoginTask, task_id)
+            if t is None or t.status != "succeeded":
+                return
+            pool_ids = [
+                r[0]
+                for r in db.query(SiwcPoolAccount.id)
+                .filter(
+                    SiwcPoolAccount.account_id == account_id,
+                    SiwcPoolAccount.status != "disabled",
+                )
+                .all()
+            ]
+        finally:
+            db.close()
+
+        if not pool_ids:
+            return
+
+        from backend.services.siwc_service import sync_pool_account_quota
+
+        ok_cnt = 0
+        for pid in pool_ids:
+            wdb = SessionLocal()
+            try:
+                res = await sync_pool_account_quota(wdb, pid, auto_relogin=False)
+                if res.get("ok"):
+                    ok_cnt += 1
+            except Exception as exc:
+                logger.debug("post-login quota sync failed for pool_acc=%s: %s", pid, exc)
+            finally:
+                wdb.close()
+
+        if ok_cnt > 0:
+            db = SessionLocal()
+            try:
+                write_log(
+                    db,
+                    "system",
+                    f"主号登录后已自动同步关联 SIWC 号池额度：{ok_cnt}/{len(pool_ids)} 成功",
+                    target=email,
+                )
+            finally:
+                db.close()
 
     def _rotate_task_proxy_session(
         self,

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SIWC 号池网关 · Team-RT</title>
   <link rel="stylesheet" href="/static/styles.css?v=3" />
-  <link rel="stylesheet" href="/static/pool.css?v=3" />
+  <link rel="stylesheet" href="/static/pool.css?v=4" />
 </head>
 <body class="pool-body">
   <!-- Admin Password Gate (reuses /api/auth/login) -->
@@ -1117,8 +1117,12 @@
               <input type="number" id="polLogDays" min="1" max="90" value="14" />
             </label>
             <label class="field" style="grid-column: 1 / -1">
-              <span>后台自动同步额度 / 恢复冷却 / AT 保活间隔 (分钟，0 = 关闭)</span>
+              <span>后台活跃账号额度同步间隔 (分钟，0 = 关闭；空闲账号自动降频至每 6 小时，到重置点立即同步)</span>
               <input type="number" id="polAutoSyncMins" min="0" max="1440" value="30" />
+            </label>
+            <label class="pool-checkbox-row" style="grid-column: 1 / -1; margin-top: 2px">
+              <input type="checkbox" id="polAutoReloginCheck" checked />
+              <span>🔄 刷额度遇主号网页会话失效时，自动触发网页重登并在成功后回刷额度（每号 6 小时最多 1 次，封禁号自动跳过）</span>
             </label>
           </div>
         </div>
@@ -1326,6 +1330,6 @@
     </div>
   </div>
 
-  <script src="/static/pool.js?v=4"></script>
+  <script src="/static/pool.js?v=5"></script>
 </body>
 </html>

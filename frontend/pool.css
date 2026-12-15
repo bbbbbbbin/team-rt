@@ -968,6 +968,29 @@
   color: #fde68a;
 }
 
+.acc-card-ban-strip {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+}
+
+.acc-card.is-banned {
+  border-color: rgba(239, 68, 68, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.18);
+}
+
+.pool-badge-banned {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  font-weight: 700;
+}
+
 .acc-act-btn {
   appearance: none;
   display: inline-flex;

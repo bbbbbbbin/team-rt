@@ -1402,6 +1402,221 @@ def test_v5_maintenance_share_sync_logs_cleanup_and_usd_budget(test_client, monk
     assert rem_err == []
 
 
+def test_quota_auto_relogin_ban_detection_and_adaptive_scheduler(test_client, monkeypatch) -> None:
+    """Verify auto-relogin on quota sync failure (with 6h anti-loop), ban propagation, adaptive scheduler, and 429 debounced sync."""
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import Account, LoginTask, SiwcPoolAccount
+    from backend.services import gateway_service, siwc_service
+    from backend.services.scheduler import RefreshScheduler
+
+    # 1. Policy boolean toggle persists cleanly (must not collide with isinstance(bool, int))
+    r_off = test_client.put("/api/pool/policy", json={"auto_relogin_on_quota_fail": False})
+    assert r_off.status_code == 200 and r_off.json()["auto_relogin_on_quota_fail"] is False
+    r_on = test_client.put("/api/pool/policy", json={"auto_relogin_on_quota_fail": True})
+    assert r_on.status_code == 200 and r_on.json()["auto_relogin_on_quota_fail"] is True
+
+    # Reset in-memory cooldown maps for deterministic test run
+    siwc_service._AUTO_RELOGIN_LAST_TS.clear()
+    gateway_service._RATE_LIMIT_QUOTA_SYNC_LAST_TS.clear()
+
+    # Prevent login_queue.notify() from actually launching Playwright during unit test
+    from backend.services import login_worker as lw_mod
+
+    monkeypatch.setattr(lw_mod.login_queue, "notify", lambda: None)
+
+    crypto = get_crypto()
+    db = SessionLocal()
+    try:
+        # Account A: expired web AT, has password -> should auto-enqueue relogin once, then block duplicate/cooldown
+        acc_a = Account(
+            email="relogin-test@example.com",
+            password_enc=crypto.encrypt("secret-pass-123"),
+            auth_status="expired",
+        )
+        # Account B: banned account -> must short-circuit and NEVER auto-relogin
+        acc_b = Account(
+            email="banned-test@example.com",
+            password_enc=crypto.encrypt("secret-pass-456"),
+            auth_status="banned",
+        )
+        # Account C: active web AT, but wham returns account_deactivated -> must mark both Account and Pool banned
+        acc_c = Account(
+            email="ban-live-test@example.com",
+            password_enc=crypto.encrypt("secret-pass-789"),
+            access_token_enc=crypto.encrypt("web-at-c"),
+            auth_status="active",
+        )
+        db.add_all([acc_a, acc_b, acc_c])
+        db.flush()
+
+        p_a = SiwcPoolAccount(
+            account_id=acc_a.id,
+            label="Relogin Pool",
+            siwc_email=acc_a.email,
+            client_id="app_relogin_a",
+            status="ready",
+            use_proxy=False,
+        )
+        p_b = SiwcPoolAccount(
+            account_id=acc_b.id,
+            label="Banned Pool",
+            siwc_email=acc_b.email,
+            client_id="app_banned_b",
+            status="ready",
+            use_proxy=False,
+        )
+        p_c = SiwcPoolAccount(
+            account_id=acc_c.id,
+            label="Live Ban Pool",
+            siwc_email=acc_c.email,
+            client_id="app_liveban_c",
+            status="ready",
+            use_proxy=False,
+        )
+        db.add_all([p_a, p_b, p_c])
+        db.commit()
+        pa_id, pb_id, pc_id = p_a.id, p_b.id, p_c.id
+        acca_id, accc_id = acc_a.id, acc_c.id
+    finally:
+        db.close()
+
+    # 2a. Account A sync-quota -> auto-enqueues session_only force_relogin task
+    res_a1 = test_client.post(f"/api/pool/accounts/{pa_id}/sync-quota")
+    assert res_a1.status_code == 200
+    body_a1 = res_a1.json()
+    assert body_a1["ok"] is False
+    assert body_a1["auto_relogin_enqueued"] is True
+
+    db = SessionLocal()
+    try:
+        tasks_a = db.query(LoginTask).filter(LoginTask.account_id == acca_id).all()
+        assert len(tasks_a) == 1
+        assert tasks_a[0].mode == "session_only"
+        assert tasks_a[0].force_relogin is True
+        # Mark task finished to test 6-hour anti-loop cooldown
+        tasks_a[0].status = "failed"
+        db.commit()
+    finally:
+        db.close()
+
+    # 2b. Second sync-quota immediately after -> blocked by 6h anti-loop cooldown
+    res_a2 = test_client.post(f"/api/pool/accounts/{pa_id}/sync-quota")
+    assert res_a2.status_code == 200
+    assert res_a2.json()["auto_relogin_enqueued"] is False
+    assert "6 小时内已自动尝试重登" in res_a2.json()["reason"]
+
+    # 3a. Account B (already banned) -> marks pool ineligible + account_banned, never enqueues login task
+    res_b = test_client.post(f"/api/pool/accounts/{pb_id}/sync-quota")
+    assert res_b.status_code == 200
+    body_b = res_b.json()
+    assert body_b["ok"] is False and body_b["banned"] is True
+    assert body_b["account"]["status"] == "ineligible"
+    assert body_b["account"]["last_error_code"] == "account_banned"
+
+    # 3b. Account C (wham returns account_deactivated) -> detects ban & propagates to both Account and Pool
+    def fake_wham_banned(**_kw):
+        raise siwc_service.SiwcUpstreamError(
+            status_code=403,
+            code="account_deactivated",
+            category="ineligible",
+            message="Your OpenAI account has been deactivated",
+            raw_body='{"error":{"code":"account_deactivated"}}',
+        )
+
+    monkeypatch.setattr(siwc_service, "fetch_wham_usage_sync", fake_wham_banned)
+    res_c = test_client.post(f"/api/pool/accounts/{pc_id}/sync-quota")
+    assert res_c.status_code == 200
+    body_c = res_c.json()
+    assert body_c["ok"] is False and body_c["banned"] is True
+    assert body_c["account"]["last_error_code"] == "account_banned"
+    assert body_c["account"]["linked_auth_status"] == "banned"
+    db = SessionLocal()
+    try:
+        assert db.get(Account, accc_id).auth_status == "banned"
+    finally:
+        db.close()
+
+    # 4. classify_siwc_error recognizes ban phrases directly
+    err_b = siwc_service.classify_siwc_error(403, '{"error":{"code":"account_deactivated","message":"Account suspended"}}')
+    assert err_b.category == "ineligible" and err_b.code == "account_banned"
+
+    # 5. Smart adaptive scheduler cadence (30m active vs 6h idle vs immediate reset-cross vs skip banned)
+    now = utcnow()
+    p_idle = SiwcPoolAccount(
+        account_id=1,
+        label="idle",
+        client_id="c1",
+        status="ready",
+        quota_synced_at=now - timedelta(hours=2),
+        last_used_at=now - timedelta(hours=5),
+        quota_primary_used_pct=10,
+        quota_primary_reset_at=now + timedelta(hours=3),
+    )
+    assert RefreshScheduler.should_sync_pool_account_quota(p_idle, now=now, active_interval_mins=30) is False
+
+    p_idle_old = SiwcPoolAccount(
+        account_id=1,
+        label="idle_old",
+        client_id="c2",
+        status="ready",
+        quota_synced_at=now - timedelta(hours=6, minutes=5),
+        last_used_at=now - timedelta(hours=10),
+    )
+    assert RefreshScheduler.should_sync_pool_account_quota(p_idle_old, now=now, active_interval_mins=30) is True
+
+    p_active = SiwcPoolAccount(
+        account_id=1,
+        label="active",
+        client_id="c3",
+        status="ready",
+        quota_synced_at=now - timedelta(minutes=35),
+        last_used_at=now - timedelta(minutes=5),
+    )
+    assert RefreshScheduler.should_sync_pool_account_quota(p_active, now=now, active_interval_mins=30) is True
+
+    p_reset_due = SiwcPoolAccount(
+        account_id=1,
+        label="reset_due",
+        client_id="c4",
+        status="ready",
+        quota_synced_at=now - timedelta(minutes=10),
+        last_used_at=now - timedelta(minutes=20),
+        quota_primary_used_pct=80,
+        quota_primary_reset_at=now - timedelta(minutes=1),
+    )
+    assert RefreshScheduler.should_sync_pool_account_quota(p_reset_due, now=now, active_interval_mins=30) is True
+
+    assert (
+        RefreshScheduler.should_sync_pool_account_quota(
+            p_active, now=now, active_interval_mins=30, linked_auth_status="banned"
+        )
+        is False
+    )
+
+    # 6. 429 rate_limit failure sets >=15m cooldown and invokes debounced background sync hook
+    sync_calls: list[int] = []
+    monkeypatch.setattr(gateway_service, "_schedule_debounced_quota_sync_on_429", lambda pid: sync_calls.append(pid) or True)
+    rl_err = siwc_service.SiwcUpstreamError(
+        status_code=429,
+        code="subscription_sharing_usage_limit_exceeded",
+        category="rate_limit",
+        message="Usage limit exceeded",
+    )
+    gateway_service._apply_account_failure(pa_id, rl_err)
+    assert sync_calls == [pa_id]
+    db = SessionLocal()
+    try:
+        pa_after = db.get(SiwcPoolAccount, pa_id)
+        assert pa_after.status == "cooling"
+        assert pa_after.cooldown_until is not None
+        assert (pa_after.cooldown_until - utcnow()).total_seconds() >= 800
+    finally:
+        db.close()
+
+
+
 
 
 
