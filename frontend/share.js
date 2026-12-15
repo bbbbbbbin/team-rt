@@ -8,6 +8,8 @@
     pgLastSvg: "",
     pgLastHtml: "",
     pgLastRenderKey: "",
+    syncCooldownSec: 0,
+    syncCooldownTimer: null,
   };
 
   const TEST_PRESETS = {
@@ -378,11 +380,19 @@
     const capPart = hr.usd_5h_inferred_capacity_total != null ? ` · 推算5h容量 ~${fmtUsd(hr.usd_5h_inferred_capacity_total, 1)}` : "";
     $("shareKpiUsdSub").textContent = `均剩 ${pAvg}/${sAvg} · 累计已耗 ${fmtUsd(hr.total_spent_usd || 0, 2)}${capPart}`;
 
+    const u = d.usage || {};
+    const dailyCapTxt = lp.daily_usd_limit > 0 ? `/${fmtUsd(lp.daily_usd_limit, 2)}` : "";
+    const totalCapTxt = lp.total_usd_limit > 0 ? ` · 总限 ${fmtUsd(lp.total_usd_limit, 2)}` : "";
     $("shareKpiReq").textContent = `${p24.requests || 0} · ${p24.success_rate ?? 100}%`;
-    $("shareKpiReqSub").textContent = `Cache ${p24.cache_hit_rate_pct || 0}% · 24h ${fmtUsd(p24.est_cost_usd_24h || 0, 3)} · TTFT ${p24.avg_ttft_ms || 0}ms`;
+    $("shareKpiReqSub").textContent = `今日 ${u.req_today || 0}次(${fmtUsd(u.usd_today || 0, 2)}${dailyCapTxt}) · Cache ${p24.cache_hit_rate_pct || 0}% · TTFT ${p24.avg_ttft_ms || 0}ms${totalCapTxt}`;
 
     $("shareKpiKeys").textContent = `${keys.length} / ${g.max_api_keys || 3}`;
     $("shareKpiKeysSub").textContent = g.expires_at ? `到期时间：${fmtTime(g.expires_at)}` : "长期有效";
+
+    // Sync quota cooldown button state
+    if (d.quota_sync_cooldown_remaining > 0 && state.syncCooldownSec <= 0) {
+      startShareSyncCooldown(d.quota_sync_cooldown_remaining);
+    }
 
     // Admin-locked pills
     $("shareGrantNotesText").textContent = g.notes ? `· ${g.notes}` : "";
@@ -392,8 +402,10 @@
       `Fast: ${tierLabel[lp.service_tier] || lp.service_tier || "auto"}`,
       lp.rpm_limit ? `RPM ${lp.rpm_limit}` : "RPM不限",
       lp.tpm_limit ? `TPM ${fmtNum(lp.tpm_limit)}` : "",
-      lp.daily_token_limit ? `日限 ${fmtNum(lp.daily_token_limit)}` : "",
-      lp.total_token_limit ? `总限 ${fmtNum(lp.total_token_limit)}` : "",
+      lp.daily_token_limit ? `日Tok ${fmtNum(lp.daily_token_limit)}` : "",
+      lp.total_token_limit ? `总Tok ${fmtNum(lp.total_token_limit)}` : "",
+      lp.daily_usd_limit > 0 ? `日预算 ${fmtUsd(lp.daily_usd_limit, 2)}` : "",
+      lp.total_usd_limit > 0 ? `总预算 ${fmtUsd(lp.total_usd_limit, 2)}` : "",
       (lp.allowed_models || []).length ? `白名单: ${lp.allowed_models.join(",")}` : "全模型",
     ].filter(Boolean);
     $("shareLockedPills").innerHTML = pills.map((p) => `<span class="grant-policy-pill">${esc(p)}</span>`).join("");
@@ -880,6 +892,30 @@
     }
   }
 
+  function startShareSyncCooldown(seconds) {
+    const btn = $("btnShareSyncQuota");
+    if (!btn) return;
+    if (state.syncCooldownTimer) {
+      clearInterval(state.syncCooldownTimer);
+      state.syncCooldownTimer = null;
+    }
+    state.syncCooldownSec = Math.max(0, Math.ceil(Number(seconds || 0)));
+    const tick = () => {
+      if (state.syncCooldownSec <= 0) {
+        clearInterval(state.syncCooldownTimer);
+        state.syncCooldownTimer = null;
+        btn.disabled = false;
+        btn.textContent = "📊 刷新实时额度";
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = `⏳ 冷却 ${state.syncCooldownSec}s`;
+      state.syncCooldownSec -= 1;
+    };
+    tick();
+    state.syncCooldownTimer = setInterval(tick, 1000);
+  }
+
   async function loadAll() {
     const [me, logs] = await Promise.all([api("/api/share/me"), api("/api/share/logs?limit=60")]);
     state.data = me;
@@ -931,6 +967,27 @@
       const btn = ev.target.closest("button[data-share-tab]");
       if (!btn) return;
       switchShareTab(btn.dataset.shareTab);
+    });
+
+    $("btnShareSyncQuota").addEventListener("click", async () => {
+      const btn = $("btnShareSyncQuota");
+      btn.disabled = true;
+      btn.textContent = "刷新中...";
+      try {
+        const res = await api("/api/share/sync-quota", { method: "POST" });
+        toast(`实时额度同步完成：成功 ${res.succeeded} / ${res.total}`);
+        startShareSyncCooldown(res.cooldown_seconds || 60);
+        await loadAll();
+      } catch (e) {
+        toast(e.message, "err");
+        const m = String(e.message || "").match(/(\d+)\s*秒/);
+        if (m) {
+          startShareSyncCooldown(Number(m[1]));
+        } else {
+          btn.disabled = false;
+          btn.textContent = "📊 刷新实时额度";
+        }
+      }
     });
 
     $("btnShareJumpPelican").addEventListener("click", () => {

@@ -22,6 +22,7 @@ class RefreshScheduler:
     """Background pre-refresh scheduler that renews expiring ATs silently via RT/ST."""
 
     JOB_ID = "auto_refresh_tokens"
+    POOL_MAINT_JOB_ID = "siwc_pool_maintenance"
     BACKUP_JOB_ID = "daily_db_backup"
 
     def __init__(self) -> None:
@@ -56,6 +57,7 @@ class RefreshScheduler:
         db = SessionLocal()
         try:
             runtime = get_runtime_settings(db)
+            pool_pol = get_pool_policy(db)
         finally:
             db.close()
 
@@ -69,6 +71,21 @@ class RefreshScheduler:
                 trigger="interval",
                 minutes=max(1, runtime.refresh_interval_minutes),
                 id=self.JOB_ID,
+                replace_existing=True,
+                max_instances=1,
+            )
+
+        existing_pm = self._scheduler.get_job(self.POOL_MAINT_JOB_ID)
+        if existing_pm is not None:
+            self._scheduler.remove_job(self.POOL_MAINT_JOB_ID)
+
+        sync_mins = int(pool_pol.get("auto_quota_sync_minutes", 30) or 0)
+        if sync_mins > 0:
+            self._scheduler.add_job(
+                self.run_siwc_pool_maintenance,
+                trigger="interval",
+                minutes=max(5, sync_mins),
+                id=self.POOL_MAINT_JOB_ID,
                 replace_existing=True,
                 max_instances=1,
             )
@@ -112,73 +129,98 @@ class RefreshScheduler:
         outcomes = await asyncio.gather(*(_refresh_one(acc_id) for acc_id in due_ids))
         refreshed = sum(1 for ok in outcomes if ok)
         failed = len(outcomes) - refreshed
+        return {"checked": len(due_ids), "refreshed": refreshed, "failed": failed}
 
-        # Also pre-refresh SIWC pool accounts that have passed earliest_refresh_at
-        siwc_db = SessionLocal()
+    async def run_siwc_pool_maintenance(self, *, force_quota: bool = False) -> dict[str, int]:
+        """Periodic SIWC pool health maintenance: recover expired cooldowns, pre-refresh ATs, sync 5h/7d quotas."""
+        now = utcnow()
+        recovered = 0
+        siwc_due_ids: list[int] = []
+        quota_due_ids: list[int] = []
+
+        db = SessionLocal()
         try:
-            now = utcnow()
-            siwc_due_ids = [
-                p.id
-                for p in siwc_db.query(SiwcPoolAccount)
-                .filter(
-                    SiwcPoolAccount.refresh_token_enc.isnot(None),
-                    SiwcPoolAccount.status.in_(["ready", "cooling"]),
-                )
-                .all()
-                if (p.earliest_refresh_at is not None and now >= p.earliest_refresh_at)
-                or (p.at_expires_at is not None and p.at_expires_at <= now + timedelta(minutes=6))
-            ]
-        finally:
-            siwc_db.close()
+            pol = get_pool_policy(db)
+            sync_mins = max(10, int(pol.get("auto_quota_sync_minutes", 30) or 30))
+            q_cutoff = now - timedelta(minutes=max(8, sync_mins - 2))
 
+            rows = (
+                db.query(SiwcPoolAccount)
+                .filter(SiwcPoolAccount.status.in_(["ready", "cooling"]))
+                .all()
+            )
+            for p in rows:
+                # 1. Recover expired cooldown accounts automatically
+                if p.status == "cooling" and p.cooldown_until is not None and p.cooldown_until <= now:
+                    p.status = "ready"
+                    p.cooldown_until = None
+                    p.consecutive_errors = 0
+                    p.updated_at = now
+                    recovered += 1
+                # 2. Pre-refresh SIWC access tokens nearing expiry
+                if p.refresh_token_enc is not None and (
+                    (p.earliest_refresh_at is not None and now >= p.earliest_refresh_at)
+                    or (p.at_expires_at is not None and p.at_expires_at <= now + timedelta(minutes=15))
+                ):
+                    siwc_due_ids.append(p.id)
+                # 3. Sync 5h/7d wham quotas for linked accounts
+                if p.account_id is not None and (force_quota or p.quota_synced_at is None or p.quota_synced_at <= q_cutoff):
+                    quota_due_ids.append(p.id)
+            if recovered:
+                db.commit()
+        finally:
+            db.close()
+
+        at_ok = 0
         if siwc_due_ids:
             siwc_sem = asyncio.Semaphore(3)
 
-            async def _refresh_siwc(pid: int) -> None:
+            async def _refresh_siwc(pid: int) -> bool:
                 async with siwc_sem:
                     wdb = SessionLocal()
                     try:
                         await ensure_valid_siwc_access_token(wdb, pid, force_refresh=False)
+                        return True
                     except Exception:
-                        pass
+                        return False
                     finally:
                         wdb.close()
 
-            await asyncio.gather(*(_refresh_siwc(pid) for pid in siwc_due_ids))
+            at_res = await asyncio.gather(*(_refresh_siwc(pid) for pid in siwc_due_ids))
+            at_ok = sum(1 for x in at_res if x)
 
-        # Best-effort periodic 5h/7d quota sync for linked SIWC pool accounts (> 15 min stale)
-        q_db = SessionLocal()
-        try:
-            q_cutoff = utcnow() - timedelta(minutes=15)
-            quota_due_ids = [
-                p.id
-                for p in q_db.query(SiwcPoolAccount)
-                .filter(
-                    SiwcPoolAccount.account_id.isnot(None),
-                    SiwcPoolAccount.status.in_(["ready", "cooling"]),
-                )
-                .all()
-                if p.quota_synced_at is None or p.quota_synced_at <= q_cutoff
-            ]
-        finally:
-            q_db.close()
-
+        q_ok = 0
         if quota_due_ids:
-            q_sem = asyncio.Semaphore(3)
+            q_sem = asyncio.Semaphore(2)
 
-            async def _sync_quota(pid: int) -> None:
+            async def _sync_quota(pid: int) -> bool:
                 async with q_sem:
                     wdb = SessionLocal()
                     try:
-                        await sync_pool_account_quota(wdb, pid)
+                        r = await sync_pool_account_quota(wdb, pid)
+                        return bool(r.get("ok"))
                     except Exception:
-                        pass
+                        return False
                     finally:
                         wdb.close()
 
-            await asyncio.gather(*(_sync_quota(pid) for pid in quota_due_ids))
+            q_res = await asyncio.gather(*(_sync_quota(pid) for pid in quota_due_ids))
+            q_ok = sum(1 for x in q_res if x)
 
-        return {"checked": len(due_ids), "refreshed": refreshed, "failed": failed}
+        if recovered or at_ok or q_ok:
+            logger.info(
+                "SIWC pool maintenance done: recovered=%d at_refreshed=%d/%d quota_synced=%d/%d",
+                recovered,
+                at_ok,
+                len(siwc_due_ids),
+                q_ok,
+                len(quota_due_ids),
+            )
+        return {
+            "recovered": recovered,
+            "at_refreshed": at_ok,
+            "quota_synced": q_ok,
+        }
 
     async def run_daily_backup(self) -> dict[str, object]:
         """Run daily safe online SQLite backup and prune 30-day expired trash records."""

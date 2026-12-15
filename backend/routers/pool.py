@@ -13,7 +13,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 from curl_cffi import requests as curl_requests
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
@@ -41,6 +41,7 @@ from backend.services.gateway_service import (
     calc_tokens_per_sec,
     chat_completions_to_responses_payload,
     compute_account_quota_estimation,
+    compute_grant_usage_stats,
     compute_pool_health_report,
     consume_responses_stream_to_object,
     extract_usage_tokens,
@@ -215,6 +216,7 @@ class PoolPolicyUpdateRequest(BaseModel):
     circuit_breaker_threshold: int | None = Field(default=None, ge=1, le=20)
     circuit_breaker_cooldown_minutes: int | None = Field(default=None, ge=1, le=180)
     log_retention_days: int | None = Field(default=None, ge=1, le=90)
+    auto_quota_sync_minutes: int | None = Field(default=None, ge=0, le=1440)
     warp_proxy_url: str | None = None
     price_input_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
     price_cached_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
@@ -246,6 +248,8 @@ class ShareGrantCreateRequest(BaseModel):
     locked_tpm_limit: int = Field(default=0, ge=0, le=100000000)
     locked_daily_token_limit: int = Field(default=0, ge=0, le=1000000000)
     locked_total_token_limit: int = Field(default=0, ge=0, le=2000000000)
+    locked_daily_usd_limit: float = Field(default=0.0, ge=0.0, le=100000.0)
+    locked_total_usd_limit: float = Field(default=0.0, ge=0.0, le=1000000.0)
     locked_allowed_models: list[str] = Field(default_factory=list)
     max_api_keys: int = Field(default=3, ge=1, le=20)
 
@@ -264,6 +268,8 @@ class ShareGrantUpdateRequest(BaseModel):
     locked_tpm_limit: int | None = Field(default=None, ge=0, le=100000000)
     locked_daily_token_limit: int | None = Field(default=None, ge=0, le=1000000000)
     locked_total_token_limit: int | None = Field(default=None, ge=0, le=2000000000)
+    locked_daily_usd_limit: float | None = Field(default=None, ge=0.0, le=100000.0)
+    locked_total_usd_limit: float | None = Field(default=None, ge=0.0, le=1000000.0)
     locked_allowed_models: list[str] | None = None
     max_api_keys: int | None = Field(default=None, ge=1, le=20)
 
@@ -562,10 +568,16 @@ def update_pool_policy_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     updated = save_pool_policy(db, payload.model_dump(exclude_none=True))
+    try:
+        from backend.services.scheduler import refresh_scheduler
+
+        refresh_scheduler.reconfigure()
+    except Exception:
+        pass
     write_log(
         db,
         "system",
-        f"更新 SIWC 号池策略: soft_limit={updated['soft_quota_limit_pct']}%, warp={updated.get('warp_proxy_url') or 'direct'}, price_in=${updated['price_input_per_m']}/M",
+        f"更新 SIWC 号池策略: soft_limit={updated['soft_quota_limit_pct']}%, auto_sync={updated.get('auto_quota_sync_minutes', 30)}m, warp={updated.get('warp_proxy_url') or 'direct'}, price_in=${updated['price_input_per_m']}/M",
     )
     return updated
 
@@ -1832,7 +1844,8 @@ def _query_filtered_logs(
     service_tier: str = "",
     search: str = "",
     limit: int = 80,
-) -> tuple[list[GatewayRequestLog], dict[int, GatewayApiKey], dict[int, SiwcPoolAccount], dict[int, str]]:
+    offset: int = 0,
+) -> tuple[list[GatewayRequestLog], int, dict[int, GatewayApiKey], dict[int, SiwcPoolAccount], dict[int, str]]:
     q = db.query(GatewayRequestLog)
     if status_filter == "ok":
         q = q.filter(GatewayRequestLog.status_code >= 200, GatewayRequestLog.status_code < 300)
@@ -1847,13 +1860,19 @@ def _query_filtered_logs(
 
     sc = scope.strip().lower()
     needs_post_filter = bool(model.strip() or search.strip() or sc in {"public", "shared"} or grant_id is not None)
-    rows = q.order_by(GatewayRequestLog.id.desc()).limit(limit if not needs_post_filter else min(2000, limit * 5)).all()
 
     keys_by_id = {k.id: k for k in db.query(GatewayApiKey).all()}
     accs_by_id = {a.id: a for a in db.query(SiwcPoolAccount).all()}
     grant_names = {g.id: g.name for g in db.query(SiwcShareGrant.id, SiwcShareGrant.name).all()}
     key_grant_map = {kid: getattr(k, "grant_id", None) for kid, k in keys_by_id.items()}
     acc_grant_map = {aid: getattr(a, "assigned_grant_id", None) for aid, a in accs_by_id.items()}
+
+    if not needs_post_filter:
+        total_cnt = q.count()
+        rows = q.order_by(GatewayRequestLog.id.desc()).offset(offset).limit(limit).all()
+        return rows, int(total_cnt), keys_by_id, accs_by_id, grant_names
+
+    rows = q.order_by(GatewayRequestLog.id.desc()).limit(5000).all()
 
     if sc in {"public", "shared"} or grant_id is not None:
         filtered_scope: list[GatewayRequestLog] = []
@@ -1893,12 +1912,15 @@ def _query_filtered_logs(
             if skw in hay:
                 matched.append(r)
         rows = matched
-    return rows[:limit], keys_by_id, accs_by_id, grant_names
+    total_cnt = len(rows)
+    return rows[offset : offset + limit], total_cnt, keys_by_id, accs_by_id, grant_names
 
 
 @router.get("/logs")
 def list_gateway_logs(
+    response: Response,
     limit: int = Query(default=80, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=50000),
     status_filter: str = Query(default=""),
     pool_account_id: int | None = Query(default=None),
     api_key_id: int | None = Query(default=None),
@@ -1909,7 +1931,7 @@ def list_gateway_logs(
     search: str = Query(default=""),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    rows, keys_by_id, accs_by_id, grant_names = _query_filtered_logs(
+    rows, total_cnt, keys_by_id, accs_by_id, grant_names = _query_filtered_logs(
         db,
         status_filter=status_filter,
         pool_account_id=pool_account_id,
@@ -1920,7 +1942,9 @@ def list_gateway_logs(
         service_tier=service_tier,
         search=search,
         limit=limit,
+        offset=offset,
     )
+    response.headers["X-Total-Count"] = str(total_cnt)
     key_grant_map = {kid: getattr(k, "grant_id", None) for kid, k in keys_by_id.items()}
     acc_grant_map = {aid: getattr(a, "assigned_grant_id", None) for aid, a in accs_by_id.items()}
 
@@ -1966,6 +1990,30 @@ def list_gateway_logs(
     return out
 
 
+@router.delete("/logs")
+def clear_gateway_logs(
+    mode: str = Query(default="errors"),  # errors | older_than_days | all
+    days: int = Query(default=7, ge=1, le=90),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    m = (mode or "errors").strip().lower()
+    if m == "errors":
+        deleted = db.query(GatewayRequestLog).filter(GatewayRequestLog.status_code >= 400).delete(synchronize_session=False)
+        label = "全部失败日志 (4xx/5xx)"
+    elif m == "older_than_days":
+        cutoff = utcnow() - timedelta(days=days)
+        deleted = db.query(GatewayRequestLog).filter(GatewayRequestLog.created_at < cutoff).delete(synchronize_session=False)
+        label = f"{days} 天前旧日志"
+    elif m == "all":
+        deleted = db.query(GatewayRequestLog).delete(synchronize_session=False)
+        label = "全部网关调用日志"
+    else:
+        raise HTTPException(status_code=400, detail=f"不支持的清理模式: {mode}")
+    db.commit()
+    write_log(db, "system", f"清理 SIWC 网关日志 ({label}): 共删除 {deleted} 条")
+    return {"ok": True, "mode": m, "deleted": int(deleted or 0)}
+
+
 @router.get("/logs/export.csv")
 def export_gateway_logs_csv(
     limit: int = Query(default=1000, ge=1, le=5000),
@@ -1979,7 +2027,7 @@ def export_gateway_logs_csv(
     search: str = Query(default=""),
     db: Session = Depends(get_db),
 ):
-    rows, keys_by_id, accs_by_id, grant_names = _query_filtered_logs(
+    rows, _total_cnt, keys_by_id, accs_by_id, grant_names = _query_filtered_logs(
         db,
         status_filter=status_filter,
         pool_account_id=pool_account_id,
@@ -2253,6 +2301,7 @@ def _serialize_admin_grant(
     keys_count: int,
     policy: dict[str, Any],
     stats_map: dict[int, dict[str, Any]] | None = None,
+    usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ready_cnt = sum(1 for a in assigned_accounts if a.status == "ready")
     usd_5h_spent = 0.0
@@ -2264,6 +2313,7 @@ def _serialize_admin_grant(
         usd_7d_spent += est["usd_7d_spent"]
         total_spent += est["actual_spent_usd"]
     raw_tok = get_crypto().decrypt(grant.token_enc) if getattr(grant, "token_enc", None) else None
+    u = usage or {"req_today": 0, "ok_today": 0, "req_7d": 0, "usd_today": 0.0, "usd_7d": 0.0, "usd_total": 0.0}
     return {
         "id": grant.id,
         "name": grant.name,
@@ -2292,6 +2342,7 @@ def _serialize_admin_grant(
         "usd_7d_spent": round(usd_7d_spent, 3),
         "total_spent_usd": round(total_spent, 3),
         "total_saved_usd": round(total_spent, 3),
+        "usage": u,
         "locked_strategy": grant.locked_strategy,
         "locked_service_tier": grant.locked_service_tier,
         "locked_expose_fast_models": bool(grant.locked_expose_fast_models),
@@ -2300,6 +2351,8 @@ def _serialize_admin_grant(
         "locked_tpm_limit": grant.locked_tpm_limit,
         "locked_daily_token_limit": grant.locked_daily_token_limit,
         "locked_total_token_limit": grant.locked_total_token_limit,
+        "locked_daily_usd_limit": float(getattr(grant, "locked_daily_usd_limit", 0.0) or 0.0),
+        "locked_total_usd_limit": float(getattr(grant, "locked_total_usd_limit", 0.0) or 0.0),
         "locked_allowed_models": parse_allowed_models(grant.locked_allowed_models_json),
         "last_accessed_at": dt_to_iso(grant.last_accessed_at),
         "created_at": dt_to_iso(grant.created_at),
@@ -2346,6 +2399,7 @@ def list_share_grants(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             keys_count=keys_cnt_map.get(g.id, 0),
             policy=policy,
             stats_map=stats_map,
+            usage=compute_grant_usage_stats(db, g.id),
         )
         for g in grants
     ]
@@ -2382,6 +2436,8 @@ def create_share_grant(
         locked_tpm_limit=payload.locked_tpm_limit,
         locked_daily_token_limit=payload.locked_daily_token_limit,
         locked_total_token_limit=payload.locked_total_token_limit,
+        locked_daily_usd_limit=payload.locked_daily_usd_limit,
+        locked_total_usd_limit=payload.locked_total_usd_limit,
         locked_allowed_models_json=json.dumps(allowed_clean, ensure_ascii=False) if allowed_clean else None,
         max_api_keys=payload.max_api_keys,
     )
@@ -2447,6 +2503,10 @@ def update_share_grant(
         grant.locked_daily_token_limit = payload.locked_daily_token_limit
     if payload.locked_total_token_limit is not None:
         grant.locked_total_token_limit = payload.locked_total_token_limit
+    if payload.locked_daily_usd_limit is not None:
+        grant.locked_daily_usd_limit = payload.locked_daily_usd_limit
+    if payload.locked_total_usd_limit is not None:
+        grant.locked_total_usd_limit = payload.locked_total_usd_limit
     if payload.locked_allowed_models is not None:
         allowed_clean = [m.strip() for m in payload.locked_allowed_models if m.strip()]
         grant.locked_allowed_models_json = json.dumps(allowed_clean, ensure_ascii=False) if allowed_clean else None

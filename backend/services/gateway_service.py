@@ -100,6 +100,7 @@ DEFAULT_POOL_POLICY: dict[str, Any] = {
     "circuit_breaker_threshold": 3,
     "circuit_breaker_cooldown_minutes": 15,
     "log_retention_days": 14,
+    "auto_quota_sync_minutes": 30,
     # Default API request egress proxy (WARP SOCKS5 on host; Docker rewrites 127.0.0.1 -> host.docker.internal)
     "warp_proxy_url": "socks5h://127.0.0.1:40000",
     # Unified token pricing yardstick across ALL accounts (actual USD computed from tokens + cache + fast tier)
@@ -131,6 +132,7 @@ def get_pool_policy(db: Session) -> dict[str, Any]:
     policy["circuit_breaker_threshold"] = max(1, min(20, int(policy["circuit_breaker_threshold"])))
     policy["circuit_breaker_cooldown_minutes"] = max(1, min(180, int(policy["circuit_breaker_cooldown_minutes"])))
     policy["log_retention_days"] = max(1, min(90, int(policy["log_retention_days"])))
+    policy["auto_quota_sync_minutes"] = max(0, min(1440, int(policy.get("auto_quota_sync_minutes", 30))))
     return policy
 
 
@@ -1668,6 +1670,101 @@ def record_gateway_outcome(**kwargs: Any) -> None:
 # Quota Burn-Rate Estimation & Overall Pool Health Monitor Engine
 # ---------------------------------------------------------------------------
 
+def compute_grant_usage_stats(db: Session, grant_id: int) -> dict[str, Any]:
+    """Compute per-grant request counts and USD spend (today, 7d, total) across grant keys + /share/playground."""
+    from sqlalchemy import or_
+
+    now = utcnow()
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff_7d = now - timedelta(days=7)
+
+    keys = db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant_id).all()
+    key_ids = [k.id for k in keys]
+    acc_ids = [
+        a.id for a in db.query(SiwcPoolAccount.id).filter(SiwcPoolAccount.assigned_grant_id == grant_id).all()
+    ]
+    conds = []
+    if key_ids:
+        conds.append(GatewayRequestLog.api_key_id.in_(key_ids))
+    if acc_ids:
+        conds.append(
+            (GatewayRequestLog.api_key_id.is_(None))
+            & (GatewayRequestLog.endpoint == "/share/playground")
+            & (GatewayRequestLog.pool_account_id.in_(acc_ids))
+        )
+
+    req_today = 0
+    req_7d = 0
+    ok_today = 0
+    micros_today = 0
+    micros_7d = 0
+    micros_playground_all = 0
+
+    if conds:
+        recent_rows = (
+            db.query(GatewayRequestLog)
+            .filter(or_(*conds), GatewayRequestLog.created_at >= cutoff_7d)
+            .all()
+        )
+        for lg in recent_rows:
+            req_7d += 1
+            m = int(getattr(lg, "est_cost_usd_micros", 0) or 0)
+            micros_7d += m
+            if lg.created_at >= day_start:
+                req_today += 1
+                if 200 <= lg.status_code < 300:
+                    ok_today += 1
+                micros_today += m
+
+    # Total USD = sum of key lifetime totals + any /share/playground lifetime logs
+    micros_keys_all = sum(int(getattr(k, "total_cost_usd_micros", 0) or 0) for k in keys)
+    if acc_ids:
+        from sqlalchemy import func
+
+        pg_sum = (
+            db.query(func.coalesce(func.sum(GatewayRequestLog.est_cost_usd_micros), 0))
+            .filter(
+                GatewayRequestLog.api_key_id.is_(None),
+                GatewayRequestLog.endpoint == "/share/playground",
+                GatewayRequestLog.pool_account_id.in_(acc_ids),
+            )
+            .scalar()
+        )
+        micros_playground_all = int(pg_sum or 0)
+
+    total_micros = max(micros_7d, micros_keys_all + micros_playground_all)
+    return {
+        "req_today": req_today,
+        "ok_today": ok_today,
+        "req_7d": req_7d,
+        "usd_today": round(micros_today / 1_000_000.0, 4),
+        "usd_7d": round(micros_7d / 1_000_000.0, 4),
+        "usd_total": round(total_micros / 1_000_000.0, 4),
+    }
+
+
+def check_share_grant_usd_budget(db: Session, grant: SiwcShareGrant) -> tuple[int, str, str] | None:
+    """Enforce admin-locked daily & total USD budget caps on a ShareGrant."""
+    daily_lim = float(getattr(grant, "locked_daily_usd_limit", 0.0) or 0.0)
+    total_lim = float(getattr(grant, "locked_total_usd_limit", 0.0) or 0.0)
+    if daily_lim <= 0 and total_lim <= 0:
+        return None
+    usage = compute_grant_usage_stats(db, grant.id)
+    if daily_lim > 0 and usage["usd_today"] >= daily_lim:
+        return (
+            429,
+            "grant_daily_usd_limit_exceeded",
+            f"Daily USD budget (${daily_lim:.2f}) for this share grant has been exhausted (used ${usage['usd_today']:.2f})",
+        )
+    if total_lim > 0 and usage["usd_total"] >= total_lim:
+        return (
+            429,
+            "grant_total_usd_limit_exceeded",
+            f"Total USD budget (${total_lim:.2f}) for this share grant has been exhausted (used ${usage['usd_total']:.2f})",
+        )
+    return None
+
+
 def check_api_key_guardrails(
     db: Session,
     gk: GatewayApiKey,
@@ -1708,6 +1805,9 @@ def check_api_key_guardrails(
         locked_m = parse_allowed_models(grant.locked_allowed_models_json)
         if locked_m:
             allowed_models = locked_m
+        usd_block = check_share_grant_usd_budget(db, grant)
+        if usd_block is not None:
+            return usd_block
 
     if allowed_models and (requested_model or upstream_model):
         allow_set = {m.lower() for m in allowed_models}

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.crypto import utcnow
@@ -355,6 +355,8 @@ class SiwcShareGrant(Base):
     locked_tpm_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     locked_daily_token_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     locked_total_token_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_daily_usd_limit: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    locked_total_usd_limit: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     locked_allowed_models_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     max_api_keys: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
 

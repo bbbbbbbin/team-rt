@@ -1263,6 +1263,146 @@ def test_calc_tokens_per_sec_and_share_dom_ids():
     assert sorted(js_ids - html_ids) == []
 
 
+def test_v5_maintenance_share_sync_logs_cleanup_and_usd_budget(test_client, monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    from datetime import timedelta
+    from backend.crypto import get_crypto, utcnow
+    from backend.database import SessionLocal
+    from backend.models import GatewayRequestLog, SiwcPoolAccount
+    from backend.routers import share as share_router
+    from backend.services.scheduler import refresh_scheduler
+
+    gateway_service.scheduler_state.reset()
+    share_router._SHARE_QUOTA_SYNC_LAST_TS.clear()
+    crypto = get_crypto()
+
+    # 1. Policy supports auto_quota_sync_minutes
+    pol_res = test_client.put("/api/pool/policy", json={"auto_quota_sync_minutes": 20})
+    assert pol_res.status_code == 200
+    assert pol_res.json()["auto_quota_sync_minutes"] == 20
+
+    # 2. Seed an expired cooling account -> run_siwc_pool_maintenance() auto-recovers it to ready!
+    db = SessionLocal()
+    try:
+        acc = SiwcPoolAccount(
+            label="Maint Node",
+            siwc_email="maint@example.com",
+            group_name="default",
+            client_id="oaiapp_v5_maint",
+            access_token_enc=crypto.encrypt(_make_siwc_jwt("maint@example.com", client_id="oaiapp_v5_maint")),
+            refresh_token_enc=crypto.encrypt("rt_v5_maint"),
+            cached_models_json=json.dumps([{"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list"}]),
+            use_proxy=False,
+            status="cooling",
+            cooldown_until=utcnow() - timedelta(minutes=2),
+            consecutive_errors=3,
+        )
+        db.add(acc)
+        db.commit()
+        db.refresh(acc)
+        acc_id = acc.id
+    finally:
+        db.close()
+
+    maint = asyncio.run(refresh_scheduler.run_siwc_pool_maintenance(force_quota=False))
+    assert maint["recovered"] >= 1
+    accs_now = {a["id"]: a for a in test_client.get("/api/pool/accounts").json()}
+    assert accs_now[acc_id]["status"] == "ready"
+
+    # 3. Create ShareGrant with a strict $0.05 daily USD budget & test /api/share/sync-quota cooldown
+    g_res = test_client.post(
+        "/api/pool/grants",
+        json={
+            "name": "Budget User",
+            "pool_account_ids": [acc_id],
+            "locked_daily_usd_limit": 0.05,
+            "locked_total_usd_limit": 0.50,
+            "locked_use_account_proxy": False,
+        },
+    )
+    assert g_res.status_code == 200
+    g_data = g_res.json()
+    grant_id = g_data["grant"]["id"]
+    s_hdr = {"X-Share-Token": g_data["share_token"]}
+    assert g_data["grant"]["locked_daily_usd_limit"] == 0.05
+    assert g_data["grant"]["locked_total_usd_limit"] == 0.50
+
+    # /api/share/sync-quota works first time, then returns 429 within 60s cooldown
+    sq1 = test_client.post("/api/share/sync-quota", headers=s_hdr)
+    assert sq1.status_code == 200 and sq1.json()["ok"] is True
+    sq2 = test_client.post("/api/share/sync-quota", headers=s_hdr)
+    assert sq2.status_code == 429
+
+    # Create personal API key and seed a $0.06 log today -> both personal API key & /share/playground get 429!
+    sk_res = test_client.post("/api/share/keys", headers=s_hdr, json={"name": "Budget Key"})
+    assert sk_res.status_code == 200
+    sk_raw = sk_res.json()["api_key"]
+    sk_id = sk_res.json()["key"]["id"]
+
+    db = SessionLocal()
+    try:
+        db.add_all([
+            GatewayRequestLog(
+                api_key_id=sk_id,
+                pool_account_id=acc_id,
+                endpoint="/v1/responses",
+                requested_model="gpt-6.2-sol",
+                upstream_model="gpt-6.2-sol",
+                stream=True,
+                status_code=200,
+                latency_ms=1000,
+                ttft_ms=200,
+                input_tokens=1000,
+                output_tokens=100,
+                est_cost_usd_micros=60_000,  # $0.06 > $0.05 daily limit!
+            ),
+            GatewayRequestLog(
+                api_key_id=sk_id,
+                pool_account_id=acc_id,
+                endpoint="/v1/responses",
+                requested_model="gpt-6.2-sol",
+                status_code=400,
+                latency_ms=300,
+                error_code="bad_request",
+                error_message="sample error",
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    # Personal API key blocked by daily USD budget (429)
+    r_blk_key = test_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {sk_raw}"},
+        json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r_blk_key.status_code == 429
+    blk_body = r_blk_key.json()
+    err_obj = blk_body.get("error") or (blk_body.get("detail") or {}).get("error") or {}
+    assert err_obj.get("code") == "grant_daily_usd_limit_exceeded"
+
+    # Personal playground ALSO blocked by daily USD budget (429)
+    r_blk_pg = test_client.post(
+        "/api/share/playground/stream",
+        headers=s_hdr,
+        json={"model": "gpt-6.2-sol", "prompt": "hi"},
+    )
+    assert r_blk_pg.status_code == 429
+
+    # 4. Logs pagination (X-Total-Count + offset) & DELETE /api/pool/logs?mode=errors
+    p1 = test_client.get("/api/pool/logs?limit=1&offset=0")
+    assert p1.status_code == 200
+    assert int(p1.headers.get("X-Total-Count", "0")) >= 2
+    assert len(p1.json()) == 1
+
+    clr = test_client.delete("/api/pool/logs?mode=errors")
+    assert clr.status_code == 200 and clr.json()["deleted"] >= 1
+    rem_err = test_client.get("/api/pool/logs?status_filter=error").json()
+    assert rem_err == []
+
+
+
 
 
 

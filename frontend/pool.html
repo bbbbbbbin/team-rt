@@ -756,10 +756,21 @@
               <input type="text" id="logSearchInput" class="pool-input pool-search-wide" placeholder="搜索分发人 / 错误码 / 接口路径..." />
             </div>
             <div class="pool-filter-actions">
-              <span class="muted" style="font-size:12px">支持按状态、Key、号池账号、通道和模型组合筛选并导出 CSV 明细。</span>
+              <div class="pool-split-row" style="gap:8px;flex-wrap:wrap">
+                <span class="muted mono" id="logsPageInfo" style="font-size:12px">共 0 条 · 第 1 / 1 页</span>
+                <select id="logLimitSelect" class="pool-select pool-select-compact" title="每页条数">
+                  <option value="80" selected>80 条/页</option>
+                  <option value="200">200 条/页</option>
+                  <option value="500">500 条/页</option>
+                </select>
+                <button type="button" class="btn btn-xs btn-ghost" id="btnLogsPrev" disabled>‹ 上一页</button>
+                <button type="button" class="btn btn-xs btn-ghost" id="btnLogsNext" disabled>下一页 ›</button>
+              </div>
               <div class="pool-filter-actions-group">
+                <button type="button" class="btn btn-sm btn-ghost" id="btnClearErrLogs" title="一键删除所有 4xx/5xx 失败调用日志">🧹 清失败</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="btnClearOldLogs" title="删除 7 天前的历史调用日志">🗑 清7天前</button>
                 <button type="button" class="btn btn-sm btn-secondary" id="btnExportLogsCsv">⬇ 导出 CSV</button>
-                <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshLogs">↻ 刷新日志</button>
+                <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshLogs">↻ 刷新</button>
               </div>
             </div>
           </div>
@@ -1105,6 +1116,10 @@
               <span>调用日志自动留存天数 (定时清理)</span>
               <input type="number" id="polLogDays" min="1" max="90" value="14" />
             </label>
+            <label class="field" style="grid-column: 1 / -1">
+              <span>后台自动同步额度 / 恢复冷却 / AT 保活间隔 (分钟，0 = 关闭)</span>
+              <input type="number" id="polAutoSyncMins" min="0" max="1440" value="30" />
+            </label>
           </div>
         </div>
 
@@ -1276,6 +1291,13 @@
                 <div class="pool-split-row">
                   <input type="number" id="geDailyTokInput" value="0" min="0" max="1000000000" placeholder="日上限" />
                   <input type="number" id="geTotalTokInput" value="0" min="0" max="2000000000" placeholder="总上限" />
+                </div>
+              </label>
+              <label class="field" style="grid-column: 1 / -1">
+                <span>锁定日美元 / 总美元预算上限 ($，按统一计价基准折算，0 = 不限)</span>
+                <div class="pool-split-row">
+                  <input type="number" id="geDailyUsdInput" value="0" min="0" max="100000" step="0.5" placeholder="日预算 ($)" />
+                  <input type="number" id="geTotalUsdInput" value="0" min="0" max="1000000" step="1" placeholder="总预算 ($)" />
                 </div>
               </label>
             </div>

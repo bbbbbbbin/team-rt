@@ -248,9 +248,19 @@ def _ensure_schema_compat() -> None:
 
     if "siwc_share_grants" in tables:
         ssg_cols = {c["name"] for c in insp.get_columns("siwc_share_grants")}
-        if "token_enc" not in ssg_cols:
+        missing_ssg_cols = [
+            (col, sql_def)
+            for col, sql_def in (
+                ("token_enc", "TEXT"),
+                ("locked_daily_usd_limit", "REAL NOT NULL DEFAULT 0"),
+                ("locked_total_usd_limit", "REAL NOT NULL DEFAULT 0"),
+            )
+            if col not in ssg_cols
+        ]
+        if missing_ssg_cols:
             with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE siwc_share_grants ADD COLUMN token_enc TEXT"))
+                for col, sql_def in missing_ssg_cols:
+                    conn.execute(text(f"ALTER TABLE siwc_share_grants ADD COLUMN {col} {sql_def}"))
 
 
 def init_db() -> None:

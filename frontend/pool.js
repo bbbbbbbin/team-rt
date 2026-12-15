@@ -10,6 +10,9 @@
     ipCache: {},
     keys: [],
     logs: [],
+    logPage: 1,
+    logLimit: 80,
+    logTotal: 0,
     eligible: [],
     tasks: [],
     taskCounts: {},
@@ -1470,7 +1473,14 @@
   function renderLogs() {
     const tbody = $("gatewayLogsTbody");
     const badge = $("pgLogsBadge");
-    if (badge) badge.textContent = String(state.logs.length);
+    const total = Math.max(state.logTotal || 0, state.logs.length);
+    const totalPages = Math.max(1, Math.ceil(total / Math.max(1, state.logLimit || 80)));
+    if (badge) badge.textContent = String(total);
+    if ($("logsPageInfo")) {
+      $("logsPageInfo").textContent = `共 ${total} 条 · 第 ${state.logPage} / ${totalPages} 页`;
+    }
+    if ($("btnLogsPrev")) $("btnLogsPrev").disabled = state.logPage <= 1;
+    if ($("btnLogsNext")) $("btnLogsNext").disabled = state.logPage >= totalPages;
     if (!state.logs.length) {
       tbody.innerHTML = `<tr><td colspan="9" class="pool-empty">暂无网关调用日志</td></tr>`;
       return;
@@ -1520,12 +1530,16 @@
     const tpm = Number($("geTpmInput").value || 0);
     const daily = Number($("geDailyTokInput").value || 0);
     const total = Number($("geTotalTokInput").value || 0);
+    const dailyUsd = Number($("geDailyUsdInput").value || 0);
+    const totalUsd = Number($("geTotalUsdInput").value || 0);
     const models = parseCommaList($("geAllowedModelsInput").value);
     const parts = [strat, tier];
     if (rpm) parts.push(`RPM ${rpm}`);
     if (tpm) parts.push(`TPM ${fmtNum(tpm)}`);
     if (daily) parts.push(`日 ${fmtNum(daily)}`);
     if (total) parts.push(`总 ${fmtNum(total)}`);
+    if (dailyUsd) parts.push(`日限$${dailyUsd}`);
+    if (totalUsd) parts.push(`总限$${totalUsd}`);
     if (models.length) parts.push(`${models.length}个白名单`);
     if (parts.length === 2) parts.push("无限流");
     el.textContent = parts.join(" · ");
@@ -1669,16 +1683,21 @@
               })
               .join("")
           : `<span class="muted" style="font-size:12px">未分配账号（点击下方「编辑 / 调配号」分配）</span>`;
+        const u = g.usage || {};
         const pills = [
           `策略: ${g.locked_strategy}`,
           `Fast: ${tierLabel[g.locked_service_tier] || g.locked_service_tier}`,
           g.locked_rpm_limit ? `RPM ${g.locked_rpm_limit}` : "",
           g.locked_tpm_limit ? `TPM ${fmtNum(g.locked_tpm_limit)}` : "",
-          g.locked_daily_token_limit ? `日限 ${fmtNum(g.locked_daily_token_limit)}` : "",
-          g.locked_total_token_limit ? `总限 ${fmtNum(g.locked_total_token_limit)}` : "",
+          g.locked_daily_token_limit ? `日Tok ${fmtNum(g.locked_daily_token_limit)}` : "",
+          g.locked_total_token_limit ? `总Tok ${fmtNum(g.locked_total_token_limit)}` : "",
+          g.locked_daily_usd_limit > 0 ? `日预算 ${fmtUsd(g.locked_daily_usd_limit, 2)}` : "",
+          g.locked_total_usd_limit > 0 ? `总预算 ${fmtUsd(g.locked_total_usd_limit, 2)}` : "",
           (g.locked_allowed_models || []).length ? `白名单: ${g.locked_allowed_models.join(",")}` : "",
           g.expires_at ? `到期 ${fmtTime(g.expires_at)}` : "长期有效",
         ].filter(Boolean);
+        const dailyUsdCapStr = g.locked_daily_usd_limit > 0 ? ` / ${fmtUsd(g.locked_daily_usd_limit, 2)}` : "";
+        const totalUsdCapStr = g.locked_total_usd_limit > 0 ? ` / ${fmtUsd(g.locked_total_usd_limit, 2)}` : "";
         return `<article class="grant-card ${g.enabled ? "" : "disabled"}">
           <div class="grant-card-head">
             <div>
@@ -1695,16 +1714,16 @@
 
           <div class="grant-card-kpis">
             <div class="acc-stat-tile">
-              <div class="acc-stat-k">专属账号就绪</div>
-              <div class="acc-stat-v mono text-emerald">${g.assigned_ready_count} / ${accs.length}</div>
+              <div class="acc-stat-k">专属号 · 今日/7d请求</div>
+              <div class="acc-stat-v mono text-emerald">${g.assigned_ready_count}/${accs.length} · ${u.req_today || 0}/${u.req_7d || 0}次</div>
             </div>
             <div class="acc-stat-tile">
-              <div class="acc-stat-k">5h / 7d 实际已耗</div>
-              <div class="acc-stat-v mono text-cyan">${fmtUsd(g.usd_5h_spent || 0, 2)} / ${fmtUsd(g.usd_7d_spent || 0, 2)}</div>
+              <div class="acc-stat-k">今日消耗 / 5h已耗</div>
+              <div class="acc-stat-v mono text-cyan">${fmtUsd(u.usd_today || 0, 2)}${dailyUsdCapStr} · 5h ${fmtUsd(g.usd_5h_spent || 0, 2)}</div>
             </div>
             <div class="acc-stat-tile">
-              <div class="acc-stat-k">累计折算消耗</div>
-              <div class="acc-stat-v mono">${fmtUsd(g.total_spent_usd || 0, 2)}</div>
+              <div class="acc-stat-k">累计消耗${g.locked_total_usd_limit > 0 ? " / 总预算" : ""}</div>
+              <div class="acc-stat-v mono">${fmtUsd(u.usd_total != null ? u.usd_total : g.total_spent_usd || 0, 2)}${totalUsdCapStr}</div>
             </div>
           </div>
 
@@ -1780,8 +1799,9 @@
     renderKeys();
   }
 
-  function buildLogsQueryParams(limit = 80) {
+  function buildLogsQueryParams(limit = 80, offset = 0) {
     const params = new URLSearchParams({ limit: String(limit) });
+    if (offset > 0) params.set("offset", String(offset));
     const scVal = $("logScopeFilter") ? $("logScopeFilter").value : "";
     if (scVal.startsWith("grant:")) {
       params.set("grant_id", scVal.slice(6));
@@ -1797,9 +1817,22 @@
     return params;
   }
 
-  async function loadLogs() {
-    const params = buildLogsQueryParams(80);
-    state.logs = await api(`/api/pool/logs?${params.toString()}`);
+  async function loadLogs(resetPage = false) {
+    if (resetPage) state.logPage = 1;
+    const lim = Number(($("logLimitSelect") && $("logLimitSelect").value) || state.logLimit || 80);
+    state.logLimit = lim;
+    const offset = Math.max(0, (state.logPage - 1) * lim);
+    const params = buildLogsQueryParams(lim, offset);
+    const res = await fetch(`/api/pool/logs?${params.toString()}`, { credentials: "same-origin" });
+    if (res.status === 401) {
+      $("poolAdminGate").classList.remove("hidden");
+      throw new Error("需要管理员密码登录");
+    }
+    if (!res.ok) throw new Error(`加载日志失败 (HTTP ${res.status})`);
+    const totHdr = Number(res.headers.get("X-Total-Count") || "0");
+    const rows = await res.json();
+    state.logs = rows || [];
+    state.logTotal = Number.isFinite(totHdr) && totHdr > 0 ? totHdr : state.logs.length;
     renderLogs();
   }
 
@@ -1937,6 +1970,7 @@
       $("polCbThreshold").value = String(pol.circuit_breaker_threshold ?? 4);
       $("polCbCooldown").value = String(pol.circuit_breaker_cooldown_minutes ?? 15);
       $("polLogDays").value = String(pol.log_retention_days ?? 14);
+      $("polAutoSyncMins").value = String(pol.auto_quota_sync_minutes ?? 30);
       $("polWarpProxyUrl").value = pol.warp_proxy_url || "";
       $("polPriceIn").value = String(pol.price_input_per_m ?? 2.5);
       $("polPriceCached").value = String(pol.price_cached_per_m ?? 0.25);
@@ -1973,6 +2007,8 @@
     $("geTpmInput").value = String(g ? g.locked_tpm_limit || 0 : 0);
     $("geDailyTokInput").value = String(g ? g.locked_daily_token_limit || 0 : 0);
     $("geTotalTokInput").value = String(g ? g.locked_total_token_limit || 0 : 0);
+    $("geDailyUsdInput").value = String(g ? g.locked_daily_usd_limit || 0 : 0);
+    $("geTotalUsdInput").value = String(g ? g.locked_total_usd_limit || 0 : 0);
     $("geAllowedModelsInput").value = g ? (g.locked_allowed_models || []).join(", ") : "";
     $("geExposeFastCheck").checked = g ? Boolean(g.locked_expose_fast_models) : true;
     $("geUseProxyCheck").checked = g ? Boolean(g.locked_use_account_proxy) : true;
@@ -1986,6 +2022,8 @@
           g.locked_tpm_limit ||
           g.locked_daily_token_limit ||
           g.locked_total_token_limit ||
+          g.locked_daily_usd_limit ||
+          g.locked_total_usd_limit ||
           (g.locked_allowed_models && g.locked_allowed_models.length) ||
           g.locked_service_tier !== "auto")
     );
@@ -2699,6 +2737,7 @@
             circuit_breaker_threshold: Number($("polCbThreshold").value || 4),
             circuit_breaker_cooldown_minutes: Number($("polCbCooldown").value || 15),
             log_retention_days: Number($("polLogDays").value || 14),
+            auto_quota_sync_minutes: Number($("polAutoSyncMins").value ?? 30),
             warp_proxy_url: $("polWarpProxyUrl").value.trim(),
             price_input_per_m: Number($("polPriceIn").value || 2.5),
             price_cached_per_m: Number($("polPriceCached").value || 0.25),
@@ -2815,7 +2854,7 @@
       renderGrantEditorAccountPicker();
     });
 
-    ["geStrategySelect", "geServiceTierSelect", "geRpmInput", "geTpmInput", "geDailyTokInput", "geTotalTokInput", "geAllowedModelsInput"].forEach((id) => {
+    ["geStrategySelect", "geServiceTierSelect", "geRpmInput", "geTpmInput", "geDailyTokInput", "geTotalTokInput", "geDailyUsdInput", "geTotalUsdInput", "geAllowedModelsInput"].forEach((id) => {
       const el = $(id);
       if (el) el.addEventListener("input", updateGrantAdvSummary);
       if (el) el.addEventListener("change", updateGrantAdvSummary);
@@ -2839,6 +2878,8 @@
         locked_tpm_limit: Number($("geTpmInput").value || 0),
         locked_daily_token_limit: Number($("geDailyTokInput").value || 0),
         locked_total_token_limit: Number($("geTotalTokInput").value || 0),
+        locked_daily_usd_limit: Number($("geDailyUsdInput").value || 0),
+        locked_total_usd_limit: Number($("geTotalUsdInput").value || 0),
         locked_allowed_models: parseCommaList($("geAllowedModelsInput").value),
       };
       try {
@@ -3294,15 +3335,49 @@
       toast(`已填入测试模型：${btn.dataset.useModel}`);
     });
 
-    $("logScopeFilter").addEventListener("change", () => loadLogs().catch(() => {}));
-    $("logStatusFilter").addEventListener("change", () => loadLogs().catch(() => {}));
-    $("logKeyFilter").addEventListener("change", () => loadLogs().catch(() => {}));
-    $("logAccountFilter").addEventListener("change", () => loadLogs().catch(() => {}));
-    $("logTierFilter").addEventListener("change", () => loadLogs().catch(() => {}));
+    $("logScopeFilter").addEventListener("change", () => loadLogs(true).catch(() => {}));
+    $("logStatusFilter").addEventListener("change", () => loadLogs(true).catch(() => {}));
+    $("logKeyFilter").addEventListener("change", () => loadLogs(true).catch(() => {}));
+    $("logAccountFilter").addEventListener("change", () => loadLogs(true).catch(() => {}));
+    $("logTierFilter").addEventListener("change", () => loadLogs(true).catch(() => {}));
+    $("logLimitSelect").addEventListener("change", () => loadLogs(true).catch(() => {}));
+    $("btnLogsPrev").addEventListener("click", () => {
+      if (state.logPage > 1) {
+        state.logPage -= 1;
+        loadLogs(false).catch(() => {});
+      }
+    });
+    $("btnLogsNext").addEventListener("click", () => {
+      const totalPages = Math.max(1, Math.ceil((state.logTotal || 0) / Math.max(1, state.logLimit || 80)));
+      if (state.logPage < totalPages) {
+        state.logPage += 1;
+        loadLogs(false).catch(() => {});
+      }
+    });
+    $("btnClearErrLogs").addEventListener("click", async () => {
+      if (!confirm("确定一键清空所有 4xx / 5xx 失败调用日志？")) return;
+      try {
+        const r = await api("/api/pool/logs?mode=errors", { method: "DELETE" });
+        toast(`已清理 ${r.deleted} 条失败日志`);
+        await Promise.all([loadOverview(), loadLogs(true)]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+    $("btnClearOldLogs").addEventListener("click", async () => {
+      if (!confirm("确定清理 7 天前的历史调用日志？")) return;
+      try {
+        const r = await api("/api/pool/logs?mode=older_than_days&days=7", { method: "DELETE" });
+        toast(`已清理 ${r.deleted} 条 7 天前日志`);
+        await Promise.all([loadOverview(), loadLogs(true)]);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
     let logSearchTimer = null;
     const scheduleLogLoad = () => {
       clearTimeout(logSearchTimer);
-      logSearchTimer = setTimeout(() => loadLogs().catch(() => {}), 220);
+      logSearchTimer = setTimeout(() => loadLogs(true).catch(() => {}), 220);
     };
     $("logModelInput").addEventListener("input", scheduleLogLoad);
     $("logSearchInput").addEventListener("input", scheduleLogLoad);

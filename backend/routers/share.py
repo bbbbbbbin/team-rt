@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -11,14 +12,16 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from backend.crypto import dt_to_iso, utcnow
-from backend.database import get_db
+from backend.database import SessionLocal, get_db
 from backend.models import GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, SiwcShareGrant
 from backend.services.gateway_service import (
     aggregate_pool_models,
     build_account_log_stats_map,
     calc_tokens_per_sec,
     chat_completions_to_responses_payload,
+    check_share_grant_usd_budget,
     compute_account_quota_estimation,
+    compute_grant_usage_stats,
     compute_pool_health_report,
     extract_usage_tokens,
     generate_gateway_api_key,
@@ -31,11 +34,13 @@ from backend.services.gateway_service import (
     resolve_model_and_service_tier,
     scheduler_state,
 )
-from backend.services.siwc_service import SiwcUpstreamError, parse_cached_models
+from backend.services.siwc_service import SiwcUpstreamError, parse_cached_models, sync_pool_account_quota
 
 router = APIRouter(prefix="/api/share", tags=["share-portal"])
 
 SHARE_COOKIE_NAME = "team_rt_share_token"
+SHARE_QUOTA_SYNC_COOLDOWN_SEC = 60
+_SHARE_QUOTA_SYNC_LAST_TS: dict[int, float] = {}
 
 
 def _mask_email(email: str | None) -> str:
@@ -125,6 +130,8 @@ def _serialize_share_grant_public(grant: SiwcShareGrant) -> dict[str, Any]:
             "tpm_limit": grant.locked_tpm_limit,
             "daily_token_limit": grant.locked_daily_token_limit,
             "total_token_limit": grant.locked_total_token_limit,
+            "daily_usd_limit": float(getattr(grant, "locked_daily_usd_limit", 0.0) or 0.0),
+            "total_usd_limit": float(getattr(grant, "locked_total_usd_limit", 0.0) or 0.0),
             "allowed_models": parse_allowed_models(grant.locked_allowed_models_json),
         },
         "created_at": dt_to_iso(grant.created_at),
@@ -256,9 +263,14 @@ def share_portal_overview(
         .order_by(GatewayApiKey.id.desc())
         .all()
     )
+    usage = compute_grant_usage_stats(db, grant.id)
+    last_sync_ts = _SHARE_QUOTA_SYNC_LAST_TS.get(grant.id, 0.0)
+    sync_cd_rem = max(0, int(SHARE_QUOTA_SYNC_COOLDOWN_SEC - (time.monotonic() - last_sync_ts)))
     return {
         "grant": _serialize_share_grant_public(grant),
         "health": health,
+        "usage": usage,
+        "quota_sync_cooldown_remaining": sync_cd_rem,
         "accounts": [
             _serialize_share_account_redacted(
                 a, recent_stats=stats_map.get(a.id), pool_avg_pct_per_req=pool_avg_pct, policy=policy
@@ -267,6 +279,56 @@ def share_portal_overview(
         ],
         "models": models,
         "keys": [_serialize_share_key(k) for k in keys],
+    }
+
+
+@router.post("/sync-quota")
+async def share_sync_quota(
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Rate-limited (60s per grant) real-time 5h/7d wham quota sync strictly scoped to this grant's accounts."""
+    now_m = time.monotonic()
+    last_m = _SHARE_QUOTA_SYNC_LAST_TS.get(grant.id, 0.0)
+    elapsed = now_m - last_m
+    if elapsed < SHARE_QUOTA_SYNC_COOLDOWN_SEC:
+        wait_s = max(1, int(SHARE_QUOTA_SYNC_COOLDOWN_SEC - elapsed))
+        raise HTTPException(status_code=429, detail=f"额度刷新过于频繁，请 {wait_s} 秒后再试")
+
+    _SHARE_QUOTA_SYNC_LAST_TS[grant.id] = now_m
+    ids = [
+        a.id
+        for a in db.query(SiwcPoolAccount)
+        .filter(
+            SiwcPoolAccount.assigned_grant_id == grant.id,
+            SiwcPoolAccount.account_id.isnot(None),
+            SiwcPoolAccount.status != "disabled",
+        )
+        .all()
+    ]
+    if not ids:
+        return {"ok": True, "total": 0, "succeeded": 0, "cooldown_seconds": SHARE_QUOTA_SYNC_COOLDOWN_SEC}
+
+    sem = asyncio.Semaphore(2)
+
+    async def _one(pid: int) -> bool:
+        async with sem:
+            wdb = SessionLocal()
+            try:
+                r = await sync_pool_account_quota(wdb, pid)
+                return bool(r.get("ok"))
+            except Exception:
+                return False
+            finally:
+                wdb.close()
+
+    res = await asyncio.gather(*(_one(pid) for pid in ids))
+    ok_cnt = sum(1 for x in res if x)
+    return {
+        "ok": True,
+        "total": len(ids),
+        "succeeded": ok_cnt,
+        "cooldown_seconds": SHARE_QUOTA_SYNC_COOLDOWN_SEC,
     }
 
 
@@ -369,6 +431,11 @@ async def share_playground_stream(
     prompt = payload.prompt.strip()
     if not model or not prompt:
         raise HTTPException(status_code=400, detail="模型和提示词不能为空")
+
+    # Enforce admin-locked daily & total USD budget caps on personal playground too
+    usd_block = check_share_grant_usd_budget(db, grant)
+    if usd_block is not None:
+        raise HTTPException(status_code=usd_block[0], detail=usd_block[2])
 
     # Enforce admin-locked allowed models whitelist
     allowed = parse_allowed_models(grant.locked_allowed_models_json)
