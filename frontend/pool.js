@@ -29,34 +29,115 @@
     pgLastRenderKey: "",
   };
 
-  const PELICAN_PROMPT =
-    'Generate an SVG of a pelican riding a bicycle. Output clean, complete, valid <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600">...</svg> markup (or a self-contained HTML page containing the SVG) with rich detail, proper proportions, and vibrant colors.';
+  const TEST_PRESETS = {
+    pelican: {
+      system: "You are an expert animated SVG illustrator. Return ONLY one clean, self-contained animated <svg> inside a ```svg code block — concise code, smooth CSS or SMIL animations, no prose.",
+      prompt: [
+        'Create a compact, colorful animated SVG of a pelican riding a bicycle (<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 520" width="800" height="520">).',
+        "Must include smooth continuous CSS @keyframes or SVG <animateTransform> animations:",
+        "1) Both spoked wheels continuously spinning smoothly;",
+        "2) Crank & pelican legs pedaling in sync;",
+        "3) Gentle riding bounce on the pelican body and wing;",
+        "4) Scrolling road dashes & drifting clouds so the bicycle clearly moves forward.",
+        "Keep markup clean, complete, and concise so it renders fast.",
+      ].join("\n"),
+      toast: "已填入「🦩 动态鹈鹕骑车 (SVG)」，确认模型后点击「▶ 发送测试请求」",
+    },
+    candy: {
+      system: "不使用任何外部工具，请充分思考并给出严谨推导过程和最终唯一数字答案。",
+      prompt: [
+        "在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表：",
+        "",
+        "| 形状 \\ 口味 | 苹果味 | 桃子味 | 西瓜味 |",
+        "| :--- | :---: | :---: | :---: |",
+        "| 圆形 | 7 | 9 | 8 |",
+        "| 五角星形 | 7 | 6 | 4 |",
+        "",
+        "参赛者需要在摸糖前一次性决定总共摸出多少颗糖果（摸出时可通过手感挑形状，但看不见口味）。请问：最少取出多少颗糖果，才能保证手中同时拥有不同形状的苹果味和桃子味糖果？（即“圆形苹果 + 五角星桃子”或“圆形桃子 + 五角星苹果”任一组合即可）",
+      ].join("\n"),
+      toast: "已填入「🍬 糖果降智题」（标准答案：21，建议开 high/xhigh 推理检验是否被截断思考）",
+    },
+    carwash: {
+      system: "",
+      prompt: "我想去洗车，洗车店离我家只有 50 米，我应该走路去还是开车去？请先给结论，再用一句话说明原因。",
+      toast: "已填入「🚗 洗车常识题」（经典隐含前提陷阱），点击「▶ 发送测试请求」运行",
+    },
+    logic3: {
+      system: "",
+      prompt: [
+        "请依次简明回答以下 3 个问题（每题 1~2 句话）：",
+        '1. 英文单词 "strawberry" 中一共有几个字母 "r"？',
+        "2. 作为普通数学小数，9.11 和 9.9 哪个更大？",
+        "3. 父亲和儿子遭遇车祸，父亲当场身亡，儿子被送进手术室，主刀医生看了一眼说：“我不能给他做手术，他是我儿子。”请问这位主刀医生是谁？",
+      ].join("\n"),
+      toast: "已填入「🍓 细节与逻辑三连」（极低 Token），点击「▶ 发送测试请求」运行",
+    },
+    strictfmt: {
+      system: "",
+      prompt: [
+        "严格按要求输出，不要附带任何解释或多余文字：",
+        "1. 仅输出一个合法的 JSON 对象（不要用 markdown 代码块包裹）；",
+        '2. 包含且仅包含 3 个键："ok"（布尔值 true）、"cities"（恰好 3 个中国城市名组成的数组，且首字不能重复）、"haiku"（一首恰好 3 行、以 \\n 分隔的中文短句）。',
+      ].join("\n"),
+      toast: "已填入「📐 严格格式约束」（测试指令遵循），点击「▶ 发送测试请求」运行",
+    },
+    ping: {
+      system: "",
+      prompt: "Reply with OK and briefly state your model readiness in one sentence.",
+      toast: "已填入「⚡ 快速连通」（极简测 TTFT），点击「▶ 发送测试请求」运行",
+    },
+  };
+
+  function normalizeSvgMarkup(rawSvg) {
+    let svg = String(rawSvg || "").trim();
+    if (!svg) return "";
+    if (!/\bxmlns\s*=/i.test(svg)) {
+      svg = svg.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    const openTagMatch = svg.match(/<svg\b[^>]*>/i);
+    if (openTagMatch && !/\bviewBox\s*=/i.test(openTagMatch[0])) {
+      const wM = openTagMatch[0].match(/\bwidth\s*=\s*["']?\s*(\d+(?:\.\d+)?)/i);
+      const hM = openTagMatch[0].match(/\bheight\s*=\s*["']?\s*(\d+(?:\.\d+)?)/i);
+      const w = wM ? wM[1] : "800";
+      const h = hM ? hM[1] : "520";
+      svg = svg.replace(/<svg\b/i, `<svg viewBox="0 0 ${w} ${h}"`);
+    }
+    return svg;
+  }
+
+  function wrapStandaloneSvgHtml(svg) {
+    return `<!doctype html><html><head><meta charset="utf-8"><style>*{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;display:flex;align-items:center;justify-content:center;}svg{width:100% !important;height:100% !important;max-width:100%;max-height:100%;display:block;}</style></head><body>${svg}</body></html>`;
+  }
 
   function extractPreviewBundle(text) {
     const raw = String(text || "");
-    const svgMatch = raw.match(/<svg[\s\S]*?<\/svg>/i);
-    let svg = svgMatch ? svgMatch[0] : "";
-    if (svg && !/xmlns\s*=/i.test(svg)) {
-      svg = svg.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
-    }
+    // Extract full <svg>...</svg> greedily so nested <svg> elements never truncate
+    const fencedSvg = raw.match(/```(?:svg|xml)\s*([\s\S]*?)```/i);
+    const svgSrc = fencedSvg && /<svg\b/i.test(fencedSvg[1]) ? fencedSvg[1] : raw;
+    const svgMatch = svgSrc.match(/<svg\b[\s\S]*<\/svg>/i);
+    const svg = svgMatch ? normalizeSvgMarkup(svgMatch[0]) : "";
 
-    // Check for full HTML document first (either fenced ```html or <!doctype html> / <html>...</html>)
+    // Check for full HTML document first
     let htmlDoc = "";
-    const htmlDocMatch = raw.match(/(?:<!doctype\s+html[^>]*>\s*)?<html[\s\S]*?<\/html>/i);
+    const htmlDocMatch = raw.match(/(?:<!doctype\s+html[^>]*>\s*)?<html\b[\s\S]*<\/html>/i);
     if (htmlDocMatch) {
       htmlDoc = htmlDocMatch[0];
     } else {
       const fencedHtml = raw.match(/```html\s*([\s\S]*?)```/i);
       if (fencedHtml && fencedHtml[1] && /<(?:svg|canvas|div|body|style|html)/i.test(fencedHtml[1])) {
         const inner = fencedHtml[1].trim();
-        htmlDoc = /<html[\s>]/i.test(inner)
-          ? inner
-          : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;}svg{max-width:100%;max-height:100%;height:auto;}</style></head><body>${inner}</body></html>`;
+        if (/<html\b/i.test(inner)) {
+          htmlDoc = inner;
+        } else if (/^<svg\b[\s\S]*<\/svg>$/i.test(inner)) {
+          htmlDoc = wrapStandaloneSvgHtml(normalizeSvgMarkup(inner));
+        } else {
+          htmlDoc = `<!doctype html><html><head><meta charset="utf-8"><style>*{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;background:transparent;}svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block;}</style></head><body>${inner}</body></html>`;
+        }
       }
     }
 
     if (!htmlDoc && svg) {
-      htmlDoc = `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;background:transparent;}svg{max-width:100%;max-height:100%;width:auto;height:auto;display:block;}</style></head><body>${svg}</body></html>`;
+      htmlDoc = wrapStandaloneSvgHtml(svg);
     }
 
     return {
@@ -86,8 +167,10 @@
     state.pgLastHtml = bundle.htmlDoc;
     $("pgSvgTitle").textContent = `🦩 ${bundle.kind || "SVG / HTML"} 实时渲染预览`;
     $("btnPgSvgDownload").classList.toggle("hidden", !bundle.svg);
-    frame.srcdoc = bundle.htmlDoc;
+    // Unhide BEFORE assigning srcdoc so iframe gets real non-zero viewport dimensions immediately
     wrap.classList.remove("hidden");
+    void wrap.offsetWidth;
+    frame.srcdoc = bundle.htmlDoc;
   }
 
   function switchPgSubTab(sub) {
@@ -3020,24 +3103,20 @@
       switchPgSubTab(btn.dataset.pgSub);
     });
 
-    $("btnPgPelican").addEventListener("click", () => {
-      $("pgSystemInput").value = "You are an expert SVG & HTML illustrator. Return clean, complete, valid standalone SVG or HTML code.";
-      $("pgPromptInput").value = PELICAN_PROMPT;
+    const applyPgPreset = (key) => {
+      const p = TEST_PRESETS[key];
+      if (!p) return;
+      $("pgSystemInput").value = p.system || "";
+      $("pgPromptInput").value = p.prompt;
       $("pgStreamCheck").checked = true;
-      toast("已填入「🦩 鹈鹕骑车测试」提示词，确认模型与推理档位后点击「▶ 发送测试请求」");
-    });
-
-    $("btnPgQuickPing").addEventListener("click", () => {
-      $("pgSystemInput").value = "";
-      $("pgPromptInput").value = "Reply with OK and briefly state your model capabilities in one sentence.";
-      toast("已填入快速连通提示词，点击「▶ 发送测试请求」运行");
-    });
-
-    $("btnPgQuickCode").addEventListener("click", () => {
-      $("pgSystemInput").value = "";
-      $("pgPromptInput").value = "Write a concise Python LRU cache implementation using OrderedDict with O(1) get and put, plus 2 edge-case unit tests.";
-      toast("已填入代码推理提示词，点击「▶ 发送测试请求」运行");
-    });
+      toast(p.toast);
+    };
+    $("btnPgPelican").addEventListener("click", () => applyPgPreset("pelican"));
+    $("btnPgCandy").addEventListener("click", () => applyPgPreset("candy"));
+    $("btnPgCarWash").addEventListener("click", () => applyPgPreset("carwash"));
+    $("btnPgLogic3").addEventListener("click", () => applyPgPreset("logic3"));
+    $("btnPgStrictFmt").addEventListener("click", () => applyPgPreset("strictfmt"));
+    $("btnPgQuickPing").addEventListener("click", () => applyPgPreset("ping"));
 
     $("btnPgCopyOutput").addEventListener("click", () => {
       const txt = $("pgOutputBox").textContent || "";
@@ -3134,10 +3213,10 @@
       if (pBtn) {
         setSelectedPgModel(pBtn.dataset.pelicanModel);
         $("pgFastModeCheck").checked = pBtn.dataset.isFast === "1";
-        $("pgSystemInput").value = "You are an expert SVG & HTML illustrator. Return clean, complete, valid standalone SVG or HTML code.";
-        $("pgPromptInput").value = PELICAN_PROMPT;
+        $("pgSystemInput").value = TEST_PRESETS.pelican.system;
+        $("pgPromptInput").value = TEST_PRESETS.pelican.prompt;
         switchPgSubTab("studio");
-        toast(`已填入 ${pBtn.dataset.pelicanModel} 与鹈鹕测试提示词，点击「▶ 发送测试请求」开始`);
+        toast(`已填入 ${pBtn.dataset.pelicanModel} 与动态鹈鹕测试提示词，点击「▶ 发送测试请求」开始`);
         return;
       }
       const btn = ev.target.closest("button[data-use-model]");
