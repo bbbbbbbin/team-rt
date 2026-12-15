@@ -509,23 +509,20 @@
     const m = (state.shModels || []).find((x) => x.id === val);
     $("shPgModelTriggerVal").textContent = val || "选择或输入允许的模型...";
     const badges = [];
-    if ((m && m.is_fast) || val.toLowerCase().endsWith("-fast")) {
-      badges.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
-    }
+    if (m && m.visibility !== "list") badges.push(`<span class="mp-pill mp-pill-hide">隐藏</span>`);
     if (m && m.context_window) {
       badges.push(`<span class="mp-pill mp-pill-ctx mono">${esc(fmtCtx(m.context_window))}</span>`);
     }
     $("shPgModelTriggerBadges").innerHTML = badges.join("");
   }
 
-  function setSelectedShareModel(modelId, syncFast = false) {
-    const target = (modelId || "").trim();
+  function setSelectedShareModel(modelId) {
+    let target = (modelId || "").trim();
+    if (target.toLowerCase().endsWith("-fast") && target.length > 5) {
+      target = target.slice(0, -5);
+    }
     $("shPgModelInput").value = target;
     updateShareModelTriggerUI();
-    if (syncFast && target && !$("shPgFastCheck").disabled) {
-      const m = (state.shModels || []).find((x) => x.id === target);
-      $("shPgFastCheck").checked = Boolean((m && m.is_fast) || target.toLowerCase().endsWith("-fast"));
-    }
   }
 
   function closeShareModelPicker() {
@@ -548,13 +545,10 @@
     if (!host) return;
     const all = state.shModels || [];
     const curVal = getSelectedShareModel();
-    const filter = state.shModelFilter || "all";
     const kw = ($("shPgModelSearch").value || "").trim();
     const kwL = kw.toLowerCase();
 
     const filtered = all.filter((m) => {
-      if (filter === "std" && m.is_fast) return false;
-      if (filter === "fast" && !m.is_fast) return false;
       if (kwL) {
         const hay = `${m.id} ${m.display_name || ""}`.toLowerCase();
         if (!hay.includes(kwL)) return false;
@@ -565,7 +559,6 @@
     const mkItem = (m) => {
       const active = m.id === curVal;
       const pills = [];
-      if (m.is_fast) pills.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
       if (m.visibility !== "list") pills.push(`<span class="mp-pill mp-pill-hide">隐藏</span>`);
       if (m.context_window) pills.push(`<span class="mp-pill mp-pill-ctx mono">${esc(fmtCtx(m.context_window))}</span>`);
       if (active) pills.push(`<span class="mp-check">✓</span>`);
@@ -576,16 +569,16 @@
     };
 
     const htmlParts = [];
-    if (filter === "all" && !kwL) {
-      const std = filtered.filter((m) => !m.is_fast);
-      const fast = filtered.filter((m) => m.is_fast);
+    if (!kwL) {
+      const std = filtered.filter((m) => m.visibility === "list");
+      const hide = filtered.filter((m) => m.visibility !== "list");
       if (std.length) {
-        htmlParts.push(`<div class="mp-group-label">标准模型 (${std.length})</div>`);
+        htmlParts.push(`<div class="mp-group-label">可用模型 (${std.length}) · Fast 加速请用下方开关</div>`);
         htmlParts.push(std.map(mkItem).join(""));
       }
-      if (fast.length) {
-        htmlParts.push(`<div class="mp-group-label">⚡ Fast 加速模型 (${fast.length})</div>`);
-        htmlParts.push(fast.map(mkItem).join(""));
+      if (hide.length) {
+        htmlParts.push(`<div class="mp-group-label">其他 / 隐藏模型 (${hide.length})</div>`);
+        htmlParts.push(hide.map(mkItem).join(""));
       }
     } else if (filtered.length) {
       htmlParts.push(filtered.map(mkItem).join(""));
@@ -602,10 +595,11 @@
   }
 
   function populateShareModelSelect(models) {
-    state.shModels = sortShareModelsNewestFirst(models || []);
+    const baseModels = (models || []).filter((m) => !m.is_fast && !String(m.id || "").toLowerCase().endsWith("-fast"));
+    state.shModels = sortShareModelsNewestFirst(baseModels);
     const cur = getSelectedShareModel();
     if (!cur && state.shModels.length) {
-      const firstStd = state.shModels.find((m) => m.visibility === "list" && !m.is_fast) || state.shModels[0];
+      const firstStd = state.shModels.find((m) => m.visibility === "list") || state.shModels[0];
       if (firstStd) $("shPgModelInput").value = firstStd.id;
     }
     updateShareModelTriggerUI();
@@ -1052,22 +1046,15 @@
         ev.preventDefault();
         const first = $("shPgModelListBox").querySelector("button[data-sh-mp-pick]");
         if (first) {
-          setSelectedShareModel(first.dataset.shMpPick, true);
+          setSelectedShareModel(first.dataset.shMpPick);
           closeShareModelPicker();
         }
       }
     });
-    $("shPgModelTabs").addEventListener("click", (ev) => {
-      const btn = ev.target.closest("button[data-mp-filter]");
-      if (!btn) return;
-      state.shModelFilter = btn.dataset.mpFilter || "all";
-      $("shPgModelTabs").querySelectorAll(".mp-tab").forEach((b) => b.classList.toggle("active", b === btn));
-      renderShareModelPickerList();
-    });
     $("shPgModelListBox").addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-sh-mp-pick]");
       if (!btn) return;
-      setSelectedShareModel(btn.dataset.shMpPick, true);
+      setSelectedShareModel(btn.dataset.shMpPick);
       closeShareModelPicker();
     });
     document.addEventListener("click", (ev) => {

@@ -690,22 +690,39 @@
     const totalAll = (state.overview && state.overview.counts && state.overview.counts.total) || state.accounts.length;
     $("accMatchCount").textContent = `显示 ${state.accounts.length} / 共 ${totalAll}`;
 
+    const srcAccs = state.allAccounts.length ? state.allAccounts : state.accounts;
+    const pubAccs = srcAccs.filter((a) => !a.assigned_grant_id);
+    const sharedAccs = srcAccs.filter((a) => Boolean(a.assigned_grant_id));
+    const fmtAccOpt = (a) => {
+      const shareTag = a.assigned_grant_id
+        ? ` · 👤专属:${a.assigned_grant_name || `分发#${a.assigned_grant_id}`}`
+        : "";
+      return `<option value="${a.id}">#${a.id} ${esc(a.label || a.siwc_email)}${esc(shareTag)} [${esc(a.status)}]</option>`;
+    };
+
     const pgSel = $("pgAccountSelect");
     const curPg = pgSel.value;
-    pgSel.innerHTML =
-      `<option value="">自动路由调度</option>` +
-      state.accounts
-        .map((a) => `<option value="${a.id}">#${a.id} ${esc(a.label || a.siwc_email)} [${esc(a.status)}]</option>`)
-        .join("");
+    const pgGroups = [`<option value="">自动路由调度（仅公共池）</option>`];
+    if (pubAccs.length) {
+      pgGroups.push(`<optgroup label="🌐 公共池账号 (${pubAccs.length})">${pubAccs.map(fmtAccOpt).join("")}</optgroup>`);
+    }
+    if (sharedAccs.length) {
+      pgGroups.push(`<optgroup label="🎁 专属分发账号 (${sharedAccs.length})">${sharedAccs.map(fmtAccOpt).join("")}</optgroup>`);
+    }
+    pgSel.innerHTML = pgGroups.join("");
     pgSel.value = curPg;
 
     const logAccSel = $("logAccountFilter");
     if (logAccSel) {
       const curLa = logAccSel.value;
-      const srcAccs = state.allAccounts.length ? state.allAccounts : state.accounts;
-      logAccSel.innerHTML =
-        `<option value="">全部号池账号</option>` +
-        srcAccs.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.label || a.siwc_email)}</option>`).join("");
+      const logGroups = [`<option value="">全部号池账号</option>`];
+      if (pubAccs.length) {
+        logGroups.push(`<optgroup label="🌐 公共池 (${pubAccs.length})">${pubAccs.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.label || a.siwc_email)}</option>`).join("")}</optgroup>`);
+      }
+      if (sharedAccs.length) {
+        logGroups.push(`<optgroup label="🎁 专属分发 (${sharedAccs.length})">${sharedAccs.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.label || a.siwc_email)} · 👤${esc(a.assigned_grant_name || `#${a.assigned_grant_id}`)}</option>`).join("")}</optgroup>`);
+      }
+      logAccSel.innerHTML = logGroups.join("");
       logAccSel.value = curLa;
     }
 
@@ -824,7 +841,10 @@
         return `<tr>
           <td><input type="checkbox" data-pool-check="${a.id}" ${checked} /></td>
           <td>
-            <div style="font-weight:600">${esc(a.label || a.siwc_email || `#${a.id}`)}</div>
+            <div style="font-weight:600">
+              ${esc(a.label || a.siwc_email || `#${a.id}`)}
+              ${a.assigned_grant_id ? `<span class="pool-badge pool-badge-purple" style="margin-left:5px">👤 ${esc(a.assigned_grant_name || `分发#${a.assigned_grant_id}`)}</span>` : ""}
+            </div>
             <div class="muted mono" style="font-size:11.5px">${esc(a.siwc_email || "-")}${a.workspace_name ? ` · ${esc(a.workspace_name)}` : ""}</div>
           </td>
           <td>
@@ -1237,19 +1257,19 @@
     const m = (state.pgModels || []).find((x) => x.id === val);
     $("pgModelTriggerVal").textContent = val || "选择或输入测试模型...";
     const badges = [];
-    if (m && m.is_fast) badges.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
-    else if (val.toLowerCase().endsWith("-fast")) badges.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
+    if (m && m.visibility !== "list") badges.push(`<span class="mp-pill mp-pill-hide">隐藏</span>`);
     if (m && m.context_window) badges.push(`<span class="mp-pill mp-pill-ctx mono">${esc(fmtCtx(m.context_window))}</span>`);
     $("pgModelTriggerBadges").innerHTML = badges.join("");
   }
 
   function setSelectedPgModel(modelId, syncFast = false) {
-    const target = (modelId || "").trim();
+    let target = (modelId || "").trim();
+    const wasFastSuffix = target.toLowerCase().endsWith("-fast") && target.length > 5;
+    if (wasFastSuffix) target = target.slice(0, -5);
     $("pgModelInput").value = target;
     updatePgModelTriggerUI();
-    if (syncFast && target) {
-      const m = (state.pgModels || []).find((x) => x.id === target);
-      $("pgFastModeCheck").checked = Boolean((m && m.is_fast) || target.toLowerCase().endsWith("-fast"));
+    if (syncFast && wasFastSuffix) {
+      $("pgFastModeCheck").checked = true;
     }
   }
 
@@ -1278,9 +1298,8 @@
     const kwL = kw.toLowerCase();
 
     const filtered = all.filter((m) => {
-      if (filter === "std" && (m.is_fast || m.visibility !== "list")) return false;
-      if (filter === "fast" && !m.is_fast) return false;
-      if (filter === "hide" && (m.visibility === "list" || m.is_fast)) return false;
+      if (filter === "std" && m.visibility !== "list") return false;
+      if (filter === "hide" && m.visibility === "list") return false;
       if (kwL) {
         const hay = `${m.id} ${m.display_name || ""}`.toLowerCase();
         if (!hay.includes(kwL)) return false;
@@ -1291,7 +1310,6 @@
     const mkItem = (m) => {
       const active = m.id === curVal;
       const pills = [];
-      if (m.is_fast) pills.push(`<span class="mp-pill mp-pill-fast">⚡ Fast</span>`);
       if (m.visibility !== "list") pills.push(`<span class="mp-pill mp-pill-hide">隐藏</span>`);
       if (m.context_window) pills.push(`<span class="mp-pill mp-pill-ctx mono">${esc(fmtCtx(m.context_window))}</span>`);
       if (active) pills.push(`<span class="mp-check">✓</span>`);
@@ -1303,16 +1321,11 @@
 
     const htmlParts = [];
     if (filter === "all" && !kwL) {
-      const std = filtered.filter((m) => m.visibility === "list" && !m.is_fast);
-      const fast = filtered.filter((m) => m.is_fast);
-      const hide = filtered.filter((m) => m.visibility !== "list" && !m.is_fast);
+      const std = filtered.filter((m) => m.visibility === "list");
+      const hide = filtered.filter((m) => m.visibility !== "list");
       if (std.length) {
-        htmlParts.push(`<div class="mp-group-label">标准模型 (${std.length})</div>`);
+        htmlParts.push(`<div class="mp-group-label">主力模型 (${std.length}) · Fast 加速请用下方勾选框切换</div>`);
         htmlParts.push(std.map(mkItem).join(""));
-      }
-      if (fast.length) {
-        htmlParts.push(`<div class="mp-group-label">⚡ Fast 加速模型 (${fast.length})</div>`);
-        htmlParts.push(fast.map(mkItem).join(""));
       }
       if (hide.length) {
         htmlParts.push(`<div class="mp-group-label">隐藏 / 其他模型 (${hide.length})</div>`);
@@ -1333,10 +1346,12 @@
   }
 
   function populatePgModelSelect(models) {
-    state.pgModels = sortModelsNewestFirst(models || []);
+    // Exclude virtual *-fast aliases here because the playground has a dedicated ⚡ Fast checkbox
+    const baseModels = (models || []).filter((m) => !m.is_fast && !String(m.id || "").toLowerCase().endsWith("-fast"));
+    state.pgModels = sortModelsNewestFirst(baseModels);
     const cur = getSelectedPgModel();
     if (!cur && state.pgModels.length) {
-      const firstStd = state.pgModels.find((m) => m.visibility === "list" && !m.is_fast) || state.pgModels[0];
+      const firstStd = state.pgModels.find((m) => m.visibility === "list") || state.pgModels[0];
       if (firstStd) $("pgModelInput").value = firstStd.id;
     }
     updatePgModelTriggerUI();
