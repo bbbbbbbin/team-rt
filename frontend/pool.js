@@ -1295,8 +1295,10 @@
 
           <div class="grant-card-foot">
             <div class="pool-row-actions">
-              <button type="button" class="acc-act-btn primary" data-grant-act="edit" data-id="${g.id}">⚙ 编辑 / 调配号</button>
-              <button type="button" class="acc-act-btn" data-grant-act="reset_token" data-id="${g.id}">🔁 重置链接</button>
+              <button type="button" class="acc-act-btn primary" data-grant-act="copy_link" data-id="${g.id}" title="一键复制带专属令牌的 /share 门户访问链接">📋 复制链接</button>
+              ${g.share_path ? `<a href="${esc(g.share_path)}" target="_blank" rel="noopener noreferrer" class="acc-act-btn cyan" style="text-decoration:none" title="在新标签页预览该用户专属门户">↗ 访问</a>` : ""}
+              <button type="button" class="acc-act-btn" data-grant-act="edit" data-id="${g.id}">⚙ 编辑</button>
+              <button type="button" class="acc-act-btn" data-grant-act="reset_token" data-id="${g.id}">🔁 重置</button>
             </div>
             <div class="pool-row-actions">
               <button type="button" class="acc-act-btn" data-grant-act="toggle" data-id="${g.id}" data-enabled="${g.enabled ? "1" : "0"}">${g.enabled ? "停用" : "启用"}</button>
@@ -2323,6 +2325,24 @@
       if (!btn) return;
       const act = btn.dataset.grantAct;
       const id = Number(btn.dataset.id);
+      if (act === "copy_link") {
+        const g = state.grants.find((x) => x.id === id);
+        if (g && g.share_path) {
+          copyText(`${window.location.origin}${g.share_path}`, `「${g.name}」专属访问链接`);
+          return;
+        }
+        if (!confirm("该旧分发创建于升级前，未保存可复制链接。是否立即重置令牌并复制新访问链接？")) return;
+        try {
+          const res = await api(`/api/pool/grants/${id}/reset-token`, { method: "POST" });
+          const fullUrl = `${window.location.origin}${res.share_path}`;
+          showGrantTokenBanner(res.share_path, res.share_token);
+          copyText(fullUrl, "新专属访问链接");
+          await loadGrants();
+        } catch (e) {
+          toast(e.message, "err");
+        }
+        return;
+      }
       if (act === "edit") {
         openGrantEditor(id);
         return;

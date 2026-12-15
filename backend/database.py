@@ -246,6 +246,12 @@ def _ensure_schema_compat() -> None:
                 for col, sql_def in missing_grl_cols:
                     conn.execute(text(f"ALTER TABLE gateway_request_logs ADD COLUMN {col} {sql_def}"))
 
+    if "siwc_share_grants" in tables:
+        ssg_cols = {c["name"] for c in insp.get_columns("siwc_share_grants")}
+        if "token_enc" not in ssg_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE siwc_share_grants ADD COLUMN token_enc TEXT"))
+
 
 def init_db() -> None:
     import backend.models  # noqa: F401

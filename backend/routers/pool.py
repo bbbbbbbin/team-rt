@@ -2171,10 +2171,13 @@ def _serialize_admin_grant(
         usd_5h_spent += est["usd_5h_spent"]
         usd_7d_spent += est["usd_7d_spent"]
         total_spent += est["actual_spent_usd"]
+    raw_tok = get_crypto().decrypt(grant.token_enc) if getattr(grant, "token_enc", None) else None
     return {
         "id": grant.id,
         "name": grant.name,
         "token_prefix": grant.token_prefix,
+        "share_token": raw_tok,
+        "share_path": f"/share?token={raw_tok}" if raw_tok else None,
         "enabled": bool(grant.enabled),
         "expires_at": dt_to_iso(grant.expires_at),
         "notes": grant.notes,
@@ -2275,6 +2278,7 @@ def create_share_grant(
         name=payload.name.strip()[:128],
         token_prefix=prefix,
         token_hash=tok_hash,
+        token_enc=get_crypto().encrypt(raw_tok),
         enabled=True,
         expires_at=_parse_iso_dt(payload.expires_at),
         notes=(payload.notes or "").strip() or None,
@@ -2388,6 +2392,7 @@ def reset_share_grant_token(grant_id: int, db: Session = Depends(get_db)) -> dic
     raw_tok, prefix, tok_hash = generate_share_grant_token()
     grant.token_prefix = prefix
     grant.token_hash = tok_hash
+    grant.token_enc = get_crypto().encrypt(raw_tok)
     grant.updated_at = utcnow()
     db.commit()
     db.refresh(grant)

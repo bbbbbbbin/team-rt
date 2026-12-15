@@ -1019,6 +1019,10 @@ def test_v4_dedicated_share_grant_strict_isolation(test_client, monkeypatch: pyt
     share_token = g_data["share_token"]
     assert share_token.startswith("sh-tr-")
     assert g_data["grant"]["assigned_account_ids"] == [ded_id]
+    assert g_data["grant"]["share_path"] == f"/share?token={share_token}"
+    # Admin GET /api/pool/grants persists encrypted share_path for 1-click re-copy
+    listed_grants = test_client.get("/api/pool/grants").json()
+    assert any(g["id"] == grant_id and g["share_path"] == f"/share?token={share_token}" for g in listed_grants)
 
     # Verify scope filter in /api/pool/accounts
     pub_list = test_client.get("/api/pool/accounts?scope=public").json()
