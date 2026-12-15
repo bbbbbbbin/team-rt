@@ -529,136 +529,39 @@
       <!-- TAB 4: API Keys & Routing -->
       <section id="tab-keys" class="pool-panel">
         <div id="newKeyBanner" class="pool-secret-banner hidden">
-          <div>
-            <strong>新 API Key 已生成（明文仅展示这一次，请立即保存）：</strong>
+          <div style="min-width:0;flex:1">
+            <strong>🔑 新 API Key 已生成（明文仅展示这一次，请立即保存）：</strong>
             <code id="newKeyPlaintext" class="mono"></code>
           </div>
-          <button type="button" class="btn btn-sm btn-primary" id="btnCopyNewKey">复制 Key</button>
-        </div>
-
-        <div class="pool-two-col pool-two-col-keys">
-          <div class="pool-card">
-            <div class="pool-card-head">
-              <div>
-                <h3>创建网关 API Key（含 Fast 模式与智能路由）</h3>
-                <p class="muted">兼容所有 OpenAI SDK / Cursor / Cherry Studio / OpenWebUI / Codex 客户端，支持 `-fast` 模型后缀与 `service_tier: priority`。</p>
-              </div>
-            </div>
-            <form id="createKeyForm" class="pool-form-stack">
-              <label class="field">
-                <span>Key 名称</span>
-                <input type="text" id="keyNameInput" placeholder="例如：主力编程 / Cherry Studio" required />
-              </label>
-              <div class="pool-form-grid">
-                <label class="field">
-                  <span>路由分组（留空=全部）</span>
-                  <input type="text" id="keyGroupInput" placeholder="留空或填 default" />
-                </label>
-                <label class="field">
-                  <span>调度策略</span>
-                  <select id="keyStrategySelect">
-                    <option value="quota_aware">额度优先均衡 (quota_aware · 推荐)</option>
-                    <option value="soonest_reset">先重置先消耗 (soonest_reset · 榨干额度)</option>
-                    <option value="least_inflight">最小并发加权 (least_inflight)</option>
-                    <option value="round_robin">轮询 (round_robin)</option>
-                    <option value="priority">优先级优先 (priority)</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>默认 Fast 模式档位</span>
-                  <select id="keyServiceTierSelect">
-                    <option value="auto">跟随请求 / -fast 后缀 (auto)</option>
-                    <option value="priority">⚡ 默认强制 Fast (priority)</option>
-                    <option value="default">仅标准速度 (default)</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>粘性 TTL (秒) / RPM 限流</span>
-                  <div class="pool-split-row">
-                    <input type="number" id="keyStickyInput" value="600" min="0" max="86400" title="粘性会话 TTL(秒)" />
-                    <input type="number" id="keyRpmInput" value="0" min="0" max="10000" title="RPM限流(0=不限)" />
-                  </div>
-                </label>
-                <label class="field">
-                  <span>TPM / 日 Token 上限 (0=不限)</span>
-                  <div class="pool-split-row">
-                    <input type="number" id="keyTpmInput" value="0" min="0" max="100000000" title="每分钟 Token 上限" placeholder="TPM" />
-                    <input type="number" id="keyDailyTokInput" value="0" min="0" max="1000000000" title="每日 Token 上限" placeholder="日Token" />
-                  </div>
-                </label>
-                <label class="field">
-                  <span>总 Token 上限 / 到期时间</span>
-                  <div class="pool-split-row">
-                    <input type="number" id="keyTotalTokInput" value="0" min="0" max="2000000000" title="累计总 Token 上限" placeholder="总Token" />
-                    <input type="datetime-local" id="keyExpiresInput" title="Key 过期时间（留空永不过期）" />
-                  </div>
-                </label>
-              </div>
-              <label class="field">
-                <span>模型白名单（逗号分隔，留空=全部可用模型）</span>
-                <input type="text" id="keyAllowedModelsInput" class="mono" placeholder="例如：gpt-6.2-sol, gpt-6.2-sol-fast" />
-              </label>
-              <label class="pool-checkbox-row">
-                <input type="checkbox" id="keyExposeFastCheck" checked />
-                <span>在 /v1/models 中自动暴露 `*-fast` 模型条目（客户端下拉框直接切换 Fast）</span>
-              </label>
-              <label class="pool-checkbox-row">
-                <input type="checkbox" id="keyUseProxyCheck" checked />
-                <span>按号池账号隔离出口代理（推荐，避免多号同 IP 串联风控）</span>
-              </label>
-              <label class="field">
-                <span>模型别名映射 JSON（可选）</span>
-                <textarea id="keyAliasesInput" rows="2" class="mono" placeholder='{"gpt-5": "gpt-6.2-sol", "fast": "gpt-6.2-sol-fast"}'></textarea>
-              </label>
-              <button type="submit" class="btn btn-primary">+ 生成 API Key</button>
-            </form>
-          </div>
-
-          <div class="pool-card">
-            <div class="pool-card-head">
-              <div>
-                <h3>客户端接入示例（含 Fast 模式）</h3>
-                <p class="muted">将 YOUR_API_KEY 替换为 sk-tr-...；模型名加 `-fast` 或传 `service_tier: "fast"` 即可触发高速通道。</p>
-              </div>
-            </div>
-            <div class="pool-snippet-tabs">
-              <button type="button" class="pool-snip-tab active" data-snip="chat">Chat + Fast (curl)</button>
-              <button type="button" class="pool-snip-tab" data-snip="responses">Responses + Fast (curl)</button>
-              <button type="button" class="pool-snip-tab" data-snip="anthropic">Claude Code (/v1/messages)</button>
-              <button type="button" class="pool-snip-tab" data-snip="python">Python OpenAI SDK</button>
-            </div>
-            <div class="pool-snippet-block" id="snipPane-chat">
-              <div class="pool-snippet-head">
-                <span>POST /v1/chat/completions（支持 `-fast` 后缀或 `service_tier`）</span>
-                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetChatCurl">复制</button>
-              </div>
-              <pre id="snippetChatCurl" class="pool-code mono"></pre>
-            </div>
-            <div class="pool-snippet-block hidden" id="snipPane-responses">
-              <div class="pool-snippet-head">
-                <span>POST /v1/responses (官方 SIWC 原生接口)</span>
-                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetRespCurl">复制</button>
-              </div>
-              <pre id="snippetRespCurl" class="pool-code mono"></pre>
-            </div>
-            <div class="pool-snippet-block hidden" id="snipPane-anthropic">
-              <div class="pool-snippet-head">
-                <span>POST /v1/messages（Anthropic 协议兼容 · Claude Code 直连）</span>
-                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetAnthropicCurl">复制</button>
-              </div>
-              <pre id="snippetAnthropicCurl" class="pool-code mono"></pre>
-            </div>
-            <div class="pool-snippet-block hidden" id="snipPane-python">
-              <div class="pool-snippet-head">
-                <span>Python openai&gt;=1.x SDK</span>
-                <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetPythonSdk">复制</button>
-              </div>
-              <pre id="snippetPythonSdk" class="pool-code mono"></pre>
-            </div>
+          <div class="pool-split-row" style="flex-shrink:0">
+            <button type="button" class="btn btn-sm btn-primary" id="btnCopyNewKey">复制 Key</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnOpenSnippetsFromBanner">&lt;/&gt; 接入示例</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnDismissKeyBanner" title="关闭提示">✕</button>
           </div>
         </div>
 
-        <div class="pool-table-wrap" style="margin-top:16px">
+        <!-- Compact Full-Width Toolbar -->
+        <div class="grants-topbar">
+          <div class="grants-topbar-left">
+            <input type="text" id="keySearchInput" class="pool-input pool-search-wide" placeholder="搜索 Key 名称 / 前缀 / 分组 / 归属..." />
+            <select id="keyScopeFilter" class="pool-select pool-select-compact">
+              <option value="">全部来源</option>
+              <option value="public">仅公共池 Key</option>
+              <option value="shared">仅专属个人 Key</option>
+            </select>
+            <div class="grants-stat-chips mono" id="keysSummaryStats">
+              <span class="grants-stat-chip">总 Key <strong>0</strong></span>
+              <span class="grants-stat-chip chip-emerald">启用 <strong>0</strong></span>
+            </div>
+          </div>
+          <div class="grants-topbar-right">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnOpenSnippetsModal">&lt;/&gt; 接入示例</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshKeys">↻ 刷新</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnOpenCreateKey">+ 生成 API Key</button>
+          </div>
+        </div>
+
+        <div class="pool-table-wrap">
           <table class="pool-table">
             <thead>
               <tr>
@@ -897,89 +800,166 @@
     </div>
   </div>
 
-  <!-- Edit Gateway API Key Modal -->
-  <div id="editKeyModal" class="pool-modal-overlay hidden">
-    <div class="pool-modal-card">
+  <!-- Unified Create / Edit Gateway API Key Modal -->
+  <div id="keyEditorModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide grant-editor-modal">
       <div class="pool-modal-head">
-        <h3 id="editKeyModalTitle">编辑 API Key</h3>
-        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseEditKeyModal">✕</button>
+        <div>
+          <h3 id="keyEditorTitle">生成网关 API Key</h3>
+          <p class="muted" style="margin:3px 0 0;font-size:12px">兼容 OpenAI SDK、Cursor、Cherry Studio、Codex 及 Claude Code（`/v1/messages`）。</p>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseKeyEditor">✕</button>
       </div>
-      <form id="editKeyForm" class="pool-form-stack">
-        <input type="hidden" id="editKeyId" />
-        <label class="field">
-          <span>Key 名称</span>
-          <input type="text" id="editKeyName" required />
-        </label>
+      <form id="keyEditorForm" class="pool-form-stack">
+        <input type="hidden" id="keyEditorId" value="" />
         <div class="pool-form-grid">
           <label class="field">
-            <span>路由分组（留空=全部）</span>
-            <input type="text" id="editKeyGroup" />
+            <span>Key 名称 *</span>
+            <input type="text" id="keNameInput" placeholder="例如：主力编程 / Cherry Studio" required />
+          </label>
+          <label class="field">
+            <span>路由分组（留空 = 全部公共池）</span>
+            <input type="text" id="keGroupInput" list="keGroupDatalist" placeholder="留空或填 default" />
+            <datalist id="keGroupDatalist"></datalist>
           </label>
           <label class="field">
             <span>调度策略</span>
-            <select id="editKeyStrategy">
-              <option value="quota_aware">额度优先均衡 (quota_aware)</option>
-              <option value="soonest_reset">先重置先消耗 (soonest_reset)</option>
+            <select id="keStrategySelect">
+              <option value="quota_aware">额度优先均衡 (quota_aware · 推荐)</option>
+              <option value="soonest_reset">先重置先消耗 (soonest_reset · 榨干额度)</option>
               <option value="least_inflight">最小并发加权 (least_inflight)</option>
               <option value="round_robin">轮询 (round_robin)</option>
               <option value="priority">优先级优先 (priority)</option>
             </select>
           </label>
           <label class="field">
-            <span>默认 Fast 档位</span>
-            <select id="editKeyServiceTier">
+            <span>默认 Fast 通道档位</span>
+            <select id="keServiceTierSelect">
               <option value="auto">跟随请求 / -fast 后缀 (auto)</option>
               <option value="priority">⚡ 默认强制 Fast (priority)</option>
-              <option value="default">仅标准速度 (default)</option>
+              <option value="default">仅标准速度 (default · 禁Fast)</option>
             </select>
           </label>
-          <label class="field">
-            <span>粘性 TTL (秒) / RPM</span>
-            <div class="pool-split-row">
-              <input type="number" id="editKeySticky" min="0" max="86400" />
-              <input type="number" id="editKeyRpm" min="0" max="10000" />
-            </div>
+        </div>
+
+        <div class="pool-split-row" style="flex-wrap:wrap;gap:16px">
+          <label class="pool-checkbox-row" style="margin:0">
+            <input type="checkbox" id="keExposeFastCheck" checked />
+            <span>在 /v1/models 中暴露 <code>*-fast</code> 虚拟模型</span>
           </label>
-          <label class="field">
-            <span>TPM / 日 Token 上限 (0=不限)</span>
-            <div class="pool-split-row">
-              <input type="number" id="editKeyTpm" min="0" max="100000000" />
-              <input type="number" id="editKeyDailyTok" min="0" max="1000000000" />
-            </div>
+          <label class="pool-checkbox-row" style="margin:0">
+            <input type="checkbox" id="keUseProxyCheck" checked />
+            <span>沿用账号出口设置（WARP / 711）</span>
           </label>
-          <label class="field">
-            <span>总 Token 上限 / 到期时间</span>
-            <div class="pool-split-row">
-              <input type="number" id="editKeyTotalTok" min="0" max="2000000000" />
-              <input type="datetime-local" id="editKeyExpires" />
-            </div>
+          <label class="pool-checkbox-row hidden" id="keEnabledRow" style="margin:0">
+            <input type="checkbox" id="keEnabledCheck" checked />
+            <span>启用此 API Key</span>
           </label>
         </div>
-        <label class="field">
-          <span>模型白名单（逗号分隔，留空=全部可用模型）</span>
-          <input type="text" id="editKeyAllowedModels" class="mono" placeholder="gpt-6.2-sol, gpt-6.2-sol-fast" />
-        </label>
-        <label class="pool-checkbox-row">
-          <input type="checkbox" id="editKeyExposeFast" />
-          <span>在 /v1/models 中暴露 `*-fast` 虚拟模型</span>
-        </label>
-        <label class="pool-checkbox-row">
-          <input type="checkbox" id="editKeyUseProxy" />
-          <span>按号池账号隔离出口代理</span>
-        </label>
-        <label class="pool-checkbox-row">
-          <input type="checkbox" id="editKeyEnabled" />
-          <span>启用此 API Key</span>
-        </label>
-        <label class="field">
-          <span>模型别名映射 JSON</span>
-          <textarea id="editKeyAliases" rows="3" class="mono" placeholder='{"gpt-5": "gpt-6.2-sol"}'></textarea>
-        </label>
+
+        <details id="keAdvDetails" class="grant-adv-details">
+          <summary class="grant-adv-summary">
+            <span>🛡 限流护栏、有效期、模型白名单与别名（可选，展开自定义）</span>
+            <span class="mono muted" id="keAdvSummaryText" style="font-size:11.5px">粘性 600s · 无限流 · 永不过期</span>
+          </summary>
+          <div class="grant-adv-body">
+            <div class="pool-form-grid">
+              <label class="field">
+                <span>粘性 TTL (秒) / RPM 限流</span>
+                <div class="pool-split-row">
+                  <input type="number" id="keStickyInput" value="600" min="0" max="86400" title="粘性会话 TTL(秒)" />
+                  <input type="number" id="keRpmInput" value="0" min="0" max="10000" title="RPM 限流 (0=不限)" />
+                </div>
+              </label>
+              <label class="field">
+                <span>TPM / 日 Token 上限 (0=不限)</span>
+                <div class="pool-split-row">
+                  <input type="number" id="keTpmInput" value="0" min="0" max="100000000" placeholder="TPM" />
+                  <input type="number" id="keDailyTokInput" value="0" min="0" max="1000000000" placeholder="日上限" />
+                </div>
+              </label>
+            </div>
+            <div class="grant-expiry-row" style="margin-top:10px">
+              <label class="field" style="width:170px">
+                <span>累计总 Token 上限</span>
+                <input type="number" id="keTotalTokInput" value="0" min="0" max="2000000000" placeholder="0=不限" />
+              </label>
+              <label class="field" style="flex:1;min-width:190px">
+                <span>到期时间（留空 = 永不过期）</span>
+                <input type="datetime-local" id="keExpiresInput" />
+              </label>
+              <div class="grant-expiry-presets" id="keExpiryPresets">
+                <button type="button" class="preset-chip" data-ke-exp-days="0">永不过期</button>
+                <button type="button" class="preset-chip" data-ke-exp-days="7">+7天</button>
+                <button type="button" class="preset-chip" data-ke-exp-days="30">+30天</button>
+              </div>
+            </div>
+            <label class="field" style="margin-top:10px">
+              <span>允许模型白名单（逗号分隔，留空 = 全部可用模型）</span>
+              <input type="text" id="keAllowedModelsInput" class="mono" placeholder="例如：gpt-6.2-sol, gpt-6.2-sol-fast" />
+            </label>
+            <label class="field" style="margin-top:10px">
+              <span>模型别名映射 JSON（可选）</span>
+              <textarea id="keAliasesInput" rows="2" class="mono" placeholder='{"gpt-5": "gpt-6.2-sol", "fast": "gpt-6.2-sol-fast"}'></textarea>
+            </label>
+          </div>
+        </details>
+
         <div class="pool-modal-footer">
-          <button type="button" class="btn btn-secondary" id="btnCancelEditKeyModal">取消</button>
-          <button type="submit" class="btn btn-primary">保存 Key</button>
+          <button type="button" class="btn btn-secondary" id="btnCancelKeyEditor">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitKeyEditor">+ 生成 API Key</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Client Integration Snippets Modal -->
+  <div id="snippetsModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide">
+      <div class="pool-modal-head">
+        <div>
+          <h3>&lt;/&gt; 客户端接入示例（OpenAI / Responses / Claude Code / Python）</h3>
+          <p class="muted" style="margin:3px 0 0;font-size:12px">将 <code>YOUR_API_KEY</code> 替换为 <code>sk-tr-...</code>；模型名加 <code>-fast</code> 或传 <code>service_tier: "priority"</code> 即可触发 Fast 优先通道。</p>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseSnippetsModal">✕</button>
+      </div>
+      <div class="pool-snippet-tabs">
+        <button type="button" class="pool-snip-tab active" data-snip="chat">Chat + Fast (curl)</button>
+        <button type="button" class="pool-snip-tab" data-snip="responses">Responses + Fast (curl)</button>
+        <button type="button" class="pool-snip-tab" data-snip="anthropic">Claude Code (/v1/messages)</button>
+        <button type="button" class="pool-snip-tab" data-snip="python">Python OpenAI SDK</button>
+      </div>
+      <div class="pool-snippet-block" id="snipPane-chat">
+        <div class="pool-snippet-head">
+          <span>POST /v1/chat/completions（支持 <code>-fast</code> 后缀或 <code>service_tier</code>）</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetChatCurl">复制</button>
+        </div>
+        <pre id="snippetChatCurl" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-snippet-block hidden" id="snipPane-responses">
+        <div class="pool-snippet-head">
+          <span>POST /v1/responses (官方 SIWC 原生接口)</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetRespCurl">复制</button>
+        </div>
+        <pre id="snippetRespCurl" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-snippet-block hidden" id="snipPane-anthropic">
+        <div class="pool-snippet-head">
+          <span>POST /v1/messages（Anthropic 协议兼容 · Claude Code 直连）</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetAnthropicCurl">复制</button>
+        </div>
+        <pre id="snippetAnthropicCurl" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-snippet-block hidden" id="snipPane-python">
+        <div class="pool-snippet-head">
+          <span>Python openai&gt;=1.x SDK</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-copy-target="snippetPythonSdk">复制</button>
+        </div>
+        <pre id="snippetPythonSdk" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-modal-footer">
+        <button type="button" class="btn btn-secondary" id="btnCloseSnippetsModalFooter">关闭</button>
+      </div>
     </div>
   </div>
 

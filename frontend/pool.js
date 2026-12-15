@@ -491,6 +491,10 @@
       `<option value="">全部分组</option>` +
       groups.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
     if (groups.includes(curG)) gSel.value = curG;
+    const keGrpDl = $("keGroupDatalist");
+    if (keGrpDl) {
+      keGrpDl.innerHTML = groups.map((g) => `<option value="${esc(g)}"></option>`).join("");
+    }
 
     // Playground model datalist & default model
     const listed = (ov.models || []).filter((m) => m.visibility === "list").map((m) => m.id);
@@ -1029,12 +1033,42 @@
       logKeySel.value = curK;
     }
 
+    const totalCnt = state.keys.length;
+    const enabledCnt = state.keys.filter((k) => k.enabled).length;
+    const sharedCnt = state.keys.filter((k) => k.grant_id != null).length;
+    const statsEl = $("keysSummaryStats");
+    if (statsEl) {
+      statsEl.innerHTML = [
+        `<span class="grants-stat-chip">总 Key <strong>${totalCnt}</strong></span>`,
+        `<span class="grants-stat-chip chip-emerald">启用 <strong>${enabledCnt}</strong></span>`,
+        sharedCnt ? `<span class="grants-stat-chip chip-purple">专属个人 <strong>${sharedCnt}</strong></span>` : "",
+      ]
+        .filter(Boolean)
+        .join("");
+    }
+
+    const kw = ($("keySearchInput") ? $("keySearchInput").value : "").trim().toLowerCase();
+    const sc = $("keyScopeFilter") ? $("keyScopeFilter").value : "";
+    const filtered = state.keys.filter((k) => {
+      if (sc === "public" && k.grant_id != null) return false;
+      if (sc === "shared" && k.grant_id == null) return false;
+      if (kw) {
+        const hay = `${k.name} ${k.key_prefix} ${k.group_name || ""} ${k.grant_name || ""} ${k.strategy}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+
     if (!state.keys.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">暂未创建网关 API Key，可在上方快速生成。</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">暂未创建网关 API Key，点击右上角「+ 生成 API Key」立即创建。</td></tr>`;
+      return;
+    }
+    if (!filtered.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">当前筛选条件下无匹配 API Key。</td></tr>`;
       return;
     }
     const tierLabel = { auto: "自动 (-fast)", priority: "⚡ 强制Fast", default: "仅标准" };
-    tbody.innerHTML = state.keys
+    tbody.innerHTML = filtered
       .map((k) => {
         const aliasEntries = Object.entries(k.model_aliases || {});
         const aliasText = aliasEntries.length ? aliasEntries.map(([a, b]) => `${a}→${b}`).join(", ") : "";
@@ -1406,28 +1440,68 @@
     $("editPoolModal").classList.remove("hidden");
   }
 
-  function openEditKeyModal(keyId) {
-    const k = state.keys.find((x) => x.id === Number(keyId));
-    if (!k) return;
-    $("editKeyId").value = String(k.id);
-    $("editKeyModalTitle").textContent = `编辑 API Key #${k.id} (${k.key_prefix})`;
-    $("editKeyName").value = k.name || "";
-    $("editKeyGroup").value = k.group_name || "";
-    $("editKeyStrategy").value = k.strategy || "quota_aware";
-    $("editKeyServiceTier").value = k.default_service_tier || "auto";
-    $("editKeySticky").value = String(k.sticky_ttl_seconds ?? 600);
-    $("editKeyRpm").value = String(k.rpm_limit ?? 0);
-    $("editKeyTpm").value = String(k.tpm_limit ?? 0);
-    $("editKeyDailyTok").value = String(k.daily_token_limit ?? 0);
-    $("editKeyTotalTok").value = String(k.total_token_limit ?? 0);
-    $("editKeyExpires").value = toDatetimeLocalValue(k.expires_at);
-    $("editKeyAllowedModels").value = (k.allowed_models || []).join(", ");
-    $("editKeyExposeFast").checked = Boolean(k.expose_fast_models);
-    $("editKeyUseProxy").checked = Boolean(k.use_account_proxy);
-    $("editKeyEnabled").checked = Boolean(k.enabled);
-    const aliases = k.model_aliases && Object.keys(k.model_aliases).length ? JSON.stringify(k.model_aliases, null, 2) : "";
-    $("editKeyAliases").value = aliases;
-    $("editKeyModal").classList.remove("hidden");
+  function updateKeyAdvSummary() {
+    const el = $("keAdvSummaryText");
+    if (!el) return;
+    const sticky = Number($("keStickyInput").value || 0);
+    const rpm = Number($("keRpmInput").value || 0);
+    const tpm = Number($("keTpmInput").value || 0);
+    const daily = Number($("keDailyTokInput").value || 0);
+    const total = Number($("keTotalTokInput").value || 0);
+    const exp = $("keExpiresInput").value;
+    const models = parseCommaList($("keAllowedModelsInput").value);
+    const parts = [`粘性 ${sticky}s`];
+    if (rpm) parts.push(`RPM ${rpm}`);
+    if (tpm) parts.push(`TPM ${fmtNum(tpm)}`);
+    if (daily) parts.push(`日 ${fmtNum(daily)}`);
+    if (total) parts.push(`总 ${fmtNum(total)}`);
+    if (models.length) parts.push(`${models.length}个白名单`);
+    parts.push(exp ? "已设到期" : "永不过期");
+    el.textContent = parts.join(" · ");
+  }
+
+  function openKeyEditor(keyId = null) {
+    const isEdit = keyId !== null && keyId !== undefined && keyId !== "";
+    const k = isEdit ? state.keys.find((x) => x.id === Number(keyId)) : null;
+    if (isEdit && !k) return;
+
+    $("keyEditorId").value = k ? String(k.id) : "";
+    $("keyEditorTitle").textContent = k ? `编辑 API Key #${k.id} (${k.key_prefix})` : "生成网关 API Key";
+    $("btnSubmitKeyEditor").textContent = k ? "保存 Key 配置" : "+ 生成 API Key";
+    $("keEnabledRow").classList.toggle("hidden", !k);
+
+    $("keNameInput").value = k ? k.name || "" : "";
+    $("keGroupInput").value = k ? k.group_name || "" : "";
+    $("keStrategySelect").value = k ? k.strategy || "quota_aware" : "quota_aware";
+    $("keServiceTierSelect").value = k ? k.default_service_tier || "auto" : "auto";
+    $("keExposeFastCheck").checked = k ? Boolean(k.expose_fast_models) : true;
+    $("keUseProxyCheck").checked = k ? Boolean(k.use_account_proxy) : true;
+    $("keEnabledCheck").checked = k ? Boolean(k.enabled) : true;
+
+    $("keStickyInput").value = String(k ? k.sticky_ttl_seconds ?? 600 : 600);
+    $("keRpmInput").value = String(k ? k.rpm_limit ?? 0 : 0);
+    $("keTpmInput").value = String(k ? k.tpm_limit ?? 0 : 0);
+    $("keDailyTokInput").value = String(k ? k.daily_token_limit ?? 0 : 0);
+    $("keTotalTokInput").value = String(k ? k.total_token_limit ?? 0 : 0);
+    $("keExpiresInput").value = k ? toDatetimeLocalValue(k.expires_at) : "";
+    $("keAllowedModelsInput").value = k ? (k.allowed_models || []).join(", ") : "";
+    const aliases = k && k.model_aliases && Object.keys(k.model_aliases).length ? JSON.stringify(k.model_aliases, null, 2) : "";
+    $("keAliasesInput").value = aliases;
+
+    const hasAdv = Boolean(
+      k &&
+        (k.rpm_limit ||
+          k.tpm_limit ||
+          k.daily_token_limit ||
+          k.total_token_limit ||
+          k.expires_at ||
+          (k.allowed_models && k.allowed_models.length) ||
+          aliases)
+    );
+    $("keAdvDetails").open = hasAdv;
+    updateKeyAdvSummary();
+    $("keyEditorModal").classList.remove("hidden");
+    setTimeout(() => $("keNameInput").focus(), 40);
   }
 
   function openModelsModal(poolId) {
@@ -2085,15 +2159,48 @@
       }
     });
 
-    // Edit Key Modal
-    const closeEditKey = () => $("editKeyModal").classList.add("hidden");
-    $("btnCloseEditKeyModal").addEventListener("click", closeEditKey);
-    $("btnCancelEditKeyModal").addEventListener("click", closeEditKey);
-    $("editKeyForm").addEventListener("submit", async (ev) => {
+    // Unified Create / Edit Key Modal & Snippets Modal
+    const closeKeyEditor = () => $("keyEditorModal").classList.add("hidden");
+    $("btnCloseKeyEditor").addEventListener("click", closeKeyEditor);
+    $("btnCancelKeyEditor").addEventListener("click", closeKeyEditor);
+
+    const openSnippetsModal = () => $("snippetsModal").classList.remove("hidden");
+    const closeSnippetsModal = () => $("snippetsModal").classList.add("hidden");
+    $("btnOpenSnippetsModal").addEventListener("click", openSnippetsModal);
+    $("btnOpenSnippetsFromBanner").addEventListener("click", openSnippetsModal);
+    $("btnCloseSnippetsModal").addEventListener("click", closeSnippetsModal);
+    $("btnCloseSnippetsModalFooter").addEventListener("click", closeSnippetsModal);
+
+    $("btnOpenCreateKey").addEventListener("click", () => openKeyEditor(null));
+    $("btnRefreshKeys").addEventListener("click", () => loadKeys().then(() => toast("API Key 列表已刷新")).catch((e) => toast(e.message, "err")));
+    $("btnDismissKeyBanner").addEventListener("click", () => $("newKeyBanner").classList.add("hidden"));
+    $("keySearchInput").addEventListener("input", () => renderKeys());
+    $("keyScopeFilter").addEventListener("change", () => renderKeys());
+
+    $("keExpiryPresets").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-ke-exp-days]");
+      if (!btn) return;
+      const days = Number(btn.dataset.keExpDays || 0);
+      if (days <= 0) {
+        $("keExpiresInput").value = "";
+      } else {
+        const dt = new Date(Date.now() + days * 86400 * 1000);
+        $("keExpiresInput").value = toDatetimeLocalValue(dt.toISOString());
+      }
+      updateKeyAdvSummary();
+    });
+
+    ["keStickyInput", "keRpmInput", "keTpmInput", "keDailyTokInput", "keTotalTokInput", "keExpiresInput", "keAllowedModelsInput"].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener("input", updateKeyAdvSummary);
+      if (el) el.addEventListener("change", updateKeyAdvSummary);
+    });
+
+    $("keyEditorForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const id = Number($("editKeyId").value);
+      const editId = $("keyEditorId").value.trim();
       let aliases = {};
-      const rawA = $("editKeyAliases").value.trim();
+      const rawA = $("keAliasesInput").value.trim();
       if (rawA) {
         try {
           aliases = JSON.parse(rawA);
@@ -2102,29 +2209,36 @@
           return;
         }
       }
+      const payload = {
+        name: $("keNameInput").value.trim(),
+        group_name: $("keGroupInput").value.trim(),
+        strategy: $("keStrategySelect").value,
+        default_service_tier: $("keServiceTierSelect").value,
+        expose_fast_models: $("keExposeFastCheck").checked,
+        sticky_ttl_seconds: Number($("keStickyInput").value || 0),
+        rpm_limit: Number($("keRpmInput").value || 0),
+        tpm_limit: Number($("keTpmInput").value || 0),
+        daily_token_limit: Number($("keDailyTokInput").value || 0),
+        total_token_limit: Number($("keTotalTokInput").value || 0),
+        expires_at: fromDatetimeLocalValue($("keExpiresInput").value),
+        allowed_models: parseCommaList($("keAllowedModelsInput").value),
+        use_account_proxy: $("keUseProxyCheck").checked,
+        model_aliases: aliases,
+      };
       try {
-        await api(`/api/pool/keys/${id}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            name: $("editKeyName").value.trim(),
-            group_name: $("editKeyGroup").value.trim(),
-            strategy: $("editKeyStrategy").value,
-            default_service_tier: $("editKeyServiceTier").value,
-            expose_fast_models: $("editKeyExposeFast").checked,
-            sticky_ttl_seconds: Number($("editKeySticky").value || 0),
-            rpm_limit: Number($("editKeyRpm").value || 0),
-            tpm_limit: Number($("editKeyTpm").value || 0),
-            daily_token_limit: Number($("editKeyDailyTok").value || 0),
-            total_token_limit: Number($("editKeyTotalTok").value || 0),
-            expires_at: fromDatetimeLocalValue($("editKeyExpires").value),
-            allowed_models: parseCommaList($("editKeyAllowedModels").value),
-            use_account_proxy: $("editKeyUseProxy").checked,
-            enabled: $("editKeyEnabled").checked,
-            model_aliases: aliases,
-          }),
-        });
-        closeEditKey();
-        toast("API Key 已更新");
+        if (editId) {
+          payload.enabled = $("keEnabledCheck").checked;
+          await api(`/api/pool/keys/${Number(editId)}`, { method: "PATCH", body: JSON.stringify(payload) });
+          closeKeyEditor();
+          toast("API Key 已更新 ✅");
+        } else {
+          if (!payload.expires_at) payload.expires_at = null;
+          const res = await api("/api/pool/keys", { method: "POST", body: JSON.stringify(payload) });
+          closeKeyEditor();
+          $("newKeyPlaintext").textContent = res.api_key;
+          $("newKeyBanner").classList.remove("hidden");
+          toast("网关 API Key 已创建 ✅");
+        }
         await Promise.all([loadOverview(), loadKeys()]);
       } catch (e) {
         toast(e.message, "err");
@@ -2561,7 +2675,7 @@
       }
     });
 
-    // API Keys & Snippet Tabs
+    // Snippet Tabs inside Snippets Modal
     document.querySelectorAll(".pool-snip-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = btn.dataset.snip;
@@ -2571,48 +2685,6 @@
           if (pane) pane.classList.toggle("hidden", k !== target);
         });
       });
-    });
-
-    $("createKeyForm").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      let aliases = {};
-      const rawAliases = $("keyAliasesInput").value.trim();
-      if (rawAliases) {
-        try {
-          aliases = JSON.parse(rawAliases);
-        } catch {
-          toast("模型别名映射必须是合法的 JSON 对象", "err");
-          return;
-        }
-      }
-      try {
-        const res = await api("/api/pool/keys", {
-          method: "POST",
-          body: JSON.stringify({
-            name: $("keyNameInput").value.trim(),
-            group_name: $("keyGroupInput").value.trim(),
-            strategy: $("keyStrategySelect").value,
-            default_service_tier: $("keyServiceTierSelect").value,
-            expose_fast_models: $("keyExposeFastCheck").checked,
-            sticky_ttl_seconds: Number($("keyStickyInput").value || 600),
-            rpm_limit: Number($("keyRpmInput").value || 0),
-            tpm_limit: Number($("keyTpmInput").value || 0),
-            daily_token_limit: Number($("keyDailyTokInput").value || 0),
-            total_token_limit: Number($("keyTotalTokInput").value || 0),
-            expires_at: fromDatetimeLocalValue($("keyExpiresInput").value) || null,
-            allowed_models: parseCommaList($("keyAllowedModelsInput").value),
-            use_account_proxy: $("keyUseProxyCheck").checked,
-            model_aliases: aliases,
-          }),
-        });
-        $("newKeyPlaintext").textContent = res.api_key;
-        $("newKeyBanner").classList.remove("hidden");
-        $("keyNameInput").value = "";
-        toast("网关 API Key 已创建");
-        await Promise.all([loadOverview(), loadKeys()]);
-      } catch (e) {
-        toast(e.message, "err");
-      }
     });
 
     $("btnCopyNewKey").addEventListener("click", () => copyText($("newKeyPlaintext").textContent, "API Key"));
@@ -2630,7 +2702,7 @@
       const act = btn.dataset.keyAct;
       const id = Number(btn.dataset.id);
       if (act === "edit") {
-        openEditKeyModal(id);
+        openKeyEditor(id);
         return;
       }
       try {
