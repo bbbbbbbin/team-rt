@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>专属 SIWC 号池门户 · Team-RT</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
-  <link rel="stylesheet" href="/static/pool.css?v=4" />
-  <link rel="stylesheet" href="/static/share.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/pool.css?v=5" />
+  <link rel="stylesheet" href="/static/share.css?v=5" />
 </head>
 <body class="pool-body share-body">
   <!-- Share Token Gate -->
@@ -53,7 +53,7 @@
       </div>
     </header>
 
-    <!-- Personal KPI Overview -->
+    <!-- Personal KPI Overview (4 Compact Cards) -->
     <section class="share-kpi-grid">
       <div class="health-metric-box">
         <div class="health-metric-label">专属账号就绪状态</div>
@@ -77,188 +77,295 @@
       </div>
     </section>
 
-    <!-- Admin-Locked Guardrails Strip (Read-Only) -->
+    <!-- Compact Admin-Locked Policy Bar -->
     <section class="share-locked-strip" id="shareLockedBanner">
       <div class="share-locked-head">
-        <strong>🔒 管理员锁定配额与规则（以下策略由管理员统一管控，个人端只读）</strong>
-        <span class="muted" id="shareGrantNotesText"></span>
-      </div>
-      <div class="grant-policy-pills mono" id="shareLockedPills"></div>
-    </section>
-
-    <!-- Dedicated Assigned Accounts (Read-Only Redacted Cards) -->
-    <section class="share-section">
-      <div class="share-section-head">
-        <div>
-          <h3>◈ 分配给我的专属账号实时状态</h3>
-          <p class="muted">这些账号已从公共号池隔离，仅为你下方自建的个人 API Key 提供算力。</p>
-        </div>
-        <span class="muted mono" id="shareAccountsCountText">共 0 个账号</span>
-      </div>
-      <div id="shareAccountsCards" class="pool-cards-grid">
-        <div class="pool-empty-card">加载专属账号中...</div>
+        <span><strong>🔒 管理员锁定策略</strong> <span class="muted" id="shareGrantNotesText"></span></span>
+        <div class="grant-policy-pills mono" id="shareLockedPills"></div>
       </div>
     </section>
 
-    <!-- Self-Service Personal API Key Management + Client Snippets -->
-    <section class="share-section">
-      <div id="shareNewKeyBanner" class="pool-secret-banner hidden">
-        <div style="min-width:0;flex:1">
-          <strong>新的个人 API Key 已生成（明文仅展示这一次，请立即保存）：</strong>
-          <code id="shareNewKeyPlaintext" class="mono"></code>
-        </div>
-        <button type="button" class="btn btn-sm btn-primary" id="btnShareCopyNewKey">复制 API Key</button>
-      </div>
+    <!-- Clean 4-Tab Navigation -->
+    <nav class="pool-tabs" id="shareTabs" role="tablist">
+      <button type="button" class="pool-tab active" data-share-tab="accounts">
+        ◈ 我的专属账号
+        <span class="pool-tab-badge" id="shareTabAccBadge">0</span>
+      </button>
+      <button type="button" class="pool-tab" data-share-tab="keys">
+        🔑 我的 API Key
+        <span class="pool-tab-badge" id="shareTabKeysBadge">0</span>
+      </button>
+      <button type="button" class="pool-tab" data-share-tab="playground">🦩 流式测试台 &amp; 鹈鹕测试</button>
+      <button type="button" class="pool-tab" data-share-tab="logs">
+        📜 我的调用日志
+        <span class="pool-tab-badge" id="shareTabLogsBadge">0</span>
+      </button>
+    </nav>
 
-      <div class="pool-two-col pool-two-col-keys">
-        <div class="pool-card">
-          <div class="pool-card-head">
-            <div>
-              <h3>🔑 自助创建个人 API Key</h3>
-              <p class="muted" id="shareKeyQuotaHint">你可以自定义名称、粘性会话与模型别名；调度路由、Fast 权限与限流参数自动继承管理员锁定策略。</p>
-            </div>
+    <main class="pool-content">
+      <!-- TAB 1: Dedicated Assigned Accounts -->
+      <section id="shareTab-accounts" class="pool-panel active">
+        <div class="grants-topbar">
+          <div class="grants-topbar-left">
+            <span class="muted" style="font-size:13px">这些账号已从公共号池独立分配给你，仅服务于你名下的个人 API Key 与本页测试台。</span>
           </div>
-          <form id="shareCreateKeyForm" class="pool-form-stack">
-            <label class="field">
-              <span>API Key 名称</span>
-              <input type="text" id="shareKeyNameInput" placeholder="例如：我的 Cursor / Claude Code" required />
-            </label>
-            <label class="field">
-              <span>会话粘性 TTL（秒，0 ~ 3600）</span>
-              <input type="number" id="shareKeyStickyInput" value="600" min="0" max="3600" />
-            </label>
-            <label class="field">
-              <span>自定义模型别名 JSON（可选，方便客户端映射）</span>
-              <textarea id="shareKeyAliasesInput" rows="2" class="mono" placeholder='{"claude-sonnet-4-5": "gpt-6.2-sol", "fast": "gpt-6.2-sol-fast"}'></textarea>
-            </label>
-            <button type="submit" class="btn btn-primary" id="btnShareCreateKey">+ 生成我的 API Key</button>
-          </form>
-        </div>
-
-        <div class="pool-card">
-          <div class="pool-card-head">
-            <div>
-              <h3>⚡ 客户端接入示例</h3>
-              <p class="muted">兼容 OpenAI SDK、Cursor、Cherry Studio、Codex 及 Claude Code（`/v1/messages`）。</p>
-            </div>
-          </div>
-          <div class="pool-snippet-tabs">
-            <button type="button" class="pool-snip-tab active" data-share-snip="chat">Chat (curl)</button>
-            <button type="button" class="pool-snip-tab" data-share-snip="responses">Responses</button>
-            <button type="button" class="pool-snip-tab" data-share-snip="anthropic">Claude Code</button>
-            <button type="button" class="pool-snip-tab" data-share-snip="python">Python SDK</button>
-          </div>
-          <div class="pool-snippet-block" id="shareSnipPane-chat">
-            <div class="pool-snippet-head">
-              <span>POST /v1/chat/completions</span>
-              <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetChat">复制</button>
-            </div>
-            <pre id="shareSnippetChat" class="pool-code mono"></pre>
-          </div>
-          <div class="pool-snippet-block hidden" id="shareSnipPane-responses">
-            <div class="pool-snippet-head">
-              <span>POST /v1/responses</span>
-              <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetResp">复制</button>
-            </div>
-            <pre id="shareSnippetResp" class="pool-code mono"></pre>
-          </div>
-          <div class="pool-snippet-block hidden" id="shareSnipPane-anthropic">
-            <div class="pool-snippet-head">
-              <span>Claude Code / Anthropic /v1/messages</span>
-              <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetAnthropic">复制</button>
-            </div>
-            <pre id="shareSnippetAnthropic" class="pool-code mono"></pre>
-          </div>
-          <div class="pool-snippet-block hidden" id="shareSnipPane-python">
-            <div class="pool-snippet-head">
-              <span>Python OpenAI SDK</span>
-              <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetPython">复制</button>
-            </div>
-            <pre id="shareSnippetPython" class="pool-code mono"></pre>
+          <div class="grants-topbar-right">
+            <span class="muted mono" id="shareAccountsCountText" style="font-size:12px">共 0 个专属账号</span>
+            <button type="button" class="btn btn-sm btn-primary" id="btnShareJumpPelican">🦩 去跑鹈鹕测试</button>
           </div>
         </div>
-      </div>
-
-      <div class="pool-table-wrap" style="margin-top:14px">
-        <table class="pool-table">
-          <thead>
-            <tr>
-              <th>名称 / 前缀</th>
-              <th>状态</th>
-              <th>粘性 TTL</th>
-              <th>模型别名</th>
-              <th>累计调用 / Token / Cache / 折算$</th>
-              <th>最近使用</th>
-              <th class="text-right">操作</th>
-            </tr>
-          </thead>
-          <tbody id="shareKeysTbody">
-            <tr><td colspan="7" class="pool-empty">暂未创建个人 API Key</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- Personal Request Logs -->
-    <section class="share-section">
-      <div class="share-section-head">
-        <div>
-          <h3>📜 我的最近调用记录</h3>
-          <p class="muted">仅展示你名下个人 API Key 的近期请求明细。</p>
+        <div id="shareAccountsCards" class="pool-cards-grid">
+          <div class="pool-empty-card">加载专属账号中...</div>
         </div>
-        <button type="button" class="btn btn-xs btn-secondary" id="btnShareRefreshLogs">↻ 刷新日志</button>
-      </div>
-      <div class="pool-table-wrap">
-        <table class="pool-table">
-          <thead>
-            <tr>
-              <th>时间</th>
-              <th>API Key</th>
-              <th>命中专属号</th>
-              <th>接口 / 模型 / 档位</th>
-              <th>状态</th>
-              <th>TTFT / 延迟</th>
-              <th>Token (in/cache/out)</th>
-              <th>折算$</th>
-            </tr>
-          </thead>
-          <tbody id="shareLogsTbody">
-            <tr><td colspan="8" class="pool-empty">暂无调用记录</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+      </section>
+
+      <!-- TAB 2: Personal API Keys (Full-Width Table + Modals) -->
+      <section id="shareTab-keys" class="pool-panel">
+        <div id="shareNewKeyBanner" class="pool-secret-banner hidden">
+          <div style="min-width:0;flex:1">
+            <strong>🔑 新的个人 API Key 已生成（明文仅展示这一次，请立即保存）：</strong>
+            <code id="shareNewKeyPlaintext" class="mono"></code>
+          </div>
+          <div class="pool-split-row" style="flex-shrink:0">
+            <button type="button" class="btn btn-sm btn-primary" id="btnShareCopyNewKey">复制 API Key</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnShareSnipFromBanner">&lt;/&gt; 接入示例</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnShareDismissKeyBanner">✕</button>
+          </div>
+        </div>
+
+        <div class="grants-topbar">
+          <div class="grants-topbar-left">
+            <span class="muted" id="shareKeyQuotaHint" style="font-size:12.5px">你可以自定义 Key 名称、粘性 TTL 与模型别名；路由与限流参数自动继承管理员锁定配置。</span>
+          </div>
+          <div class="grants-topbar-right">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnShareOpenSnippets">&lt;/&gt; 接入示例</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnShareOpenCreateKey">+ 生成我的 API Key</button>
+          </div>
+        </div>
+
+        <div class="pool-table-wrap">
+          <table class="pool-table">
+            <thead>
+              <tr>
+                <th>名称 / 前缀</th>
+                <th>状态</th>
+                <th>粘性 TTL</th>
+                <th>模型别名</th>
+                <th>累计调用 / Token / Cache / 折算$</th>
+                <th>最近使用</th>
+                <th class="text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="shareKeysTbody">
+              <tr><td colspan="7" class="pool-empty">暂未创建个人 API Key</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 3: Personal Streaming Playground & Pelican SVG Benchmark -->
+      <section id="shareTab-playground" class="pool-panel">
+        <div class="pg-studio-grid">
+          <div class="pool-card pg-studio-left">
+            <div class="pg-presets-bar">
+              <span class="muted" style="font-size:12px;font-weight:600">快捷测试：</span>
+              <button type="button" class="pg-preset-btn pelican" id="btnShPgPelican">🦩 鹈鹕骑车测试 (SVG)</button>
+              <button type="button" class="pg-preset-btn" id="btnShPgPing">⚡ 快速连通</button>
+              <button type="button" class="pg-preset-btn" id="btnShPgCode">💻 代码推理</button>
+            </div>
+
+            <div class="pool-form-grid" style="margin-top:12px">
+              <label class="field">
+                <span>测试模型</span>
+                <input type="text" id="shPgModelInput" list="shPgModelList" placeholder="选择或输入允许的模型" />
+                <datalist id="shPgModelList"></datalist>
+              </label>
+              <label class="field">
+                <span>推理档位</span>
+                <select id="shPgEffortSelect">
+                  <option value="">默认</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                </select>
+              </label>
+              <label class="field" style="grid-column: 1 / -1">
+                <span>指定专属账号（可选）</span>
+                <select id="shPgAccountSelect">
+                  <option value="">自动路由（按管理员锁定策略）</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="pool-pg-inputs" style="margin-top:10px">
+              <label class="field">
+                <span>System Prompt（可选）</span>
+                <input type="text" id="shPgSystemInput" placeholder="例如：You are a concise assistant." />
+              </label>
+              <label class="field">
+                <span>测试提示词</span>
+                <textarea id="shPgPromptInput" rows="5" placeholder="输入提示词，或点击上方「🦩 鹈鹕骑车测试」一键检验模型质量...">Reply with OK and your model readiness.</textarea>
+              </label>
+            </div>
+
+            <div class="pg-run-bar">
+              <label class="pool-checkbox-row pool-fast-check" style="margin:0;font-size:12.5px">
+                <input type="checkbox" id="shPgFastCheck" />
+                <span id="shPgFastLabel">⚡ Fast 模式 (priority)</span>
+              </label>
+              <div class="pool-split-row">
+                <button type="button" class="btn btn-sm btn-danger hidden" id="btnShPgStop">■ 停止</button>
+                <button type="button" class="btn btn-primary" id="btnShPgRun">▶ 发送测试请求</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="pool-card pg-studio-right">
+            <div class="pg-output-head">
+              <div class="mono" id="shPgMetaLine" style="font-size:12px;color:var(--text-secondary)">等待发送测试请求 · 仅消耗你专属分配的账号配额</div>
+              <button type="button" class="btn btn-xs btn-ghost" id="btnShPgCopy">复制输出</button>
+            </div>
+
+            <div id="shPgSvgWrap" class="pg-svg-card hidden">
+              <div class="pg-svg-head">
+                <strong>🦩 SVG 实时渲染画布（鹈鹕骑车检验）</strong>
+                <div class="pool-split-row">
+                  <button type="button" class="btn btn-xs btn-ghost" id="btnShPgSvgBg">🌓 切底色</button>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btnShPgSvgDownload">⬇ 下载 SVG</button>
+                </div>
+              </div>
+              <div id="shPgSvgCanvas" class="pg-svg-canvas light">
+                <img id="shPgSvgImg" alt="SVG Preview" class="pg-svg-img" />
+              </div>
+            </div>
+
+            <details id="shPgReasoningDetails" class="pool-pg-reasoning hidden">
+              <summary>🧠 推理思考过程 (Reasoning Summary)</summary>
+              <pre id="shPgReasoningBox" class="mono"></pre>
+            </details>
+
+            <pre id="shPgOutputBox" class="pool-pg-output pg-output-tall">点击左侧「🦩 鹈鹕骑车测试 (SVG)」可直接让你的专属号池画一只骑自行车的鹈鹕并实时预览渲染效果。</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Personal Request Logs -->
+      <section id="shareTab-logs" class="pool-panel">
+        <div class="grants-topbar">
+          <div class="grants-topbar-left">
+            <span class="muted" style="font-size:13px">仅展示你名下个人 API Key 与本页在线测试台的近期请求明细。</span>
+          </div>
+          <div class="grants-topbar-right">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnShareRefreshLogs">↻ 刷新日志</button>
+          </div>
+        </div>
+        <div class="pool-table-wrap">
+          <table class="pool-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>来源</th>
+                <th>命中专属号</th>
+                <th>接口 / 模型 / 档位</th>
+                <th>状态</th>
+                <th>TTFT / 延迟</th>
+                <th>Token (in/cache/out)</th>
+                <th>折算$</th>
+              </tr>
+            </thead>
+            <tbody id="shareLogsTbody">
+              <tr><td colspan="8" class="pool-empty">暂无调用记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
   </div>
 
-  <!-- Edit Personal API Key Modal -->
-  <div id="shareEditKeyModal" class="pool-modal-overlay hidden">
+  <!-- Unified Create / Edit Personal API Key Modal -->
+  <div id="shareKeyModal" class="pool-modal-overlay hidden">
     <div class="pool-modal-card">
       <div class="pool-modal-head">
-        <h3 id="shareEditKeyTitle">编辑个人 API Key</h3>
-        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseShareEditKey">✕</button>
+        <h3 id="shareKeyModalTitle">生成个人 API Key</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseShareKeyModal">✕</button>
       </div>
-      <form id="shareEditKeyForm" class="pool-form-stack">
-        <input type="hidden" id="shareEditKeyId" />
+      <form id="shareKeyModalForm" class="pool-form-stack">
+        <input type="hidden" id="shareKeyModalId" value="" />
         <label class="field">
-          <span>Key 名称</span>
-          <input type="text" id="shareEditKeyName" required />
+          <span>API Key 名称 *</span>
+          <input type="text" id="shareKeyNameInput" placeholder="例如：我的 Cursor / Claude Code" required />
         </label>
-        <label class="pool-checkbox-row">
-          <input type="checkbox" id="shareEditKeyEnabled" />
+        <label class="field" id="shareKeyStickyField">
+          <span>会话粘性 TTL（秒，0 ~ 3600）</span>
+          <input type="number" id="shareKeyStickyInput" value="600" min="0" max="3600" />
+        </label>
+        <label class="pool-checkbox-row hidden" id="shareKeyEnabledRow">
+          <input type="checkbox" id="shareKeyEnabledCheck" checked />
           <span>启用此 API Key</span>
         </label>
         <label class="field">
-          <span>模型别名映射 JSON</span>
-          <textarea id="shareEditKeyAliases" rows="3" class="mono" placeholder='{"claude-sonnet-4-5": "gpt-6.2-sol"}'></textarea>
+          <span>自定义模型别名 JSON（可选，方便客户端映射）</span>
+          <textarea id="shareKeyAliasesInput" rows="3" class="mono" placeholder='{"claude-sonnet-4-5": "gpt-6.2-sol", "fast": "gpt-6.2-sol-fast"}'></textarea>
         </label>
         <div class="pool-modal-footer">
-          <button type="button" class="btn btn-secondary" id="btnCancelShareEditKey">取消</button>
-          <button type="submit" class="btn btn-primary">保存修改</button>
+          <button type="button" class="btn btn-secondary" id="btnCancelShareKeyModal">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitShareKeyModal">+ 生成我的 API Key</button>
         </div>
       </form>
     </div>
   </div>
 
-  <script src="/static/share.js?v=4"></script>
+  <!-- Client Snippets Modal -->
+  <div id="shareSnippetsModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide">
+      <div class="pool-modal-head">
+        <div>
+          <h3>&lt;/&gt; 客户端接入示例</h3>
+          <p class="muted" style="margin:3px 0 0;font-size:12px">兼容 OpenAI SDK、Cursor、Cherry Studio、Codex 及 Claude Code（<code>/v1/messages</code>）。</p>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseShareSnippets">✕</button>
+      </div>
+      <div class="pool-snippet-tabs">
+        <button type="button" class="pool-snip-tab active" data-share-snip="chat">Chat (curl)</button>
+        <button type="button" class="pool-snip-tab" data-share-snip="responses">Responses</button>
+        <button type="button" class="pool-snip-tab" data-share-snip="anthropic">Claude Code</button>
+        <button type="button" class="pool-snip-tab" data-share-snip="python">Python SDK</button>
+      </div>
+      <div class="pool-snippet-block" id="shareSnipPane-chat">
+        <div class="pool-snippet-head">
+          <span>POST /v1/chat/completions</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetChat">复制</button>
+        </div>
+        <pre id="shareSnippetChat" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-snippet-block hidden" id="shareSnipPane-responses">
+        <div class="pool-snippet-head">
+          <span>POST /v1/responses</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetResp">复制</button>
+        </div>
+        <pre id="shareSnippetResp" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-snippet-block hidden" id="shareSnipPane-anthropic">
+        <div class="pool-snippet-head">
+          <span>Claude Code / Anthropic /v1/messages</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetAnthropic">复制</button>
+        </div>
+        <pre id="shareSnippetAnthropic" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-snippet-block hidden" id="shareSnipPane-python">
+        <div class="pool-snippet-head">
+          <span>Python OpenAI SDK</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-share-copy="shareSnippetPython">复制</button>
+        </div>
+        <pre id="shareSnippetPython" class="pool-code mono"></pre>
+      </div>
+      <div class="pool-modal-footer">
+        <button type="button" class="btn btn-secondary" id="btnCloseShareSnippetsFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/share.js?v=5"></script>
 </body>
 </html>

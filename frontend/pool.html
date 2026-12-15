@@ -581,113 +581,132 @@
         </div>
       </section>
 
-      <!-- TAB 5: Streaming Playground, Models Catalog & Request Logs -->
+      <!-- TAB 5: Streaming Playground, Pelican SVG Benchmark, Logs & Models -->
       <section id="tab-playground" class="pool-panel">
-        <div class="pool-card">
-          <div class="pool-card-head">
-            <div>
-              <h3>在线流式测试台（支持 ⚡ Fast 模式与 TTFT / tok/s 测速）</h3>
-              <p class="muted">直连真实 SIWC 号池路由，即时对比标准模式与 Fast 优先通道的首字延迟和生成速度。</p>
-            </div>
-          </div>
-          <div class="pool-pg-controls pool-pg-controls-5">
-            <label class="field">
-              <span>模型</span>
-              <input type="text" id="pgModelInput" list="pgModelList" placeholder="如 gpt-6.2-sol" />
-              <datalist id="pgModelList"></datalist>
-            </label>
-            <label class="field">
-              <span>接口模式</span>
-              <select id="pgApiModeSelect">
-                <option value="responses">/v1/responses (原生)</option>
-                <option value="chat">/v1/chat/completions</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>目标号池账号（可选）</span>
-              <select id="pgAccountSelect">
-                <option value="">自动路由调度</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>路由分组</span>
-              <input type="text" id="pgGroupInput" placeholder="留空=全部" />
-            </label>
-            <label class="field">
-              <span>推理档位（可选）</span>
-              <select id="pgEffortSelect">
-                <option value="">默认</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-                <option value="xhigh">xhigh</option>
-                <option value="max">max</option>
-              </select>
-            </label>
-          </div>
-          <div class="pool-pg-inputs">
-            <label class="field">
-              <span>System Prompt（可选）</span>
-              <input type="text" id="pgSystemInput" placeholder="例如：You are a concise assistant." />
-            </label>
-            <label class="field">
-              <span>测试提示词</span>
-              <textarea id="pgPromptInput" rows="3" placeholder="输入测试内容">Reply with OK and your model readiness.</textarea>
-            </label>
-          </div>
-          <div class="pool-step-actions">
-            <button type="button" class="btn btn-primary" id="btnRunPlayground">▶ 发送测试请求</button>
-            <button type="button" class="btn btn-sm btn-danger hidden" id="btnStopPlayground">■ 停止流</button>
-            <label class="pool-checkbox-row" style="margin:0">
-              <input type="checkbox" id="pgStreamCheck" checked />
-              <span>实时流式 (SSE)</span>
-            </label>
-            <label class="pool-checkbox-row pool-fast-check" style="margin:0">
-              <input type="checkbox" id="pgFastModeCheck" />
-              <span>⚡ 开启 Fast 模式 (priority)</span>
-            </label>
-            <span class="mono muted" id="pgMetaLine"></span>
-          </div>
-          <details id="pgReasoningDetails" class="pool-pg-reasoning hidden">
-            <summary>推理思考过程 (Reasoning Summary)</summary>
-            <pre id="pgReasoningBox" class="mono"></pre>
-          </details>
-          <pre id="pgOutputBox" class="pool-pg-output hidden"></pre>
+        <!-- Clean Sub-Tab Bar -->
+        <div class="pg-subtabs" id="pgSubTabs">
+          <button type="button" class="pg-subtab active" data-pg-sub="studio">▶ 流式测试台 &amp; 🦩 鹈鹕测试</button>
+          <button type="button" class="pg-subtab" data-pg-sub="logs">
+            📜 调用日志与筛选
+            <span class="pill-cnt mono" id="pgLogsBadge">0</span>
+          </button>
+          <button type="button" class="pg-subtab" data-pg-sub="models">
+            🧩 聚合模型目录
+            <span class="pill-cnt mono" id="pgModelsCatalogCount">0</span>
+          </button>
         </div>
 
-        <!-- Aggregated Pool Models Catalog -->
-        <div class="pool-card" style="margin-top:16px">
-          <div class="pool-toolbar" style="margin-bottom:10px">
-            <div class="pool-toolbar-left">
-              <h3 style="margin:0">号池聚合模型目录（含 ⚡ Fast 快速通道条目）</h3>
-              <span class="muted mono" id="pgModelsCatalogCount" style="font-size:12px">0 个模型</span>
+        <!-- SUB-PANE 1: 2-Column Streaming Studio & Pelican SVG Preview -->
+        <div id="pgSub-studio" class="pg-subpane active">
+          <div class="pg-studio-grid">
+            <!-- Left: Controls & Presets -->
+            <div class="pool-card pg-studio-left">
+              <div class="pg-presets-bar">
+                <span class="muted" style="font-size:12px;font-weight:600">快捷测试：</span>
+                <button type="button" class="pg-preset-btn pelican" id="btnPgPelican" title="经典模型智力测试：让模型绘制一只骑自行车的鹈鹕 SVG 并实时渲染">🦩 鹈鹕骑车测试 (SVG)</button>
+                <button type="button" class="pg-preset-btn" id="btnPgQuickPing">⚡ 快速连通</button>
+                <button type="button" class="pg-preset-btn" id="btnPgQuickCode">💻 代码推理</button>
+              </div>
+
+              <div class="pool-form-grid" style="margin-top:12px">
+                <label class="field">
+                  <span>测试模型</span>
+                  <input type="text" id="pgModelInput" list="pgModelList" placeholder="如 gpt-6.2-sol" />
+                  <datalist id="pgModelList"></datalist>
+                </label>
+                <label class="field">
+                  <span>推理档位</span>
+                  <select id="pgEffortSelect">
+                    <option value="">默认</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>目标号池账号</span>
+                  <select id="pgAccountSelect">
+                    <option value="">自动路由调度</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>接口模式 / 分组</span>
+                  <div class="pool-split-row">
+                    <select id="pgApiModeSelect" style="flex:1.2">
+                      <option value="responses">/responses</option>
+                      <option value="chat">/chat</option>
+                    </select>
+                    <input type="text" id="pgGroupInput" placeholder="分组(留空=全)" style="flex:1" />
+                  </div>
+                </label>
+              </div>
+
+              <div class="pool-pg-inputs" style="margin-top:10px">
+                <label class="field">
+                  <span>System Prompt（可选）</span>
+                  <input type="text" id="pgSystemInput" placeholder="例如：You are a concise assistant." />
+                </label>
+                <label class="field">
+                  <span>测试提示词</span>
+                  <textarea id="pgPromptInput" rows="5" placeholder="输入测试内容，或点击上方「🦩 鹈鹕骑车测试」一键开始...">Reply with OK and your model readiness.</textarea>
+                </label>
+              </div>
+
+              <div class="pg-run-bar">
+                <div class="pool-split-row" style="flex-wrap:wrap;gap:12px">
+                  <label class="pool-checkbox-row" style="margin:0;font-size:12.5px">
+                    <input type="checkbox" id="pgStreamCheck" checked />
+                    <span>实时流式 (SSE)</span>
+                  </label>
+                  <label class="pool-checkbox-row pool-fast-check" style="margin:0;font-size:12.5px">
+                    <input type="checkbox" id="pgFastModeCheck" />
+                    <span>⚡ Fast 模式</span>
+                  </label>
+                </div>
+                <div class="pool-split-row">
+                  <button type="button" class="btn btn-sm btn-danger hidden" id="btnStopPlayground">■ 停止</button>
+                  <button type="button" class="btn btn-primary" id="btnRunPlayground">▶ 发送测试请求</button>
+                </div>
+              </div>
             </div>
-          </div>
-          <div class="pool-table-wrap">
-            <table class="pool-table">
-              <thead>
-                <tr>
-                  <th>模型 Slug</th>
-                  <th>显示名</th>
-                  <th>模式 / 可见性</th>
-                  <th>上下文窗口</th>
-                  <th>多模态输入</th>
-                  <th>推理档位</th>
-                  <th class="text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody id="poolModelsCatalogTbody">
-                <tr><td colspan="7" class="pool-empty">尚未同步模型，请先对号池账号执行一次探活。</td></tr>
-              </tbody>
-            </table>
+
+            <!-- Right: Live Output + Pelican SVG Canvas -->
+            <div class="pool-card pg-studio-right">
+              <div class="pg-output-head">
+                <div class="mono" id="pgMetaLine" style="font-size:12px;color:var(--text-secondary)">等待发送测试请求 · 可点击左侧「🦩 鹈鹕骑车测试」验证模型画图实力</div>
+                <button type="button" class="btn btn-xs btn-ghost" id="btnPgCopyOutput">复制输出</button>
+              </div>
+
+              <!-- Live SVG Preview Canvas (shown automatically when <svg>...</svg> detected) -->
+              <div id="pgSvgPreviewWrap" class="pg-svg-card hidden">
+                <div class="pg-svg-head">
+                  <strong>🦩 SVG 实时渲染画布（鹈鹕骑车检验）</strong>
+                  <div class="pool-split-row">
+                    <button type="button" class="btn btn-xs btn-ghost" id="btnPgSvgBgToggle">🌓 切底色</button>
+                    <button type="button" class="btn btn-xs btn-secondary" id="btnPgSvgDownload">⬇ 下载 SVG</button>
+                  </div>
+                </div>
+                <div id="pgSvgCanvas" class="pg-svg-canvas light">
+                  <img id="pgSvgPreviewImg" alt="SVG Preview" class="pg-svg-img" />
+                </div>
+              </div>
+
+              <details id="pgReasoningDetails" class="pool-pg-reasoning hidden">
+                <summary>🧠 推理思考过程 (Reasoning Summary)</summary>
+                <pre id="pgReasoningBox" class="mono"></pre>
+              </details>
+
+              <pre id="pgOutputBox" class="pool-pg-output pg-output-tall">在左侧输入提示词，或点击「🦩 鹈鹕骑车测试 (SVG)」直接测试当前号池模型质量与生成速度。</pre>
+            </div>
           </div>
         </div>
 
-        <!-- Request Logs -->
-        <div class="pool-card" style="margin-top:16px">
-          <div class="pool-toolbar" style="margin-bottom:10px">
-            <div class="pool-toolbar-left">
-              <h3 style="margin:0">最近调用日志</h3>
+        <!-- SUB-PANE 2: Full-Width Request Logs & CSV Export -->
+        <div id="pgSub-logs" class="pg-subpane">
+          <div class="pool-filter-bar" style="margin-bottom:12px">
+            <div class="pool-filter-inputs">
               <select id="logStatusFilter" class="pool-select pool-select-compact">
                 <option value="">全部状态</option>
                 <option value="ok">仅成功 (2xx)</option>
@@ -705,11 +724,14 @@
                 <option value="default">仅标准</option>
               </select>
               <input type="text" id="logModelInput" class="pool-input pool-input-sm" placeholder="筛选模型..." />
-              <input type="text" id="logSearchInput" class="pool-input pool-input-sm" placeholder="搜错误码/接口..." />
+              <input type="text" id="logSearchInput" class="pool-input pool-search-wide" placeholder="搜索错误码 / 接口路径..." />
             </div>
-            <div class="pool-toolbar-right">
-              <button type="button" class="btn btn-sm btn-secondary" id="btnExportLogsCsv">⬇ 导出 CSV</button>
-              <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshLogs">↻ 刷新日志</button>
+            <div class="pool-filter-actions">
+              <span class="muted" style="font-size:12px">支持按状态、Key、号池账号、通道和模型组合筛选并导出 CSV 明细。</span>
+              <div class="pool-filter-actions-group">
+                <button type="button" class="btn btn-sm btn-secondary" id="btnExportLogsCsv">⬇ 导出 CSV</button>
+                <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshLogs">↻ 刷新日志</button>
+              </div>
             </div>
           </div>
           <div class="pool-table-wrap">
@@ -729,6 +751,28 @@
               </thead>
               <tbody id="gatewayLogsTbody">
                 <tr><td colspan="9" class="pool-empty">暂无调用记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- SUB-PANE 3: Full-Width Aggregated Pool Models Catalog -->
+        <div id="pgSub-models" class="pg-subpane">
+          <div class="pool-table-wrap">
+            <table class="pool-table">
+              <thead>
+                <tr>
+                  <th>模型 Slug</th>
+                  <th>显示名</th>
+                  <th>模式 / 可见性</th>
+                  <th>上下文窗口</th>
+                  <th>多模态输入</th>
+                  <th>推理档位</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="poolModelsCatalogTbody">
+                <tr><td colspan="7" class="pool-empty">尚未同步模型，请先对号池账号执行一次探活。</td></tr>
               </tbody>
             </table>
           </div>

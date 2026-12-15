@@ -1608,6 +1608,194 @@
 .pool-pg-reasoning pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; color: var(--text-secondary); max-height: 200px; overflow-y: auto; }
 .pool-pg-output { margin: 14px 0 0; padding: 14px 16px; background: var(--bg-canvas); border: 1px solid var(--border-strong); border-radius: var(--radius-md); font-size: 13.5px; line-height: 1.65; color: var(--text-primary); white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow-y: auto; }
 
+/* ============================================================
+   PLAYGROUND STUDIO, SUB-TABS & PELICAN SVG PREVIEW CANVAS
+   ============================================================ */
+.pg-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.pg-subtab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.pg-subtab:hover {
+  color: var(--text-primary);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.pg-subtab.active {
+  background: rgba(34, 211, 238, 0.14);
+  border-color: rgba(34, 211, 238, 0.4);
+  color: var(--cyan);
+}
+
+.pg-subtab .pill-cnt {
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 11px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.pg-subpane { display: none; }
+.pg-subpane.active { display: block; }
+
+.pg-studio-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.2fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.pg-studio-left,
+.pg-studio-right {
+  display: flex;
+  flex-direction: column;
+}
+
+.pg-presets-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(36, 48, 64, 0.65);
+}
+
+.pg-preset-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  padding: 6px 11px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.pg-preset-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.pg-preset-btn.pelican {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.2), rgba(34, 211, 238, 0.18));
+  border-color: rgba(168, 85, 247, 0.55);
+  color: #f3e8ff;
+}
+
+.pg-preset-btn.pelican:hover {
+  filter: brightness(1.15);
+  box-shadow: 0 4px 14px rgba(168, 85, 247, 0.28);
+}
+
+.pg-run-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(36, 48, 64, 0.65);
+}
+
+.pg-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(36, 48, 64, 0.65);
+}
+
+.pg-output-tall {
+  margin-top: 10px;
+  min-height: 280px;
+  max-height: 460px;
+}
+
+.pg-svg-card {
+  margin-top: 12px;
+  border: 1px solid rgba(168, 85, 247, 0.42);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: rgba(10, 15, 23, 0.6);
+}
+
+.pg-svg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(168, 85, 247, 0.1);
+  border-bottom: 1px solid rgba(168, 85, 247, 0.25);
+  font-size: 12.5px;
+  color: #e9d5ff;
+}
+
+.pg-svg-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  min-height: 240px;
+  max-height: 440px;
+  overflow: auto;
+}
+
+.pg-svg-canvas.light {
+  background-color: #f8fafc;
+  background-image:
+    linear-gradient(45deg, #e2e8f0 25%, transparent 25%),
+    linear-gradient(-45deg, #e2e8f0 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e2e8f0 75%),
+    linear-gradient(-45deg, transparent 75%, #e2e8f0 75%);
+  background-size: 18px 18px;
+  background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+}
+
+.pg-svg-canvas.dark {
+  background-color: #0b1120;
+  background-image:
+    linear-gradient(45deg, #172033 25%, transparent 25%),
+    linear-gradient(-45deg, #172033 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #172033 75%),
+    linear-gradient(-45deg, transparent 75%, #172033 75%);
+  background-size: 18px 18px;
+  background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+}
+
+.pg-svg-img {
+  max-width: 100%;
+  max-height: 390px;
+  object-fit: contain;
+  display: block;
+}
+
 .pool-row-actions { display: inline-flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
 .pool-err-hint { font-size: 11.5px; color: var(--crimson); margin-top: 3px; max-width: 240px; word-break: break-word; }
 
@@ -1662,6 +1850,7 @@
   }
   .pool-two-col,
   .pool-two-col-keys,
+  .pg-studio-grid,
   .pool-pg-controls,
   .pool-pg-controls-5 {
     grid-template-columns: 1fr;

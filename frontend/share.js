@@ -4,7 +4,13 @@
   const state = {
     data: null,
     logs: [],
+    pgAbortController: null,
+    pgLastSvg: "",
+    pgSvgBlobUrl: null,
   };
+
+  const PELICAN_PROMPT =
+    'Generate an SVG of a pelican riding a bicycle. Output only clean, complete, valid <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600">...</svg> markup with rich detail, proper proportions, and vibrant colors.';
 
   function esc(val) {
     return String(val ?? "")
@@ -64,6 +70,23 @@
       .writeText(text)
       .then(() => toast(`已复制${label}`))
       .catch(() => toast("复制失败，请手动复制", "err"));
+  }
+
+  function switchShareTab(tabName) {
+    document.querySelectorAll("#shareTabs .pool-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.shareTab === tabName);
+    });
+    document.querySelectorAll(".pool-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.id === `shareTab-${tabName}`);
+    });
+    if (tabName === "logs") {
+      api("/api/share/logs?limit=60")
+        .then((rows) => {
+          state.logs = rows || [];
+          renderLogs();
+        })
+        .catch(() => {});
+    }
   }
 
   function showGate(errMsg = "") {
@@ -137,6 +160,36 @@
     </div>`;
   }
 
+  function extractSvgMarkup(text) {
+    const raw = String(text || "");
+    const m = raw.match(/<svg[\s\S]*?<\/svg>/i);
+    if (!m) return "";
+    let svg = m[0];
+    if (!/xmlns\s*=/i.test(svg)) {
+      svg = svg.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    return svg;
+  }
+
+  function updateShareSvgPreview(text) {
+    const wrap = $("shPgSvgWrap");
+    const img = $("shPgSvgImg");
+    if (!wrap || !img) return;
+    const svg = extractSvgMarkup(text);
+    if (!svg) {
+      wrap.classList.add("hidden");
+      state.pgLastSvg = "";
+      return;
+    }
+    if (svg === state.pgLastSvg) return;
+    state.pgLastSvg = svg;
+    if (state.pgSvgBlobUrl) URL.revokeObjectURL(state.pgSvgBlobUrl);
+    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    state.pgSvgBlobUrl = URL.createObjectURL(blob);
+    img.src = state.pgSvgBlobUrl;
+    wrap.classList.remove("hidden");
+  }
+
   function renderSnippets(models, lockedPolicy) {
     const base = `${window.location.origin}/v1`;
     $("shareBaseUrlText").textContent = base;
@@ -206,12 +259,15 @@
     const accs = d.accounts || [];
     const keys = d.keys || [];
     const lp = g.locked_policy || {};
+    const models = d.models || [];
 
     $("shareGrantTitle").textContent = g.name || "专属 SIWC 号池";
+    $("shareTabAccBadge").textContent = String(accs.length);
+    $("shareTabKeysBadge").textContent = String(keys.length);
 
     const readyCnt = accs.filter((a) => a.status === "ready").length;
     $("shareKpiReady").textContent = `${readyCnt} / ${accs.length}`;
-    $("shareKpiReadySub").textContent = `可用模型 ${(d.models || []).length} 个 · 健康度 ${h.score ?? "--"}`;
+    $("shareKpiReadySub").textContent = `可用模型 ${models.length} 个 · 健康度 ${h.score ?? "--"}`;
 
     const pAvg = hr.avg_5h_remaining_pct != null ? `${hr.avg_5h_remaining_pct}%` : "--";
     const sAvg = hr.avg_7d_remaining_pct != null ? `${hr.avg_7d_remaining_pct}%` : "--";
@@ -226,20 +282,48 @@
     $("shareKpiKeysSub").textContent = g.expires_at ? `到期时间：${fmtTime(g.expires_at)}` : "长期有效";
 
     // Admin-locked pills
-    $("shareGrantNotesText").textContent = g.notes ? `管理员备注：${g.notes}` : "";
-    const tierLabel = { auto: "自动 (-fast)", priority: "⚡ 强制 Fast", default: "仅标准速度" };
+    $("shareGrantNotesText").textContent = g.notes ? `· ${g.notes}` : "";
+    const tierLabel = { auto: "自动(-fast)", priority: "⚡强制Fast", default: "禁Fast" };
     const pills = [
-      `路由策略: ${lp.strategy || "quota_aware"}`,
-      `Fast 档位: ${tierLabel[lp.service_tier] || lp.service_tier || "auto"}`,
-      lp.expose_fast_models ? "暴露 -fast 模型: 允许" : "暴露 -fast 模型: 关闭",
-      lp.use_account_proxy ? "出口代理隔离: 启用" : "出口代理: 直连",
-      lp.rpm_limit ? `RPM 上限: ${lp.rpm_limit}` : "RPM: 不限",
-      lp.tpm_limit ? `TPM 上限: ${fmtNum(lp.tpm_limit)}` : "TPM: 不限",
-      lp.daily_token_limit ? `每日 Token 上限: ${fmtNum(lp.daily_token_limit)}` : "",
-      lp.total_token_limit ? `累计总 Token 上限: ${fmtNum(lp.total_token_limit)}` : "",
-      (lp.allowed_models || []).length ? `允许模型: ${lp.allowed_models.join(", ")}` : "允许模型: 全部可用",
+      `策略: ${lp.strategy || "quota_aware"}`,
+      `Fast: ${tierLabel[lp.service_tier] || lp.service_tier || "auto"}`,
+      lp.rpm_limit ? `RPM ${lp.rpm_limit}` : "RPM不限",
+      lp.tpm_limit ? `TPM ${fmtNum(lp.tpm_limit)}` : "",
+      lp.daily_token_limit ? `日限 ${fmtNum(lp.daily_token_limit)}` : "",
+      lp.total_token_limit ? `总限 ${fmtNum(lp.total_token_limit)}` : "",
+      (lp.allowed_models || []).length ? `白名单: ${lp.allowed_models.join(",")}` : "全模型",
     ].filter(Boolean);
     $("shareLockedPills").innerHTML = pills.map((p) => `<span class="grant-policy-pill">${esc(p)}</span>`).join("");
+
+    // Playground model list, account selector & Fast lock state
+    const listedNonFast = models.filter((m) => m.visibility === "list" && !m.is_fast);
+    $("shPgModelList").innerHTML = models
+      .map((m) => `<option value="${esc(m.id)}">${esc(m.display_name || m.id)}</option>`)
+      .join("");
+    if (!$("shPgModelInput").value) {
+      $("shPgModelInput").value = (listedNonFast[0] && listedNonFast[0].id) || (models[0] && models[0].id) || "gpt-6.2-sol";
+    }
+    const accSel = $("shPgAccountSelect");
+    const curAcc = accSel.value;
+    accSel.innerHTML =
+      `<option value="">自动路由（按管理员锁定策略）</option>` +
+      accs.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.label)} [${esc(a.status)}]</option>`).join("");
+    accSel.value = curAcc;
+
+    const fastBox = $("shPgFastCheck");
+    const fastLbl = $("shPgFastLabel");
+    if (lp.service_tier === "default") {
+      fastBox.checked = false;
+      fastBox.disabled = true;
+      fastLbl.textContent = "⚡ Fast 模式（管理员已锁定关闭）";
+    } else if (lp.service_tier === "priority") {
+      fastBox.checked = true;
+      fastBox.disabled = true;
+      fastLbl.textContent = "⚡ Fast 模式（管理员已默认强制开启）";
+    } else {
+      fastBox.disabled = false;
+      fastLbl.textContent = "⚡ Fast 模式 (priority)";
+    }
 
     // Accounts Cards (Read-Only Redacted)
     $("shareAccountsCountText").textContent = `共 ${accs.length} 个专属账号`;
@@ -282,8 +366,8 @@
             <div class="acc-quota-box">
               ${barsHtml}
               <div class="acc-est-strip ${esc(risk)}">
-                <span>${icon} ${esc(est.summary_text || "额度预估待同步")}</span>
-                ${savedPart ? `<span class="mono">${esc(savedPart)}</span>` : ""}
+                <span>${icon} ${esc(est.summary_text || "等待调用统计")}</span>
+                <span class="mono">${esc(savedPart)}</span>
               </div>
             </div>
             <div class="acc-stats-grid">
@@ -312,18 +396,18 @@
     // Key creation quota hint
     const maxK = g.max_api_keys || 3;
     const reached = keys.length >= maxK;
-    $("shareKeyQuotaHint").textContent = `已创建 ${keys.length} / 上限 ${maxK} 个个人 API Key；路由、Fast 与限流规则自动继承管理员锁定配置。`;
-    $("btnShareCreateKey").disabled = reached;
-    $("btnShareCreateKey").textContent = reached ? `已达 Key 数量上限 (${maxK})` : "+ 生成我的 API Key";
+    $("shareKeyQuotaHint").textContent = `已建 ${keys.length} / 上限 ${maxK} 个个人 API Key；路由、Fast 权限与限流参数自动继承管理员锁定配置。`;
+    $("btnShareOpenCreateKey").disabled = reached;
+    $("btnShareOpenCreateKey").textContent = reached ? `已达 Key 上限 (${maxK})` : "+ 生成我的 API Key";
 
     renderKeys(keys);
-    renderSnippets(d.models || [], lp);
+    renderSnippets(models, lp);
   }
 
   function renderKeys(keys) {
     const tbody = $("shareKeysTbody");
     if (!keys.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">暂未创建个人 API Key，可在左侧自助生成。</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">暂未创建个人 API Key，点击右上角「+ 生成我的 API Key」即可自助生成。</td></tr>`;
       return;
     }
     tbody.innerHTML = keys
@@ -356,6 +440,7 @@
   }
 
   function renderLogs() {
+    $("shareTabLogsBadge").textContent = String(state.logs.length);
     const tbody = $("shareLogsTbody");
     if (!state.logs.length) {
       tbody.innerHTML = `<tr><td colspan="8" class="pool-empty">暂无调用记录</td></tr>`;
@@ -378,6 +463,132 @@
         </tr>`;
       })
       .join("");
+  }
+
+  async function runSharePlayground() {
+    const model = $("shPgModelInput").value.trim();
+    const prompt = $("shPgPromptInput").value.trim();
+    if (!model || !prompt) {
+      toast("请填写模型与提示词", "err");
+      return;
+    }
+    const bodyObj = {
+      model,
+      prompt,
+      system_prompt: $("shPgSystemInput").value.trim() || null,
+      reasoning_effort: $("shPgEffortSelect").value || null,
+      pool_account_id: $("shPgAccountSelect").value ? Number($("shPgAccountSelect").value) : null,
+      fast_mode: $("shPgFastCheck").checked,
+    };
+
+    const btn = $("btnShPgRun");
+    const stopBtn = $("btnShPgStop");
+    const outBox = $("shPgOutputBox");
+    const rDetails = $("shPgReasoningDetails");
+    const rBox = $("shPgReasoningBox");
+
+    const ac = new AbortController();
+    state.pgAbortController = ac;
+    btn.disabled = true;
+    btn.textContent = "生成中...";
+    stopBtn.classList.remove("hidden");
+    outBox.textContent = "";
+    rDetails.classList.add("hidden");
+    rBox.textContent = "";
+    updateShareSvgPreview("");
+    $("shPgMetaLine").textContent = "正在连接专属号池流式通道...";
+
+    try {
+      const res = await fetch("/api/share/playground/stream", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj),
+        signal: ac.signal,
+      });
+      if (res.status === 401 || res.status === 403) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.detail || `HTTP ${res.status}`);
+      }
+      if (!res.ok) {
+        const t = await res.text();
+        let detail = t;
+        try {
+          detail = JSON.parse(t).detail || t;
+        } catch {}
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      let curEvent = "message";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, "");
+          if (!line) {
+            curEvent = "message";
+            continue;
+          }
+          if (line.startsWith("event:")) {
+            curEvent = line.slice(6).trim();
+            continue;
+          }
+          if (!line.startsWith("data:")) continue;
+          const payloadStr = line.slice(5).trim();
+          if (!payloadStr) continue;
+          let ev = null;
+          try {
+            ev = JSON.parse(payloadStr);
+          } catch {
+            continue;
+          }
+          if (curEvent === "meta") {
+            const tierStr = ev.service_tier === "priority" ? "⚡Fast" : "Standard";
+            $("shPgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.model} (${tierStr}) | 流式输出中...`;
+          } else if (curEvent === "delta") {
+            outBox.textContent += ev.text || "";
+            outBox.scrollTop = outBox.scrollHeight;
+            if (outBox.textContent.includes("</svg>")) {
+              updateShareSvgPreview(outBox.textContent);
+            }
+          } else if (curEvent === "reasoning") {
+            rDetails.classList.remove("hidden");
+            rBox.textContent += ev.text || "";
+          } else if (curEvent === "done") {
+            const tierStr = ev.service_tier === "priority" ? "⚡Fast" : "Standard";
+            const ttftStr = ev.ttft_ms ? `TTFT ${ev.ttft_ms}ms · ` : "";
+            const tpsStr = ev.tokens_per_sec ? ` · ${ev.tokens_per_sec} tok/s` : "";
+            $("shPgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${tierStr} | ${ttftStr}${ev.latency_ms}ms${tpsStr} | ${ev.input_tokens}/${ev.output_tokens} tok`;
+            updateShareSvgPreview(outBox.textContent);
+          } else if (curEvent === "error") {
+            $("shPgMetaLine").textContent = `错误: [${ev.code}] ${ev.message}`;
+            toast(ev.message || "调用失败", "err");
+          }
+        }
+      }
+      if (!outBox.textContent) outBox.textContent = "(流结束，无文本内容)";
+      await loadAll();
+    } catch (e) {
+      if (e.name === "AbortError") {
+        $("shPgMetaLine").textContent = "已手动停止流式输出";
+      } else {
+        $("shPgMetaLine").textContent = `失败: ${e.message}`;
+        outBox.textContent = e.message;
+        toast(e.message, "err");
+      }
+    } finally {
+      state.pgAbortController = null;
+      stopBtn.classList.add("hidden");
+      btn.disabled = false;
+      btn.textContent = "▶ 发送测试请求";
+    }
   }
 
   async function loadAll() {
@@ -403,20 +614,41 @@
     return data;
   }
 
-  function openEditKeyModal(keyId) {
+  function openShareKeyModal(keyId = null) {
+    const isEdit = keyId !== null && keyId !== undefined && keyId !== "";
     const keys = (state.data && state.data.keys) || [];
-    const k = keys.find((x) => x.id === Number(keyId));
-    if (!k) return;
-    $("shareEditKeyId").value = String(k.id);
-    $("shareEditKeyTitle").textContent = `编辑个人 Key (${k.key_prefix})`;
-    $("shareEditKeyName").value = k.name || "";
-    $("shareEditKeyEnabled").checked = Boolean(k.enabled);
-    const aliases = k.model_aliases && Object.keys(k.model_aliases).length ? JSON.stringify(k.model_aliases, null, 2) : "";
-    $("shareEditKeyAliases").value = aliases;
-    $("shareEditKeyModal").classList.remove("hidden");
+    const k = isEdit ? keys.find((x) => x.id === Number(keyId)) : null;
+    if (isEdit && !k) return;
+
+    $("shareKeyModalId").value = k ? String(k.id) : "";
+    $("shareKeyModalTitle").textContent = k ? `编辑个人 Key (${k.key_prefix})` : "生成个人 API Key";
+    $("btnSubmitShareKeyModal").textContent = k ? "保存修改" : "+ 生成我的 API Key";
+    $("shareKeyStickyField").classList.toggle("hidden", Boolean(k));
+    $("shareKeyEnabledRow").classList.toggle("hidden", !k);
+
+    $("shareKeyNameInput").value = k ? k.name || "" : "";
+    $("shareKeyStickyInput").value = String(k ? k.sticky_ttl_seconds ?? 600 : 600);
+    $("shareKeyEnabledCheck").checked = k ? Boolean(k.enabled) : true;
+    const aliases = k && k.model_aliases && Object.keys(k.model_aliases).length ? JSON.stringify(k.model_aliases, null, 2) : "";
+    $("shareKeyAliasesInput").value = aliases;
+
+    $("shareKeyModal").classList.remove("hidden");
+    setTimeout(() => $("shareKeyNameInput").focus(), 40);
   }
 
   function bindEvents() {
+    // Primary Tabs
+    $("shareTabs").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-share-tab]");
+      if (!btn) return;
+      switchShareTab(btn.dataset.shareTab);
+    });
+
+    $("btnShareJumpPelican").addEventListener("click", () => {
+      switchShareTab("playground");
+      $("btnShPgPelican").click();
+    });
+
     $("shareLoginForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       $("shareLoginError").classList.add("hidden");
@@ -451,7 +683,17 @@
       showGate();
     });
 
+    // Keys & Snippets Modals
     $("btnShareCopyNewKey").addEventListener("click", () => copyText($("shareNewKeyPlaintext").textContent, "个人 API Key"));
+    $("btnShareDismissKeyBanner").addEventListener("click", () => $("shareNewKeyBanner").classList.add("hidden"));
+    $("btnShareOpenCreateKey").addEventListener("click", () => openShareKeyModal(null));
+
+    const openSnip = () => $("shareSnippetsModal").classList.remove("hidden");
+    const closeSnip = () => $("shareSnippetsModal").classList.add("hidden");
+    $("btnShareOpenSnippets").addEventListener("click", openSnip);
+    $("btnShareSnipFromBanner").addEventListener("click", openSnip);
+    $("btnCloseShareSnippets").addEventListener("click", closeSnip);
+    $("btnCloseShareSnippetsFooter").addEventListener("click", closeSnip);
 
     document.querySelectorAll(".pool-snip-tab[data-share-snip]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -471,8 +713,12 @@
       });
     });
 
-    $("shareCreateKeyForm").addEventListener("submit", async (ev) => {
+    const closeKeyModal = () => $("shareKeyModal").classList.add("hidden");
+    $("btnCloseShareKeyModal").addEventListener("click", closeKeyModal);
+    $("btnCancelShareKeyModal").addEventListener("click", closeKeyModal);
+    $("shareKeyModalForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      const editId = $("shareKeyModalId").value.trim();
       let aliases = {};
       const rawA = $("shareKeyAliasesInput").value.trim();
       if (rawA) {
@@ -484,18 +730,31 @@
         }
       }
       try {
-        const res = await api("/api/share/keys", {
-          method: "POST",
-          body: JSON.stringify({
-            name: $("shareKeyNameInput").value.trim(),
-            sticky_ttl_seconds: Number($("shareKeyStickyInput").value || 600),
-            model_aliases: aliases,
-          }),
-        });
-        $("shareNewKeyPlaintext").textContent = res.api_key;
-        $("shareNewKeyBanner").classList.remove("hidden");
-        $("shareKeyNameInput").value = "";
-        toast("个人 API Key 已生成 ✅");
+        if (editId) {
+          await api(`/api/share/keys/${Number(editId)}`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              name: $("shareKeyNameInput").value.trim(),
+              enabled: $("shareKeyEnabledCheck").checked,
+              model_aliases: aliases,
+            }),
+          });
+          closeKeyModal();
+          toast("个人 API Key 已更新 ✅");
+        } else {
+          const res = await api("/api/share/keys", {
+            method: "POST",
+            body: JSON.stringify({
+              name: $("shareKeyNameInput").value.trim(),
+              sticky_ttl_seconds: Number($("shareKeyStickyInput").value || 600),
+              model_aliases: aliases,
+            }),
+          });
+          closeKeyModal();
+          $("shareNewKeyPlaintext").textContent = res.api_key;
+          $("shareNewKeyBanner").classList.remove("hidden");
+          toast("个人 API Key 已生成 ✅");
+        }
         await loadAll();
       } catch (e) {
         toast(e.message, "err");
@@ -508,7 +767,7 @@
       const act = btn.dataset.skeyAct;
       const id = Number(btn.dataset.id);
       if (act === "edit") {
-        openEditKeyModal(id);
+        openShareKeyModal(id);
         return;
       }
       try {
@@ -527,37 +786,54 @@
       }
     });
 
-    const closeEdit = () => $("shareEditKeyModal").classList.add("hidden");
-    $("btnCloseShareEditKey").addEventListener("click", closeEdit);
-    $("btnCancelShareEditKey").addEventListener("click", closeEdit);
-    $("shareEditKeyForm").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const id = Number($("shareEditKeyId").value);
-      let aliases = {};
-      const rawA = $("shareEditKeyAliases").value.trim();
-      if (rawA) {
-        try {
-          aliases = JSON.parse(rawA);
-        } catch {
-          toast("模型别名必须是合法 JSON 对象", "err");
-          return;
-        }
-      }
-      try {
-        await api(`/api/share/keys/${id}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            name: $("shareEditKeyName").value.trim(),
-            enabled: $("shareEditKeyEnabled").checked,
-            model_aliases: aliases,
-          }),
-        });
-        closeEdit();
-        toast("个人 API Key 已更新");
-        await loadAll();
-      } catch (e) {
-        toast(e.message, "err");
-      }
+    // Personal Playground & Pelican SVG Benchmark
+    $("btnShPgPelican").addEventListener("click", () => {
+      $("shPgSystemInput").value = "You are an expert SVG illustrator. Return clean, complete, valid standalone SVG code.";
+      $("shPgPromptInput").value = PELICAN_PROMPT;
+      runSharePlayground();
+    });
+
+    $("btnShPgPing").addEventListener("click", () => {
+      $("shPgSystemInput").value = "";
+      $("shPgPromptInput").value = "Reply with OK and briefly state your model capabilities in one sentence.";
+      runSharePlayground();
+    });
+
+    $("btnShPgCode").addEventListener("click", () => {
+      $("shPgSystemInput").value = "";
+      $("shPgPromptInput").value = "Write a concise Python LRU cache implementation using OrderedDict with O(1) get and put.";
+      runSharePlayground();
+    });
+
+    $("btnShPgRun").addEventListener("click", () => runSharePlayground());
+    $("btnShPgStop").addEventListener("click", () => {
+      if (state.pgAbortController) state.pgAbortController.abort();
+    });
+
+    $("btnShPgCopy").addEventListener("click", () => {
+      const txt = $("shPgOutputBox").textContent || "";
+      if (!txt.trim()) return;
+      copyText(txt, "测试台输出");
+    });
+
+    $("btnShPgSvgBg").addEventListener("click", () => {
+      const c = $("shPgSvgCanvas");
+      if (!c) return;
+      c.classList.toggle("dark");
+      c.classList.toggle("light");
+    });
+
+    $("btnShPgSvgDownload").addEventListener("click", () => {
+      if (!state.pgLastSvg) return;
+      const blob = new Blob([state.pgLastSvg], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `pelican-${($("shPgModelInput").value || "share").replace(/[^a-zA-Z0-9._-]/g, "_")}.svg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     });
   }
 

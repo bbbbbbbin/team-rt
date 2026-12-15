@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from backend.crypto import dt_to_iso, utcnow
@@ -13,16 +16,21 @@ from backend.models import GatewayApiKey, GatewayRequestLog, SiwcPoolAccount, Si
 from backend.services.gateway_service import (
     aggregate_pool_models,
     build_account_log_stats_map,
+    chat_completions_to_responses_payload,
     compute_account_quota_estimation,
     compute_pool_health_report,
+    extract_usage_tokens,
     generate_gateway_api_key,
     get_pool_policy,
     hash_gateway_api_key,
+    open_gateway_responses_stream,
     parse_allowed_models,
     parse_model_aliases,
+    record_gateway_outcome,
+    resolve_model_and_service_tier,
     scheduler_state,
 )
-from backend.services.siwc_service import parse_cached_models
+from backend.services.siwc_service import SiwcUpstreamError, parse_cached_models
 
 router = APIRouter(prefix="/api/share", tags=["share-portal"])
 
@@ -87,6 +95,15 @@ class ShareKeyUpdateRequest(BaseModel):
     name: str | None = None
     enabled: bool | None = None
     model_aliases: dict[str, str] | None = None
+
+
+class SharePlaygroundRequest(BaseModel):
+    model: str
+    prompt: str
+    system_prompt: str | None = None
+    reasoning_effort: str | None = None
+    pool_account_id: int | None = None
+    fast_mode: bool = False
 
 
 def _serialize_share_grant_public(grant: SiwcShareGrant) -> dict[str, Any]:
@@ -340,6 +357,175 @@ def share_delete_key(
     return {"ok": True, "deleted_id": key_id}
 
 
+@router.post("/playground/stream")
+async def share_playground_stream(
+    payload: SharePlaygroundRequest,
+    grant: SiwcShareGrant = Depends(require_share_grant),
+    db: Session = Depends(get_db),
+):
+    """Streaming SSE playground strictly isolated to this ShareGrant's assigned accounts & locked policies."""
+    model = payload.model.strip()
+    prompt = payload.prompt.strip()
+    if not model or not prompt:
+        raise HTTPException(status_code=400, detail="模型和提示词不能为空")
+
+    # Enforce admin-locked allowed models whitelist
+    allowed = parse_allowed_models(grant.locked_allowed_models_json)
+    req_tier = "priority" if payload.fast_mode else None
+    upstream_model, eff_tier, _is_fast = resolve_model_and_service_tier(
+        model,
+        {},
+        request_service_tier=req_tier,
+        key_default_service_tier=grant.locked_service_tier or "auto",
+    )
+    if allowed:
+        al_set = {m.strip().lower() for m in allowed}
+        if model.lower() not in al_set and upstream_model.lower() not in al_set:
+            raise HTTPException(status_code=403, detail=f"管理员已锁定允许模型范围，当前不可调用 '{model}'")
+
+    # If recipient picked a specific assigned account, verify it belongs to THIS grant
+    forced_id = payload.pool_account_id
+    if forced_id is not None:
+        target = db.get(SiwcPoolAccount, forced_id)
+        if target is None or target.assigned_grant_id != grant.id:
+            raise HTTPException(status_code=403, detail="无权指定非本人分配的号池账号")
+
+    messages: list[dict[str, Any]] = []
+    if payload.system_prompt and payload.system_prompt.strip():
+        messages.append({"role": "system", "content": payload.system_prompt.strip()})
+    messages.append({"role": "user", "content": prompt})
+
+    req_body: dict[str, Any] = {"model": model, "messages": messages}
+    if payload.reasoning_effort and payload.reasoning_effort.strip():
+        req_body["reasoning_effort"] = payload.reasoning_effort.strip()
+    upstream_payload = chat_completions_to_responses_payload(req_body, upstream_model, service_tier=eff_tier)
+
+    t0 = time.perf_counter()
+    try:
+        stream_handle = await open_gateway_responses_stream(
+            payload=upstream_payload,
+            strategy=grant.locked_strategy or "quota_aware",
+            use_account_proxy=bool(grant.locked_use_account_proxy),
+            forced_pool_account_id=forced_id,
+            grant_id=grant.id,
+        )
+    except SiwcUpstreamError as exc:
+        el = int((time.perf_counter() - t0) * 1000)
+        record_gateway_outcome(
+            api_key_id=None,
+            pool_account_id=forced_id,
+            endpoint="/share/playground",
+            requested_model=model,
+            upstream_model=upstream_model,
+            service_tier=eff_tier or "default",
+            stream=True,
+            status_code=exc.status_code,
+            latency_ms=el,
+            error_code=exc.code or exc.category,
+            error_message=str(exc),
+        )
+        raise HTTPException(status_code=exc.status_code, detail=f"[{exc.code or exc.category}] {exc}") from exc
+
+    async def _sse_gen():
+        in_tok = 0
+        cached_tok = 0
+        out_tok = 0
+        ttft_ms: int | None = None
+        err_code: str | None = None
+        err_msg: str | None = None
+        status_code = 200
+        try:
+            meta = {
+                "pool_account_id": stream_handle.pool_account_id,
+                "pool_label": stream_handle.pool_label,
+                "model": upstream_model,
+                "service_tier": stream_handle.effective_service_tier,
+                "failover_attempts": stream_handle.failover_attempts,
+            }
+            yield f"event: meta\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
+
+            async for line in stream_handle.line_iter:
+                if not line.startswith("data: "):
+                    continue
+                raw = line[6:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    continue
+                etype = ev.get("type")
+                if etype == "response.output_text.delta":
+                    delta = str(ev.get("delta") or "")
+                    if delta:
+                        if ttft_ms is None:
+                            ttft_ms = int((time.perf_counter() - t0) * 1000)
+                        yield f"event: delta\ndata: {json.dumps({'text': delta}, ensure_ascii=False)}\n\n"
+                elif etype in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+                    delta = str(ev.get("delta") or "")
+                    if delta:
+                        if ttft_ms is None:
+                            ttft_ms = int((time.perf_counter() - t0) * 1000)
+                        yield f"event: reasoning\ndata: {json.dumps({'text': delta}, ensure_ascii=False)}\n\n"
+                elif etype == "response.completed":
+                    resp_obj = ev.get("response") or {}
+                    in_tok, cached_tok, out_tok = extract_usage_tokens(resp_obj.get("usage"))
+                elif etype in {"error", "response.failed"}:
+                    err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
+                    status_code = 400
+                    err_code = str(err.get("code") or "upstream_error")
+                    err_msg = str(err.get("message") or "上游返回错误")
+                    yield f"event: error\ndata: {json.dumps({'code': err_code, 'message': err_msg}, ensure_ascii=False)}\n\n"
+
+            el = int((time.perf_counter() - t0) * 1000)
+            gen_sec = max(0.05, (el - (ttft_ms or 0)) / 1000.0) if out_tok > 0 else 0.0
+            tps = round(out_tok / gen_sec, 1) if gen_sec > 0 and out_tok > 0 else 0.0
+            done_payload = {
+                "pool_account_id": stream_handle.pool_account_id,
+                "pool_label": stream_handle.pool_label,
+                "service_tier": stream_handle.effective_service_tier,
+                "latency_ms": el,
+                "ttft_ms": ttft_ms,
+                "tokens_per_sec": tps,
+                "input_tokens": in_tok,
+                "cached_tokens": cached_tok,
+                "output_tokens": out_tok,
+            }
+            yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+        finally:
+            await stream_handle.close()
+            el = int((time.perf_counter() - t0) * 1000)
+            record_gateway_outcome(
+                api_key_id=None,
+                pool_account_id=stream_handle.pool_account_id,
+                endpoint="/share/playground",
+                requested_model=model,
+                upstream_model=upstream_model,
+                service_tier=stream_handle.effective_service_tier,
+                stream=True,
+                status_code=status_code,
+                latency_ms=el,
+                ttft_ms=ttft_ms,
+                failover_attempts=stream_handle.failover_attempts,
+                input_tokens=in_tok,
+                cached_tokens=cached_tok,
+                output_tokens=out_tok,
+                error_code=err_code,
+                error_message=err_msg,
+                ratelimit_headers=stream_handle.ratelimit_headers,
+            )
+
+    return StreamingResponse(
+        _sse_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Content-Encoding": "identity",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get("/logs")
 def share_list_logs(
     limit: int = Query(default=60, ge=1, le=200),
@@ -348,23 +534,30 @@ def share_list_logs(
 ) -> list[dict[str, Any]]:
     keys = db.query(GatewayApiKey).filter(GatewayApiKey.grant_id == grant.id).all()
     key_map = {k.id: k.name for k in keys}
-    if not key_map:
+    assigned_accs = db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id == grant.id).all()
+    acc_labels = {a.id: (a.label or f"专属账号 #{a.id}") for a in assigned_accs}
+
+    conds = []
+    if key_map:
+        conds.append(GatewayRequestLog.api_key_id.in_(list(key_map.keys())))
+    if acc_labels:
+        conds.append(
+            (GatewayRequestLog.api_key_id.is_(None))
+            & (GatewayRequestLog.pool_account_id.in_(list(acc_labels.keys())))
+        )
+    if not conds:
         return []
     rows = (
         db.query(GatewayRequestLog)
-        .filter(GatewayRequestLog.api_key_id.in_(list(key_map.keys())))
+        .filter(or_(*conds))
         .order_by(GatewayRequestLog.id.desc())
         .limit(limit)
         .all()
     )
-    acc_labels = {
-        a.id: (a.label or f"专属账号 #{a.id}")
-        for a in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id == grant.id).all()
-    }
     return [
         {
             "id": r.id,
-            "api_key_name": key_map.get(r.api_key_id, "-"),
+            "api_key_name": key_map.get(r.api_key_id, "在线测试台" if r.api_key_id is None else "-"),
             "pool_label": acc_labels.get(r.pool_account_id, "-"),
             "endpoint": r.endpoint,
             "requested_model": r.requested_model,

@@ -12,18 +12,15 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .share-locked-strip {
-  background: linear-gradient(180deg, rgba(22, 29, 41, 0.94), rgba(14, 20, 30, 0.94));
-  border: 1px solid rgba(168, 85, 247, 0.35);
-  border-radius: var(--radius-lg);
-  padding: 13px 16px;
-  margin-bottom: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  background: linear-gradient(180deg, rgba(22, 29, 41, 0.92), rgba(14, 20, 30, 0.92));
+  border: 1px solid rgba(168, 85, 247, 0.3);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  margin-bottom: 14px;
 }
 
 .share-locked-head {
@@ -32,34 +29,17 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  font-size: 13px;
-}
-
-.share-section {
-  margin-bottom: 22px;
-}
-
-.share-section-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-
-.share-section-head h3 {
-  margin: 0 0 3px;
-  font-size: 15.5px;
-}
-
-.share-section-head p {
-  margin: 0;
   font-size: 12.5px;
 }
 
 .share-acc-card {
   border-top-color: #a855f7;
+}
+
+.share-body .pool-tab.active {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.45);
+  color: #e9d5ff;
 }
 
 @media (max-width: 960px) {

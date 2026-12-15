@@ -1113,9 +1113,33 @@ def test_v4_dedicated_share_grant_strict_isolation(test_client, monkeypatch: pyt
     )
     assert r_pub_no_leak.status_code == 503
 
-    # Alice can see her own logs in /api/share/logs
+    # Alice can run her own /api/share/playground/stream (e.g. Pelican SVG test), strictly locked to her grant!
+    r_sh_pg_deny = test_client.post(
+        "/api/share/playground/stream",
+        headers=s_hdr,
+        json={"model": "gpt-5.4-mini", "prompt": "pelican"},
+    )
+    assert r_sh_pg_deny.status_code == 403  # Disallowed by locked_allowed_models
+    r_sh_pg_wrong_acc = test_client.post(
+        "/api/share/playground/stream",
+        headers=s_hdr,
+        json={"model": "gpt-6.2-sol", "prompt": "pelican", "pool_account_id": pub_id},
+    )
+    assert r_sh_pg_wrong_acc.status_code == 403  # Cannot target public account!
+    r_sh_pg_ok = test_client.post(
+        "/api/share/playground/stream",
+        headers=s_hdr,
+        json={"model": "gpt-6.2-sol", "prompt": "Generate SVG pelican", "fast_mode": True},
+    )
+    assert r_sh_pg_ok.status_code == 200
+    assert "event: meta" in r_sh_pg_ok.text
+    assert "ISO OK" in r_sh_pg_ok.text
+    assert "event: done" in r_sh_pg_ok.text
+    assert captured_tiers[-1] is None  # Locked service_tier="default" enforced on personal playground too!
+
+    # Alice can see both her API key and personal playground logs in /api/share/logs
     s_logs = test_client.get("/api/share/logs", headers=s_hdr).json()
-    assert len(s_logs) >= 1 and s_logs[0]["pool_label"] == "Alice Dedicated"
+    assert len(s_logs) >= 2 and s_logs[0]["pool_label"] == "Alice Dedicated"
 
     # 6. Admin resets token -> old token fails (401), new token succeeds
     rst = test_client.post(f"/api/pool/grants/{grant_id}/reset-token")

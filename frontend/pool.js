@@ -24,7 +24,56 @@
     pollTimer: null,
     noVncExpanded: false,
     pgAbortController: null,
+    pgLastSvg: "",
+    pgSvgBlobUrl: null,
   };
+
+  const PELICAN_PROMPT =
+    "Generate an SVG of a pelican riding a bicycle. Output only clean, complete, valid <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\">...</svg> markup with rich detail, proper proportions, and vibrant colors.";
+
+  function extractSvgMarkup(text) {
+    const raw = String(text || "");
+    const m = raw.match(/<svg[\s\S]*?<\/svg>/i);
+    if (!m) return "";
+    let svg = m[0];
+    if (!/xmlns\s*=/i.test(svg)) {
+      svg = svg.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    return svg;
+  }
+
+  function updatePgSvgPreview(text) {
+    const wrap = $("pgSvgPreviewWrap");
+    const img = $("pgSvgPreviewImg");
+    if (!wrap || !img) return;
+    const svg = extractSvgMarkup(text);
+    if (!svg) {
+      wrap.classList.add("hidden");
+      state.pgLastSvg = "";
+      return;
+    }
+    if (svg === state.pgLastSvg) return;
+    state.pgLastSvg = svg;
+    if (state.pgSvgBlobUrl) {
+      URL.revokeObjectURL(state.pgSvgBlobUrl);
+    }
+    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    state.pgSvgBlobUrl = URL.createObjectURL(blob);
+    img.src = state.pgSvgBlobUrl;
+    wrap.classList.remove("hidden");
+  }
+
+  function switchPgSubTab(sub) {
+    document.querySelectorAll("#pgSubTabs .pg-subtab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.pgSub === sub);
+    });
+    document.querySelectorAll(".pg-subpane").forEach((p) => {
+      p.classList.toggle("active", p.id === `pgSub-${sub}`);
+    });
+    if (sub === "logs") {
+      loadLogs().catch(() => {});
+    }
+  }
 
   function esc(val) {
     return String(val ?? "")
@@ -250,7 +299,7 @@
   function renderModelsCatalog(models) {
     const tbody = $("poolModelsCatalogTbody");
     const list = models || [];
-    $("pgModelsCatalogCount").textContent = `${list.length} 个模型`;
+    $("pgModelsCatalogCount").textContent = String(list.length);
     if (!list.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="pool-empty">尚未同步模型，请先对号池账号执行一次探活。</td></tr>`;
       return;
@@ -271,7 +320,10 @@
           <td class="mono" style="font-size:12px">${esc(mods)}</td>
           <td class="mono" style="font-size:11.5px">${esc(reas)}</td>
           <td class="text-right">
-            <button type="button" class="btn btn-xs btn-secondary" data-use-model="${esc(m.id || m.slug)}" data-is-fast="${m.is_fast ? "1" : "0"}">填入测试</button>
+            <div class="pool-row-actions">
+              <button type="button" class="btn btn-xs btn-secondary" data-use-model="${esc(m.id || m.slug)}" data-is-fast="${m.is_fast ? "1" : "0"}">填入测试</button>
+              <button type="button" class="btn btn-xs btn-primary" data-pelican-model="${esc(m.id || m.slug)}" data-is-fast="${m.is_fast ? "1" : "0"}">🦩 鹈鹕测试</button>
+            </div>
           </td>
         </tr>`;
       })
@@ -1117,6 +1169,8 @@
 
   function renderLogs() {
     const tbody = $("gatewayLogsTbody");
+    const badge = $("pgLogsBadge");
+    if (badge) badge.textContent = String(state.logs.length);
     if (!state.logs.length) {
       tbody.innerHTML = `<tr><td colspan="9" class="pool-empty">暂无网关调用日志</td></tr>`;
       return;
@@ -1825,6 +1879,7 @@
     outBox.textContent = "";
     rDetails.classList.add("hidden");
     rBox.textContent = "";
+    updatePgSvgPreview("");
 
     if (!useStream) {
       $("pgMetaLine").textContent = "正在通过 SIWC 号池请求（非流式）...";
@@ -1833,6 +1888,7 @@
         const tierStr = res.service_tier === "priority" ? "⚡Fast" : "Standard";
         $("pgMetaLine").textContent = `命中: #${res.pool_account_id} ${res.pool_label} | ${tierStr} | ${res.latency_ms}ms | ${res.input_tokens} in / ${res.output_tokens} out`;
         outBox.textContent = res.reply || "(空响应)";
+        updatePgSvgPreview(outBox.textContent);
         await Promise.all([loadOverview(), loadLogs(), loadAccounts()]);
       } catch (e) {
         $("pgMetaLine").textContent = `失败: ${e.message}`;
@@ -1908,6 +1964,9 @@
           } else if (curEvent === "delta") {
             outBox.textContent += ev.text || "";
             outBox.scrollTop = outBox.scrollHeight;
+            if (outBox.textContent.includes("</svg>")) {
+              updatePgSvgPreview(outBox.textContent);
+            }
           } else if (curEvent === "reasoning") {
             rDetails.classList.remove("hidden");
             rBox.textContent += ev.text || "";
@@ -1916,6 +1975,7 @@
             const ttftStr = ev.ttft_ms ? `TTFT ${ev.ttft_ms}ms · ` : "";
             const tpsStr = ev.tokens_per_sec ? ` · ${ev.tokens_per_sec} tok/s` : "";
             $("pgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${tierStr} | ${ttftStr}${ev.latency_ms}ms${tpsStr} | ${ev.input_tokens}/${ev.output_tokens} tok`;
+            updatePgSvgPreview(outBox.textContent);
           } else if (curEvent === "error") {
             $("pgMetaLine").textContent = `错误: [${ev.code}] ${ev.message}`;
             toast(ev.message || "流式调用错误", "err");
@@ -1966,6 +2026,7 @@
       if (act === "jump_onboard") switchTab("onboard");
       else if (act === "jump_logs") {
         switchTab("playground");
+        switchPgSubTab("logs");
         $("logStatusFilter").value = "error";
         loadLogs().catch(() => {});
       } else if (act === "filter_reauth") {
@@ -2721,19 +2782,78 @@
       }
     });
 
-    // Playground & Catalog & Logs
+    // Playground Sub-Tabs, Presets (Pelican SVG!), Catalog & Logs
+    $("pgSubTabs").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-pg-sub]");
+      if (!btn) return;
+      switchPgSubTab(btn.dataset.pgSub);
+    });
+
+    $("btnPgPelican").addEventListener("click", () => {
+      $("pgSystemInput").value = "You are an expert SVG illustrator. Return clean, complete, valid standalone SVG code.";
+      $("pgPromptInput").value = PELICAN_PROMPT;
+      $("pgStreamCheck").checked = true;
+      runPlaygroundStream();
+    });
+
+    $("btnPgQuickPing").addEventListener("click", () => {
+      $("pgSystemInput").value = "";
+      $("pgPromptInput").value = "Reply with OK and briefly state your model capabilities in one sentence.";
+      runPlaygroundStream();
+    });
+
+    $("btnPgQuickCode").addEventListener("click", () => {
+      $("pgSystemInput").value = "";
+      $("pgPromptInput").value = "Write a concise Python LRU cache implementation using OrderedDict with O(1) get and put, plus 2 edge-case unit tests.";
+      runPlaygroundStream();
+    });
+
+    $("btnPgCopyOutput").addEventListener("click", () => {
+      const txt = $("pgOutputBox").textContent || "";
+      if (!txt.trim()) return;
+      copyText(txt, "测试台输出");
+    });
+
+    $("btnPgSvgBgToggle").addEventListener("click", () => {
+      const c = $("pgSvgCanvas");
+      if (!c) return;
+      c.classList.toggle("dark");
+      c.classList.toggle("light");
+    });
+
+    $("btnPgSvgDownload").addEventListener("click", () => {
+      if (!state.pgLastSvg) return;
+      const blob = new Blob([state.pgLastSvg], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `pelican-${($("pgModelInput").value || "siwc").replace(/[^a-zA-Z0-9._-]/g, "_")}.svg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+
     $("btnRunPlayground").addEventListener("click", () => runPlaygroundStream());
     $("btnStopPlayground").addEventListener("click", () => {
       if (state.pgAbortController) state.pgAbortController.abort();
     });
 
     $("poolModelsCatalogTbody").addEventListener("click", (ev) => {
+      const pBtn = ev.target.closest("button[data-pelican-model]");
+      if (pBtn) {
+        $("pgModelInput").value = pBtn.dataset.pelicanModel;
+        $("pgFastModeCheck").checked = pBtn.dataset.isFast === "1";
+        switchPgSubTab("studio");
+        $("btnPgPelican").click();
+        return;
+      }
       const btn = ev.target.closest("button[data-use-model]");
       if (!btn) return;
       $("pgModelInput").value = btn.dataset.useModel;
       $("pgFastModeCheck").checked = btn.dataset.isFast === "1";
+      switchPgSubTab("studio");
       toast(`已填入测试模型：${btn.dataset.useModel}`);
-      window.scrollTo({ top: 0, behavior: "smooth" });
     });
 
     $("logStatusFilter").addEventListener("change", () => loadLogs().catch(() => {}));
