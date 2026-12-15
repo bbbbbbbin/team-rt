@@ -694,13 +694,17 @@
     $("shareTabLogsBadge").textContent = String(state.logs.length);
     const tbody = $("shareLogsTbody");
     if (!state.logs.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="pool-empty">暂无调用记录</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="pool-empty">暂无调用记录</td></tr>`;
       return;
     }
     tbody.innerHTML = state.logs
       .map((l) => {
         const ok = l.status_code >= 200 && l.status_code < 300;
         const fastBadge = l.service_tier === "priority" ? `<span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
+        const noteFull = l.error_code ? `[${l.error_code}] ${l.error_message || ""}`.trim() : "OK";
+        const noteHtml = l.error_code
+          ? `<div class="log-note-text is-err" data-sh-log-note="1" title="点击展开 / 收起完整报错信息">${esc(noteFull)}</div>`
+          : `<span class="muted" style="font-size:12px">OK</span>`;
         return `<tr>
           <td class="mono log-time-cell">${fmtTime(l.created_at)}</td>
           <td style="white-space:nowrap">${esc(l.api_key_name)}</td>
@@ -713,6 +717,7 @@
           <td class="mono log-timing-cell" style="font-size:12px">${renderShareLogTimingCell(l)}</td>
           <td class="mono" style="font-size:12px;white-space:nowrap">${l.input_tokens} / <span class="text-cyan">${l.cached_tokens || 0}</span> / ${l.output_tokens}</td>
           <td class="mono" style="font-size:12px;white-space:nowrap">${fmtUsd(l.est_cost_usd || 0, 4)}</td>
+          <td class="log-note-cell">${noteHtml}</td>
         </tr>`;
       })
       .join("");
@@ -952,6 +957,11 @@
 
     $("btnShareCopyBaseUrl").addEventListener("click", () => copyText(`${window.location.origin}/v1`, "网关 Base URL"));
     $("btnShareRefresh").addEventListener("click", () => loadAll().then(() => toast("已刷新")).catch((e) => toast(e.message, "err")));
+    $("shareLogsTbody").addEventListener("click", (ev) => {
+      const note = ev.target.closest("[data-sh-log-note]");
+      if (note) note.classList.toggle("expanded");
+    });
+
     $("btnShareRefreshLogs").addEventListener("click", async () => {
       try {
         state.logs = await api("/api/share/logs?limit=60");

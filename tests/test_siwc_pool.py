@@ -1140,6 +1140,24 @@ def test_v4_dedicated_share_grant_strict_isolation(test_client, monkeypatch: pyt
     # Alice can see both her API key and personal playground logs in /api/share/logs
     s_logs = test_client.get("/api/share/logs", headers=s_hdr).json()
     assert len(s_logs) >= 2 and s_logs[0]["pool_label"] == "Alice Dedicated"
+    assert s_logs[0]["api_key_name"] == "专属测试台"
+
+    # Admin running /api/pool/playground against Alice's dedicated account MUST NOT leak into Alice's /api/share/logs
+    r_adm_pg = test_client.post(
+        "/api/pool/playground",
+        json={"model": "gpt-6.2-sol", "prompt": "admin check", "pool_account_id": ded_id},
+    )
+    assert r_adm_pg.status_code == 200
+    assert r_adm_pg.json()["tokens_per_sec"] is not None
+    s_logs_after = test_client.get("/api/share/logs", headers=s_hdr).json()
+    assert len(s_logs_after) == len(s_logs)
+
+    # Admin /api/pool/logs annotates scope & grant_name and supports scope / grant_id filters
+    adm_shared_logs = test_client.get(f"/api/pool/logs?grant_id={grant_id}").json()
+    assert len(adm_shared_logs) >= 2
+    assert all(l["scope"] == "shared" and l["grant_name"] == "Alice 专属池" for l in adm_shared_logs)
+    adm_pub_logs = test_client.get("/api/pool/logs?scope=public").json()
+    assert all(l["scope"] == "public" and l["grant_id"] is None for l in adm_pub_logs)
 
     # 6. Admin resets token -> old token fails (401), new token succeeds
     rst = test_client.post(f"/api/pool/grants/{grant_id}/reset-token")

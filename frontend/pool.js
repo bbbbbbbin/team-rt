@@ -262,6 +262,25 @@
 
   function toast(msg, type = "ok") {
     const host = $("poolToastHost");
+    const logScopeSel = $("logScopeFilter");
+    if (logScopeSel) {
+      const curSc = logScopeSel.value;
+      const scopeParts = [
+        `<option value="">全部归属</option>`,
+        `<option value="public">🌐 仅公共池</option>`,
+        `<option value="shared">🎁 仅专属分发</option>`,
+      ];
+      if (state.grants.length) {
+        scopeParts.push(
+          `<optgroup label="按指定分发查看">${state.grants
+            .map((g) => `<option value="grant:${g.id}">👤 ${esc(g.name)}</option>`)
+            .join("")}</optgroup>`
+        );
+      }
+      logScopeSel.innerHTML = scopeParts.join("");
+      logScopeSel.value = curSc;
+    }
+
     if (!host) return;
     const el = document.createElement("div");
     el.className = `pool-toast ${type}`;
@@ -1205,7 +1224,12 @@
       const curK = logKeySel.value;
       logKeySel.innerHTML =
         `<option value="">全部 API Key</option>` +
-        state.keys.map((k) => `<option value="${k.id}">${esc(k.name)} (${esc(k.key_prefix)})</option>`).join("");
+        state.keys
+          .map((k) => {
+            const gTag = k.grant_id ? ` · 👤${k.grant_name || `#${k.grant_id}`}` : "";
+            return `<option value="${k.id}">${esc(k.name)}${esc(gTag)} (${esc(k.key_prefix)})</option>`;
+          })
+          .join("");
       logKeySel.value = curK;
     }
 
@@ -1461,9 +1485,16 @@
         const noteHtml = l.error_code
           ? `<div class="log-note-text is-err" data-log-note-toggle="1" title="点击展开 / 收起完整报错信息">${esc(noteFull)}</div>`
           : `<span class="muted" style="font-size:12px">OK</span>`;
+        const scopeBadge =
+          l.scope === "shared"
+            ? `<div style="margin-top:2px"><span class="pool-badge pool-badge-purple" style="font-size:10.5px;padding:1px 6px">👤 ${esc(l.grant_name || "专属分发")}</span></div>`
+            : `<div class="muted" style="font-size:10.5px;margin-top:2px">🌐 公共池</div>`;
         return `<tr>
           <td class="mono log-time-cell">${fmtTime(l.created_at)}</td>
-          <td style="white-space:nowrap">${esc(l.api_key_name)}</td>
+          <td style="white-space:nowrap">
+            <div style="font-weight:600;font-size:12.5px">${esc(l.api_key_name)}</div>
+            ${scopeBadge}
+          </td>
           <td style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.pool_label)}">${esc(l.pool_label)}</td>
           <td class="mono log-endpoint-cell">
             <div class="log-model-line"><span>${esc(modelStr)}</span>${fastBadge}</div>
@@ -1583,6 +1614,25 @@
       ].join("");
     }
 
+    const logScopeSel = $("logScopeFilter");
+    if (logScopeSel) {
+      const curSc = logScopeSel.value;
+      const scopeParts = [
+        `<option value="">全部归属</option>`,
+        `<option value="public">🌐 仅公共池</option>`,
+        `<option value="shared">🎁 仅专属分发</option>`,
+      ];
+      if (state.grants.length) {
+        scopeParts.push(
+          `<optgroup label="按指定分发查看">${state.grants
+            .map((g) => `<option value="grant:${g.id}">👤 ${esc(g.name)}</option>`)
+            .join("")}</optgroup>`
+        );
+      }
+      logScopeSel.innerHTML = scopeParts.join("");
+      logScopeSel.value = curSc;
+    }
+
     if (!host) return;
     const kw = ($("grantSearchInput") ? $("grantSearchInput").value : "").trim().toLowerCase();
     const list = state.grants.filter((g) => {
@@ -1668,6 +1718,7 @@
             <div class="pool-row-actions">
               <button type="button" class="acc-act-btn primary" data-grant-act="copy_link" data-id="${g.id}" title="一键复制带专属令牌的 /share 门户访问链接">📋 复制链接</button>
               ${g.share_path ? `<a href="${esc(g.share_path)}" target="_blank" rel="noopener noreferrer" class="acc-act-btn cyan" style="text-decoration:none" title="在新标签页预览该用户专属门户">↗ 访问</a>` : ""}
+              <button type="button" class="acc-act-btn" data-grant-act="logs" data-id="${g.id}" title="直接筛选查看该专属分发的调用日志">📜 日志</button>
               <button type="button" class="acc-act-btn" data-grant-act="edit" data-id="${g.id}">⚙ 编辑</button>
               <button type="button" class="acc-act-btn" data-grant-act="reset_token" data-id="${g.id}">🔁 重置</button>
             </div>
@@ -1731,6 +1782,12 @@
 
   function buildLogsQueryParams(limit = 80) {
     const params = new URLSearchParams({ limit: String(limit) });
+    const scVal = $("logScopeFilter") ? $("logScopeFilter").value : "";
+    if (scVal.startsWith("grant:")) {
+      params.set("grant_id", scVal.slice(6));
+    } else if (scVal) {
+      params.set("scope", scVal);
+    }
     if ($("logStatusFilter").value) params.set("status_filter", $("logStatusFilter").value);
     if ($("logKeyFilter") && $("logKeyFilter").value) params.set("api_key_id", $("logKeyFilter").value);
     if ($("logAccountFilter") && $("logAccountFilter").value) params.set("pool_account_id", $("logAccountFilter").value);
@@ -2832,6 +2889,16 @@
         }
         return;
       }
+      if (act === "logs") {
+        $("logScopeFilter").value = `grant:${id}`;
+        $("logKeyFilter").value = "";
+        $("logAccountFilter").value = "";
+        $("logStatusFilter").value = "";
+        switchTab("playground");
+        switchPgSubTab("logs");
+        loadLogs().catch(() => {});
+        return;
+      }
       if (act === "edit") {
         openGrantEditor(id);
         return;
@@ -3227,6 +3294,7 @@
       toast(`已填入测试模型：${btn.dataset.useModel}`);
     });
 
+    $("logScopeFilter").addEventListener("change", () => loadLogs().catch(() => {}));
     $("logStatusFilter").addEventListener("change", () => loadLogs().catch(() => {}));
     $("logKeyFilter").addEventListener("change", () => loadLogs().catch(() => {}));
     $("logAccountFilter").addEventListener("change", () => loadLogs().catch(() => {}));

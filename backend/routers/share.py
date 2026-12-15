@@ -544,6 +544,7 @@ def share_list_logs(
     if acc_labels:
         conds.append(
             (GatewayRequestLog.api_key_id.is_(None))
+            & (GatewayRequestLog.endpoint == "/share/playground")
             & (GatewayRequestLog.pool_account_id.in_(list(acc_labels.keys())))
         )
     if not conds:
@@ -558,7 +559,7 @@ def share_list_logs(
     return [
         {
             "id": r.id,
-            "api_key_name": key_map.get(r.api_key_id, "在线测试台" if r.api_key_id is None else "-"),
+            "api_key_name": key_map.get(r.api_key_id, "专属测试台" if r.api_key_id is None else "-"),
             "pool_label": acc_labels.get(r.pool_account_id, "-"),
             "endpoint": r.endpoint,
             "requested_model": r.requested_model,
@@ -574,6 +575,7 @@ def share_list_logs(
             "output_tokens": r.output_tokens,
             "est_cost_usd": round((getattr(r, "est_cost_usd_micros", 0) or 0) / 1_000_000.0, 4),
             "error_code": r.error_code,
+            "error_message": (r.error_message or "")[:240] if r.error_message else None,
             "created_at": dt_to_iso(r.created_at),
         }
         for r in rows

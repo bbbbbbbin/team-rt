@@ -731,6 +731,11 @@
         <div id="pgSub-logs" class="pg-subpane">
           <div class="pool-filter-bar" style="margin-bottom:12px">
             <div class="pool-filter-inputs">
+              <select id="logScopeFilter" class="pool-select pool-select-compact">
+                <option value="">全部归属</option>
+                <option value="public">🌐 仅公共池</option>
+                <option value="shared">🎁 仅专属分发</option>
+              </select>
               <select id="logStatusFilter" class="pool-select pool-select-compact">
                 <option value="">全部状态</option>
                 <option value="ok">仅成功 (2xx)</option>
@@ -748,7 +753,7 @@
                 <option value="default">仅标准</option>
               </select>
               <input type="text" id="logModelInput" class="pool-input pool-input-sm" placeholder="筛选模型..." />
-              <input type="text" id="logSearchInput" class="pool-input pool-search-wide" placeholder="搜索错误码 / 接口路径..." />
+              <input type="text" id="logSearchInput" class="pool-input pool-search-wide" placeholder="搜索分发人 / 错误码 / 接口路径..." />
             </div>
             <div class="pool-filter-actions">
               <span class="muted" style="font-size:12px">支持按状态、Key、号池账号、通道和模型组合筛选并导出 CSV 明细。</span>
@@ -763,7 +768,7 @@
               <thead>
                 <tr>
                   <th>时间</th>
-                  <th>来源 Key</th>
+                  <th>来源 / 分发归属</th>
                   <th>命中号池</th>
                   <th>接口 / 模型 / 档位</th>
                   <th>状态 / 重试</th>

@@ -1641,6 +1641,7 @@ async def pool_playground(
         "model": upstream_model,
         "service_tier": stream_handle.effective_service_tier,
         "latency_ms": el,
+        "tokens_per_sec": calc_tokens_per_sec(agg["output_tokens"], el, None, stream=False),
         "failover_attempts": stream_handle.failover_attempts,
         "reply": agg["text"],
         "input_tokens": agg["input_tokens"],
@@ -1800,17 +1801,38 @@ async def pool_playground_stream(payload: PlaygroundRequest):
     )
 
 
+def _resolve_log_grant_meta(
+    r: GatewayRequestLog,
+    key_grant_map: dict[int, int | None],
+    acc_grant_map: dict[int, int | None],
+    grant_names: dict[int, str],
+) -> tuple[int | None, str | None, str]:
+    """Return (grant_id, grant_name, scope) for a gateway log row."""
+    gid: int | None = None
+    if r.api_key_id is not None:
+        gid = key_grant_map.get(r.api_key_id)
+    if gid is None and r.pool_account_id is not None:
+        gid = acc_grant_map.get(r.pool_account_id)
+    if gid is not None:
+        return gid, grant_names.get(gid) or f"分发#{gid}", "shared"
+    if r.endpoint == "/share/playground":
+        return None, "专属分发", "shared"
+    return None, None, "public"
+
+
 def _query_filtered_logs(
     db: Session,
     *,
     status_filter: str = "",
     pool_account_id: int | None = None,
     api_key_id: int | None = None,
+    grant_id: int | None = None,
+    scope: str = "",
     model: str = "",
     service_tier: str = "",
     search: str = "",
     limit: int = 80,
-) -> list[GatewayRequestLog]:
+) -> tuple[list[GatewayRequestLog], dict[int, GatewayApiKey], dict[int, SiwcPoolAccount], dict[int, str]]:
     q = db.query(GatewayRequestLog)
     if status_filter == "ok":
         q = q.filter(GatewayRequestLog.status_code >= 200, GatewayRequestLog.status_code < 300)
@@ -1822,21 +1844,56 @@ def _query_filtered_logs(
         q = q.filter(GatewayRequestLog.api_key_id == api_key_id)
     if service_tier.strip():
         q = q.filter(GatewayRequestLog.service_tier == service_tier.strip().lower())
-    rows = q.order_by(GatewayRequestLog.id.desc()).limit(limit if not (model.strip() or search.strip()) else min(1000, limit * 4)).all()
+
+    sc = scope.strip().lower()
+    needs_post_filter = bool(model.strip() or search.strip() or sc in {"public", "shared"} or grant_id is not None)
+    rows = q.order_by(GatewayRequestLog.id.desc()).limit(limit if not needs_post_filter else min(2000, limit * 5)).all()
+
+    keys_by_id = {k.id: k for k in db.query(GatewayApiKey).all()}
+    accs_by_id = {a.id: a for a in db.query(SiwcPoolAccount).all()}
+    grant_names = {g.id: g.name for g in db.query(SiwcShareGrant.id, SiwcShareGrant.name).all()}
+    key_grant_map = {kid: getattr(k, "grant_id", None) for kid, k in keys_by_id.items()}
+    acc_grant_map = {aid: getattr(a, "assigned_grant_id", None) for aid, a in accs_by_id.items()}
+
+    if sc in {"public", "shared"} or grant_id is not None:
+        filtered_scope: list[GatewayRequestLog] = []
+        for r in rows:
+            gid, _gname, r_scope = _resolve_log_grant_meta(r, key_grant_map, acc_grant_map, grant_names)
+            if grant_id is not None and gid != grant_id:
+                continue
+            if sc == "public" and r_scope != "public":
+                continue
+            if sc == "shared" and r_scope != "shared":
+                continue
+            filtered_scope.append(r)
+        rows = filtered_scope
+
     mkw = model.strip().lower()
     skw = search.strip().lower()
     if mkw:
         rows = [r for r in rows if mkw in (r.requested_model or "").lower() or mkw in (r.upstream_model or "").lower()]
     if skw:
-        rows = [
-            r for r in rows
-            if skw in (r.requested_model or "").lower()
-            or skw in (r.upstream_model or "").lower()
-            or skw in (r.error_code or "").lower()
-            or skw in (r.error_message or "").lower()
-            or skw in (r.endpoint or "").lower()
-        ]
-    return rows[:limit]
+        matched: list[GatewayRequestLog] = []
+        for r in rows:
+            _gid, gname, _r_scope = _resolve_log_grant_meta(r, key_grant_map, acc_grant_map, grant_names)
+            kobj = keys_by_id.get(r.api_key_id) if r.api_key_id is not None else None
+            aobj = accs_by_id.get(r.pool_account_id) if r.pool_account_id is not None else None
+            hay = " ".join(
+                [
+                    r.requested_model or "",
+                    r.upstream_model or "",
+                    r.error_code or "",
+                    r.error_message or "",
+                    r.endpoint or "",
+                    gname or "",
+                    kobj.name if kobj else "",
+                    (aobj.label or aobj.siwc_email or "") if aobj else "",
+                ]
+            ).lower()
+            if skw in hay:
+                matched.append(r)
+        rows = matched
+    return rows[:limit], keys_by_id, accs_by_id, grant_names
 
 
 @router.get("/logs")
@@ -1845,51 +1902,68 @@ def list_gateway_logs(
     status_filter: str = Query(default=""),
     pool_account_id: int | None = Query(default=None),
     api_key_id: int | None = Query(default=None),
+    grant_id: int | None = Query(default=None),
+    scope: str = Query(default=""),
     model: str = Query(default=""),
     service_tier: str = Query(default=""),
     search: str = Query(default=""),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    rows = _query_filtered_logs(
+    rows, keys_by_id, accs_by_id, grant_names = _query_filtered_logs(
         db,
         status_filter=status_filter,
         pool_account_id=pool_account_id,
         api_key_id=api_key_id,
+        grant_id=grant_id,
+        scope=scope,
         model=model,
         service_tier=service_tier,
         search=search,
         limit=limit,
     )
-    key_names = {k.id: k.name for k in db.query(GatewayApiKey).all()}
-    acc_labels = {a.id: (a.label or a.siwc_email or f"#{a.id}") for a in db.query(SiwcPoolAccount).all()}
+    key_grant_map = {kid: getattr(k, "grant_id", None) for kid, k in keys_by_id.items()}
+    acc_grant_map = {aid: getattr(a, "assigned_grant_id", None) for aid, a in accs_by_id.items()}
 
-    return [
-        {
-            "id": r.id,
-            "api_key_id": r.api_key_id,
-            "api_key_name": key_names.get(r.api_key_id, "测试台" if r.api_key_id is None else f"Key #{r.api_key_id}"),
-            "pool_account_id": r.pool_account_id,
-            "pool_label": acc_labels.get(r.pool_account_id, f"#{r.pool_account_id}" if r.pool_account_id else "-"),
-            "endpoint": r.endpoint,
-            "requested_model": r.requested_model,
-            "upstream_model": r.upstream_model,
-            "service_tier": r.service_tier or "default",
-            "stream": bool(r.stream),
-            "status_code": r.status_code,
-            "error_code": r.error_code,
-            "error_message": r.error_message,
-            "failover_attempts": r.failover_attempts,
-            "latency_ms": r.latency_ms,
-            "ttft_ms": r.ttft_ms,
-            "tokens_per_sec": calc_tokens_per_sec(r.output_tokens, r.latency_ms, r.ttft_ms, stream=bool(r.stream)),
-            "input_tokens": r.input_tokens,
-            "cached_tokens": getattr(r, "cached_tokens", 0) or 0,
-            "output_tokens": r.output_tokens,
-            "est_cost_usd": round((getattr(r, "est_cost_usd_micros", 0) or 0) / 1_000_000.0, 5),
-            "created_at": dt_to_iso(r.created_at),
-        }
-        for r in rows
-    ]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        gid, gname, r_scope = _resolve_log_grant_meta(r, key_grant_map, acc_grant_map, grant_names)
+        kobj = keys_by_id.get(r.api_key_id) if r.api_key_id is not None else None
+        aobj = accs_by_id.get(r.pool_account_id) if r.pool_account_id is not None else None
+        if r.api_key_id is None:
+            key_label = "专属测试台" if r.endpoint == "/share/playground" else "管理员测试台"
+        else:
+            key_label = kobj.name if kobj else f"Key #{r.api_key_id}"
+        acc_label = (aobj.label or aobj.siwc_email or f"#{aobj.id}") if aobj else (f"#{r.pool_account_id}" if r.pool_account_id else "-")
+        out.append(
+            {
+                "id": r.id,
+                "api_key_id": r.api_key_id,
+                "api_key_name": key_label,
+                "pool_account_id": r.pool_account_id,
+                "pool_label": acc_label,
+                "grant_id": gid,
+                "grant_name": gname,
+                "scope": r_scope,
+                "endpoint": r.endpoint,
+                "requested_model": r.requested_model,
+                "upstream_model": r.upstream_model,
+                "service_tier": r.service_tier or "default",
+                "stream": bool(r.stream),
+                "status_code": r.status_code,
+                "error_code": r.error_code,
+                "error_message": r.error_message,
+                "failover_attempts": r.failover_attempts,
+                "latency_ms": r.latency_ms,
+                "ttft_ms": r.ttft_ms,
+                "tokens_per_sec": calc_tokens_per_sec(r.output_tokens, r.latency_ms, r.ttft_ms, stream=bool(r.stream)),
+                "input_tokens": r.input_tokens,
+                "cached_tokens": getattr(r, "cached_tokens", 0) or 0,
+                "output_tokens": r.output_tokens,
+                "est_cost_usd": round((getattr(r, "est_cost_usd_micros", 0) or 0) / 1_000_000.0, 5),
+                "created_at": dt_to_iso(r.created_at),
+            }
+        )
+    return out
 
 
 @router.get("/logs/export.csv")
@@ -1898,40 +1972,54 @@ def export_gateway_logs_csv(
     status_filter: str = Query(default=""),
     pool_account_id: int | None = Query(default=None),
     api_key_id: int | None = Query(default=None),
+    grant_id: int | None = Query(default=None),
+    scope: str = Query(default=""),
     model: str = Query(default=""),
     service_tier: str = Query(default=""),
     search: str = Query(default=""),
     db: Session = Depends(get_db),
 ):
-    rows = _query_filtered_logs(
+    rows, keys_by_id, accs_by_id, grant_names = _query_filtered_logs(
         db,
         status_filter=status_filter,
         pool_account_id=pool_account_id,
         api_key_id=api_key_id,
+        grant_id=grant_id,
+        scope=scope,
         model=model,
         service_tier=service_tier,
         search=search,
         limit=limit,
     )
-    key_names = {k.id: k.name for k in db.query(GatewayApiKey).all()}
-    acc_labels = {a.id: (a.label or a.siwc_email or f"#{a.id}") for a in db.query(SiwcPoolAccount).all()}
+    key_grant_map = {kid: getattr(k, "grant_id", None) for kid, k in keys_by_id.items()}
+    acc_grant_map = {aid: getattr(a, "assigned_grant_id", None) for aid, a in accs_by_id.items()}
 
     buf = io.StringIO()
     buf.write("\ufeff")
     w = csv.writer(buf)
     w.writerow([
-        "id", "created_at", "api_key", "pool_account", "endpoint", "requested_model",
+        "id", "created_at", "scope", "grant_name", "api_key", "pool_account", "endpoint", "requested_model",
         "upstream_model", "service_tier", "stream", "status_code", "failover_attempts",
         "ttft_ms", "latency_ms", "tokens_per_sec", "input_tokens", "cached_tokens", "output_tokens",
         "est_cost_usd", "error_code", "error_message",
     ])
     for r in rows:
+        _gid, gname, r_scope = _resolve_log_grant_meta(r, key_grant_map, acc_grant_map, grant_names)
+        kobj = keys_by_id.get(r.api_key_id) if r.api_key_id is not None else None
+        aobj = accs_by_id.get(r.pool_account_id) if r.pool_account_id is not None else None
+        if r.api_key_id is None:
+            key_label = "专属测试台" if r.endpoint == "/share/playground" else "管理员测试台"
+        else:
+            key_label = kobj.name if kobj else f"Key #{r.api_key_id}"
+        acc_label = (aobj.label or aobj.siwc_email or f"#{aobj.id}") if aobj else (f"#{r.pool_account_id}" if r.pool_account_id else "-")
         tps = calc_tokens_per_sec(r.output_tokens, r.latency_ms, r.ttft_ms, stream=bool(r.stream))
         w.writerow([
             r.id,
             dt_to_iso(r.created_at),
-            key_names.get(r.api_key_id, "测试台" if r.api_key_id is None else f"Key #{r.api_key_id}"),
-            acc_labels.get(r.pool_account_id, f"#{r.pool_account_id}" if r.pool_account_id else "-"),
+            r_scope,
+            gname or "公共池",
+            key_label,
+            acc_label,
             r.endpoint,
             r.requested_model or "",
             r.upstream_model or "",
