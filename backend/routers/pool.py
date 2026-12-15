@@ -38,6 +38,7 @@ from backend.services.gateway_service import (
     VALID_SERVICE_TIERS,
     aggregate_pool_models,
     build_account_log_stats_map,
+    calc_tokens_per_sec,
     chat_completions_to_responses_payload,
     compute_account_quota_estimation,
     compute_pool_health_report,
@@ -1880,6 +1881,7 @@ def list_gateway_logs(
             "failover_attempts": r.failover_attempts,
             "latency_ms": r.latency_ms,
             "ttft_ms": r.ttft_ms,
+            "tokens_per_sec": calc_tokens_per_sec(r.output_tokens, r.latency_ms, r.ttft_ms, stream=bool(r.stream)),
             "input_tokens": r.input_tokens,
             "cached_tokens": getattr(r, "cached_tokens", 0) or 0,
             "output_tokens": r.output_tokens,
@@ -1920,10 +1922,11 @@ def export_gateway_logs_csv(
     w.writerow([
         "id", "created_at", "api_key", "pool_account", "endpoint", "requested_model",
         "upstream_model", "service_tier", "stream", "status_code", "failover_attempts",
-        "ttft_ms", "latency_ms", "input_tokens", "cached_tokens", "output_tokens",
+        "ttft_ms", "latency_ms", "tokens_per_sec", "input_tokens", "cached_tokens", "output_tokens",
         "est_cost_usd", "error_code", "error_message",
     ])
     for r in rows:
+        tps = calc_tokens_per_sec(r.output_tokens, r.latency_ms, r.ttft_ms, stream=bool(r.stream))
         w.writerow([
             r.id,
             dt_to_iso(r.created_at),
@@ -1938,6 +1941,7 @@ def export_gateway_logs_csv(
             r.failover_attempts,
             r.ttft_ms or "",
             r.latency_ms,
+            tps if tps is not None else "",
             r.input_tokens,
             getattr(r, "cached_tokens", 0) or 0,
             r.output_tokens,

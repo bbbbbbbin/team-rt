@@ -611,8 +611,10 @@
               <div class="pool-form-grid" style="margin-top:12px">
                 <label class="field">
                   <span>测试模型</span>
-                  <input type="text" id="pgModelInput" list="pgModelList" placeholder="如 gpt-6.2-sol" />
-                  <datalist id="pgModelList"></datalist>
+                  <select id="pgModelSelect">
+                    <option value="">加载模型列表中...</option>
+                  </select>
+                  <input type="text" id="pgModelInput" class="pg-model-custom-input hidden" placeholder="输入自定义模型 ID，如 gpt-6.2-sol" />
                 </label>
                 <label class="field">
                   <span>推理档位</span>
@@ -745,7 +747,7 @@
                   <th>命中号池</th>
                   <th>接口 / 模型 / 档位</th>
                   <th>状态 / 重试</th>
-                  <th>TTFT / 总耗时</th>
+                  <th>耗时 / 流式速度</th>
                   <th>Token (in/cache/out)</th>
                   <th>折算$</th>
                   <th>备注</th>

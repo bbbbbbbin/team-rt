@@ -316,14 +316,8 @@
     ].filter(Boolean);
     $("shareLockedPills").innerHTML = pills.map((p) => `<span class="grant-policy-pill">${esc(p)}</span>`).join("");
 
-    // Playground model list, account selector & Fast lock state
-    const listedNonFast = models.filter((m) => m.visibility === "list" && !m.is_fast);
-    $("shPgModelList").innerHTML = models
-      .map((m) => `<option value="${esc(m.id)}">${esc(m.display_name || m.id)}</option>`)
-      .join("");
-    if (!$("shPgModelInput").value) {
-      $("shPgModelInput").value = (listedNonFast[0] && listedNonFast[0].id) || (models[0] && models[0].id) || "gpt-6.2-sol";
-    }
+    // Playground model <select>, account selector & Fast lock state
+    populateShareModelSelect(models);
     const accSel = $("shPgAccountSelect");
     const curAcc = accSel.value;
     accSel.innerHTML =
@@ -460,6 +454,77 @@
       .join("");
   }
 
+  function fmtDurationMs(ms) {
+    const n = Number(ms || 0);
+    if (n >= 1000) return `${(n / 1000).toFixed(2)}s`;
+    return `${n}ms`;
+  }
+
+  function renderShareLogTimingCell(l) {
+    const ttftPart = l.ttft_ms != null ? `TTFT ${fmtDurationMs(l.ttft_ms)} · ` : "";
+    const topLine = `<div>${ttftPart}总 ${fmtDurationMs(l.latency_ms)}</div>`;
+    const tps = l.tokens_per_sec;
+    let speedLine = "";
+    if (l.stream) {
+      if (tps != null && tps > 0) {
+        const cls = tps >= 60 ? "fast" : tps >= 25 ? "mid" : "slow";
+        speedLine = `<div class="log-speed-row"><span class="speed-pill ${cls}" title="流式生成速度（扣除首字延迟 TTFT 后）">⚡ ${tps} tok/s</span><span class="stream-tag">SSE</span></div>`;
+      } else {
+        speedLine = `<div class="log-speed-row"><span class="stream-tag">SSE</span><span class="muted" style="font-size:11px">-</span></div>`;
+      }
+    } else {
+      speedLine = `<div class="muted" style="font-size:11px">非流式${tps != null && tps > 0 ? ` · ${tps} tok/s` : ""}</div>`;
+    }
+    return `${topLine}${speedLine}`;
+  }
+
+  function getSelectedShareModel() {
+    const sel = $("shPgModelSelect");
+    if (!sel || sel.value === "__custom__") return ($("shPgModelInput").value || "").trim();
+    return (sel.value || "").trim();
+  }
+
+  function populateShareModelSelect(models) {
+    const sel = $("shPgModelSelect");
+    const inp = $("shPgModelInput");
+    if (!sel) return;
+    const prevVal = sel.value === "__custom__" ? "__custom__" : sel.value;
+    const std = models.filter((m) => m.visibility === "list" && !m.is_fast);
+    const fast = models.filter((m) => m.is_fast);
+    const other = models.filter((m) => m.visibility !== "list" && !m.is_fast);
+    const mkOpt = (m) => {
+      const label = m.display_name && m.display_name !== m.id ? `${m.id} (${m.display_name})` : m.id;
+      return `<option value="${esc(m.id)}">${esc(label)}</option>`;
+    };
+    const parts = [];
+    if (std.length) parts.push(`<optgroup label="标准模型 (${std.length})">${std.map(mkOpt).join("")}</optgroup>`);
+    if (fast.length) parts.push(`<optgroup label="⚡ Fast 加速模型 (${fast.length})">${fast.map(mkOpt).join("")}</optgroup>`);
+    if (other.length) parts.push(`<optgroup label="其他模型 (${other.length})">${other.map(mkOpt).join("")}</optgroup>`);
+    parts.push(`<option value="__custom__">✏ 自定义输入模型 ID...</option>`);
+    sel.innerHTML = parts.join("");
+
+    if (!models.length) {
+      sel.value = "__custom__";
+      inp.classList.remove("hidden");
+      return;
+    }
+    if (prevVal === "__custom__") {
+      sel.value = "__custom__";
+      inp.classList.remove("hidden");
+      return;
+    }
+    if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+      inp.classList.add("hidden");
+      return;
+    }
+    const defId = (std[0] && std[0].id) || (models[0] && models[0].id) || "";
+    if (defId) {
+      sel.value = defId;
+      inp.classList.add("hidden");
+    }
+  }
+
   function renderLogs() {
     $("shareTabLogsBadge").textContent = String(state.logs.length);
     const tbody = $("shareLogsTbody");
@@ -471,14 +536,13 @@
       .map((l) => {
         const ok = l.status_code >= 200 && l.status_code < 300;
         const fastBadge = l.service_tier === "priority" ? ` <span class="pool-badge pool-badge-fast">⚡Fast</span>` : "";
-        const ttftTxt = l.ttft_ms ? `${l.ttft_ms}ms / ` : "";
         return `<tr>
           <td class="mono" style="font-size:12px">${fmtTime(l.created_at)}</td>
           <td>${esc(l.api_key_name)}</td>
           <td>${esc(l.pool_label)}</td>
           <td class="mono" style="font-size:12px">${esc(l.endpoint)} · ${esc(l.requested_model || "-")}${fastBadge}</td>
           <td><span class="pool-badge ${ok ? "pool-badge-ready" : "pool-badge-failed"}">${l.status_code}</span></td>
-          <td class="mono">${ttftTxt}${l.latency_ms}ms</td>
+          <td class="mono log-timing-cell" style="font-size:12px">${renderShareLogTimingCell(l)}</td>
           <td class="mono" style="font-size:12px">${l.input_tokens} / <span class="text-cyan">${l.cached_tokens || 0}</span> / ${l.output_tokens}</td>
           <td class="mono" style="font-size:12px">${fmtUsd(l.est_cost_usd || 0, 4)}</td>
         </tr>`;
@@ -487,10 +551,10 @@
   }
 
   async function runSharePlayground() {
-    const model = $("shPgModelInput").value.trim();
+    const model = getSelectedShareModel();
     const prompt = $("shPgPromptInput").value.trim();
     if (!model || !prompt) {
-      toast("请填写模型与提示词", "err");
+      toast("请选择或输入模型与提示词", "err");
       return;
     }
     const bodyObj = {
@@ -544,6 +608,22 @@
       const decoder = new TextDecoder("utf-8");
       let buf = "";
       let curEvent = "message";
+      const streamT0 = performance.now();
+      let firstTokMs = null;
+      let streamChars = 0;
+      let lastSpeedUiTs = 0;
+      let metaPrefix = `模型 ${model}`;
+
+      const tickLiveSpeed = (force = false) => {
+        const nowTs = performance.now();
+        if (!force && nowTs - lastSpeedUiTs < 180) return;
+        lastSpeedUiTs = nowTs;
+        const elapsedSec = (nowTs - streamT0) / 1000;
+        const decodeSec = Math.max(0.1, (nowTs - streamT0 - (firstTokMs || 0)) / 1000);
+        const estTps = (streamChars / 3.5 / decodeSec).toFixed(1);
+        const ttftTxt = firstTokMs != null ? `TTFT ${fmtDurationMs(firstTokMs)} · ` : "";
+        $("shPgMetaLine").textContent = `${metaPrefix} | ${ttftTxt}${elapsedSec.toFixed(1)}s · 实时 ~${estTps} tok/s`;
+      };
 
       while (true) {
         const { done, value } = await reader.read();
@@ -572,21 +652,36 @@
           }
           if (curEvent === "meta") {
             const tierStr = ev.service_tier === "priority" ? "⚡Fast" : "Standard";
-            $("shPgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.model} (${tierStr}) | 流式输出中...`;
+            metaPrefix = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${ev.model} (${tierStr})`;
+            $("shPgMetaLine").textContent = `${metaPrefix} | 等待首字响应...`;
           } else if (curEvent === "delta") {
-            outBox.textContent += ev.text || "";
-            outBox.scrollTop = outBox.scrollHeight;
-            if (outBox.textContent.includes("</svg>") || outBox.textContent.includes("</html>")) {
-              updateShareSvgPreview(outBox.textContent);
+            const chunk = ev.text || "";
+            if (chunk) {
+              const isFirst = firstTokMs === null;
+              if (isFirst) firstTokMs = Math.round(performance.now() - streamT0);
+              streamChars += chunk.length;
+              outBox.textContent += chunk;
+              outBox.scrollTop = outBox.scrollHeight;
+              tickLiveSpeed(isFirst);
+              if (outBox.textContent.includes("</svg>") || outBox.textContent.includes("</html>")) {
+                updateShareSvgPreview(outBox.textContent);
+              }
             }
           } else if (curEvent === "reasoning") {
-            rDetails.classList.remove("hidden");
-            rBox.textContent += ev.text || "";
+            const chunk = ev.text || "";
+            if (chunk) {
+              const isFirst = firstTokMs === null;
+              if (isFirst) firstTokMs = Math.round(performance.now() - streamT0);
+              streamChars += chunk.length;
+              rDetails.classList.remove("hidden");
+              rBox.textContent += chunk;
+              tickLiveSpeed(isFirst);
+            }
           } else if (curEvent === "done") {
             const tierStr = ev.service_tier === "priority" ? "⚡Fast" : "Standard";
-            const ttftStr = ev.ttft_ms ? `TTFT ${ev.ttft_ms}ms · ` : "";
-            const tpsStr = ev.tokens_per_sec ? ` · ${ev.tokens_per_sec} tok/s` : "";
-            $("shPgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${tierStr} | ${ttftStr}${ev.latency_ms}ms${tpsStr} | ${ev.input_tokens}/${ev.output_tokens} tok`;
+            const ttftStr = ev.ttft_ms ? `TTFT ${fmtDurationMs(ev.ttft_ms)} · ` : "";
+            const tpsStr = ev.tokens_per_sec ? ` · ⚡ ${ev.tokens_per_sec} tok/s` : "";
+            $("shPgMetaLine").textContent = `命中: #${ev.pool_account_id} ${ev.pool_label} | ${tierStr} | ${ttftStr}总 ${fmtDurationMs(ev.latency_ms)}${tpsStr} | ${ev.input_tokens}/${ev.output_tokens} tok`;
             updateShareSvgPreview(outBox.textContent);
           } else if (curEvent === "error") {
             $("shPgMetaLine").textContent = `错误: [${ev.code}] ${ev.message}`;
@@ -854,13 +949,24 @@
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     });
 
+    $("shPgModelSelect").addEventListener("change", () => {
+      const val = $("shPgModelSelect").value;
+      const isCustom = val === "__custom__";
+      $("shPgModelInput").classList.toggle("hidden", !isCustom);
+      if (isCustom) {
+        $("shPgModelInput").focus();
+      } else if (!$("shPgFastCheck").disabled) {
+        $("shPgFastCheck").checked = val.endsWith("-fast");
+      }
+    });
+
     $("btnShPgHtmlDownload").addEventListener("click", () => {
       if (!state.pgLastHtml) return;
       const blob = new Blob([state.pgLastHtml], { type: "text/html;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `pelican-${($("shPgModelInput").value || "share").replace(/[^a-zA-Z0-9._-]/g, "_")}.html`;
+      a.download = `pelican-${(getSelectedShareModel() || "share").replace(/[^a-zA-Z0-9._-]/g, "_")}.html`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -873,7 +979,7 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `pelican-${($("shPgModelInput").value || "share").replace(/[^a-zA-Z0-9._-]/g, "_")}.svg`;
+      a.download = `pelican-${(getSelectedShareModel() || "share").replace(/[^a-zA-Z0-9._-]/g, "_")}.svg`;
       document.body.appendChild(a);
       a.click();
       a.remove();

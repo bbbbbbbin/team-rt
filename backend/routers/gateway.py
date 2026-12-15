@@ -463,6 +463,8 @@ async def gateway_chat_completions(
                     elif etype == "response.reasoning_summary_text.delta":
                         r_txt = str(ev.get("delta") or "")
                         if r_txt:
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - t0) * 1000)
                             d = {"reasoning_content": r_txt}
                             if not sent_role:
                                 d["role"] = "assistant"

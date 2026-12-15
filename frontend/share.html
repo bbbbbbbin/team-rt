@@ -177,8 +177,10 @@
             <div class="pool-form-grid" style="margin-top:12px">
               <label class="field">
                 <span>测试模型</span>
-                <input type="text" id="shPgModelInput" list="shPgModelList" placeholder="选择或输入允许的模型" />
-                <datalist id="shPgModelList"></datalist>
+                <select id="shPgModelSelect">
+                  <option value="">加载允许的模型中...</option>
+                </select>
+                <input type="text" id="shPgModelInput" class="pg-model-custom-input hidden" placeholder="输入允许的模型 ID" />
               </label>
               <label class="field">
                 <span>推理档位</span>
@@ -271,7 +273,7 @@
                 <th>命中专属号</th>
                 <th>接口 / 模型 / 档位</th>
                 <th>状态</th>
-                <th>TTFT / 延迟</th>
+                <th>耗时 / 流式速度</th>
                 <th>Token (in/cache/out)</th>
                 <th>折算$</th>
               </tr>

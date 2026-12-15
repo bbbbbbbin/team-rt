@@ -70,6 +70,25 @@ def parse_allowed_models(raw_json: str | None) -> list[str]:
     return []
 
 
+def calc_tokens_per_sec(
+    output_tokens: int,
+    latency_ms: int,
+    ttft_ms: int | None = None,
+    *,
+    stream: bool = True,
+) -> float | None:
+    """Compute output generation speed (tokens/sec). For streaming logs with valid TTFT, uses pure decode time."""
+    out_n = int(output_tokens or 0)
+    lat_n = int(latency_ms or 0)
+    if out_n <= 0 or lat_n <= 0:
+        return None
+    if stream and ttft_ms is not None and lat_n > int(ttft_ms):
+        gen_sec = max(0.05, (lat_n - int(ttft_ms)) / 1000.0)
+    else:
+        gen_sec = max(0.05, lat_n / 1000.0)
+    return round(out_n / gen_sec, 1)
+
+
 # ---------------------------------------------------------------------------
 # Unified Pool Policy (Soft Quota Guard, Circuit Breaker, USD Equivalence)
 # ---------------------------------------------------------------------------

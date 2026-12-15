@@ -1228,5 +1228,23 @@ def test_siwc_tool_search_and_unsupported_tools_sanitized():
     assert ant_p["tools"][1]["name"] == "Bash"
 
 
+def test_calc_tokens_per_sec_and_share_dom_ids():
+    # Pure decode speed (subtracting TTFT) for streaming logs
+    assert gateway_service.calc_tokens_per_sec(100, 2500, 500, stream=True) == 50.0
+    # Fallback to total latency for non-streaming or missing TTFT
+    assert gateway_service.calc_tokens_per_sec(100, 2000, None, stream=True) == 50.0
+    assert gateway_service.calc_tokens_per_sec(100, 2000, 500, stream=False) == 50.0
+    assert gateway_service.calc_tokens_per_sec(0, 1500, 200, stream=True) is None
+
+    # Verify share.js DOM IDs exist in share.html as well
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "frontend" / "share.html").read_text(encoding="utf-8")
+    js = (root / "frontend" / "share.js").read_text(encoding="utf-8")
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    js_ids = set(re.findall(r'\$\("([^"]+)"\)', js))
+    assert sorted(js_ids - html_ids) == []
+
+
+
 
 
