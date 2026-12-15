@@ -34,6 +34,19 @@ from backend.services.siwc_service import SiwcUpstreamError
 router = APIRouter(prefix="/v1", tags=["gateway"])
 
 
+def _infer_stream_error_status(err_code: str | None) -> int:
+    c = (err_code or "").lower()
+    if any(k in c for k in ("usage_limit", "rate_limit", "quota", "too_many_requests")):
+        return 429
+    if any(k in c for k in ("not_eligible", "ineligible", "forbidden", "entitlement")):
+        return 403
+    if any(k in c for k in ("unauthorized", "invalid_token", "token_revoked", "invalid_grant")):
+        return 401
+    if any(k in c for k in ("unsupported", "invalid_request", "bad_request", "context_length")):
+        return 400
+    return 502
+
+
 def _openai_error_response(status_code: int, message: str, code: str = "gateway_error", err_type: str = "api_error") -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
@@ -244,6 +257,7 @@ async def gateway_responses(
                                     err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
                                     err_code = str(err.get("code") or "stream_error")
                                     err_msg = str(err.get("message") or "")
+                                    status_code = _infer_stream_error_status(err_code)
                             except Exception:
                                 pass
                     yield f"{line}\n".encode("utf-8")
@@ -528,6 +542,7 @@ async def gateway_chat_completions(
                         err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
                         err_code = str(err.get("code") or "stream_error")
                         err_msg = str(err.get("message") or "Upstream error")
+                        status_code = _infer_stream_error_status(err_code)
                         yield f"data: {json.dumps({'error': {'message': err_msg, 'code': err_code}}, ensure_ascii=False)}\n\n".encode("utf-8")
                 yield b"data: [DONE]\n\n"
             except Exception as exc:
@@ -853,9 +868,9 @@ async def gateway_anthropic_messages(
                         yield _sse_ev("message_stop", {"type": "message_stop"})
                     elif etype in {"error", "response.failed"}:
                         err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
-                        status_code = 502
                         err_code = str(err.get("code") or "stream_error")
                         err_msg = str(err.get("message") or "Upstream error")
+                        status_code = _infer_stream_error_status(err_code)
                         yield _sse_ev("error", {"type": "error", "error": {"type": "api_error", "message": err_msg}})
             except Exception as exc:
                 status_code = 502

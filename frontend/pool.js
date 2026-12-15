@@ -849,7 +849,8 @@
         const sr = rec.requests > 0 && rec.success_rate != null ? rec.success_rate : a.success_rate_total;
         const lat = rec.avg_latency_ms || a.last_probe_latency_ms || 0;
         const ttft = rec.avg_ttft_ms ? `/${rec.avg_ttft_ms}` : "";
-        const canReauth = a.account_id && (a.status === "reauth_required" || a.status === "ineligible");
+        const mainExpired = Boolean(a.account_id && a.linked_auth_status === "expired");
+        const needsSiwcReauth = Boolean(a.account_id && (a.status === "reauth_required" || a.status === "ineligible"));
         const fastOn = Boolean(a.allow_fast_mode);
         const shareBadge = a.assigned_grant_id
           ? `<span class="pool-badge pool-badge-purple" title="已专属分配（不参与公共池路由）">👤 ${esc(a.assigned_grant_name || `分发#${a.assigned_grant_id}`)}</span>`
@@ -863,8 +864,18 @@
             </div>`
           : "";
         const coolHtml = a.cooldown_until ? `<div class="acc-card-cool mono">⏳ 冷却至 ${fmtTime(a.cooldown_until)} (${fmtCountdown(a.cooldown_until)})</div>` : "";
+        const mainWarnHtml = mainExpired
+          ? `<div class="acc-card-warn-strip">⚠ 关联主号 #${a.account_id} 网页会话已吊销，无法拉取 5h/7d 额度（点下方「🔑 重登主号」修复）</div>`
+          : "";
         const errHtml = a.last_error
           ? `<div class="acc-card-alert" title="${esc(a.last_error)}">${esc(a.last_error_code ? `[${a.last_error_code}] ` : "")}${esc(a.last_error.slice(0, 96))}</div>`
+          : "";
+        const urgentBtnHtml = needsSiwcReauth
+          ? `<button type="button" class="acc-act-btn warn" data-acc-act="reauth" data-id="${a.id}" title="重新执行 SIWC 授权入池">🔑 重授权</button>`
+          : mainExpired
+          ? `<button type="button" class="acc-act-btn warn" data-acc-act="relogin_main" data-id="${a.id}" title="重新登录主号 #${a.account_id} 恢复 5h/7d 额度同步">🔑 重登主号</button>`
+          : a.status === "cooling"
+          ? `<button type="button" class="acc-act-btn" data-acc-act="reset" data-id="${a.id}" title="手动清除冷却并恢复就绪">♻ 清冷却</button>`
           : "";
 
         return `<article class="acc-card status-${esc(a.status)} ${checked ? "selected" : ""}">
@@ -914,21 +925,30 @@
             </div>
           </div>
 
-          ${ipHtml}${coolHtml}${errHtml}
+          ${ipHtml}${coolHtml}${mainWarnHtml}${errHtml}
 
           <div class="acc-card-footer">
             <div class="acc-btn-group">
               <button type="button" class="acc-act-btn primary" data-acc-act="probe" data-id="${a.id}">🩺 探活</button>
               ${a.account_id ? `<button type="button" class="acc-act-btn cyan" data-acc-act="quota" data-id="${a.id}">📊 额度</button>` : ""}
-              <button type="button" class="acc-act-btn" data-acc-act="check_ip" data-id="${a.id}" title="实测此账号当前出口代理 IP">🌐 查IP</button>
-              ${a.account_id ? `<button type="button" class="acc-act-btn" data-acc-act="rotate_ip" data-id="${a.id}" title="递增 711 Session Nonce 立即切换出口 IP">🔀 换IP</button>` : ""}
-              <button type="button" class="acc-act-btn" data-acc-act="refresh" data-id="${a.id}">🔄 刷AT</button>
-              ${canReauth ? `<button type="button" class="acc-act-btn primary" data-acc-act="reauth" data-id="${a.id}">🔑 重登</button>` : ""}
-              ${a.status === "cooling" || a.status === "ineligible" ? `<button type="button" class="acc-act-btn" data-acc-act="reset" data-id="${a.id}">♻ 清状态</button>` : ""}
+              ${urgentBtnHtml}
             </div>
             <div class="acc-btn-group">
               <button type="button" class="acc-act-btn" data-acc-act="edit" data-id="${a.id}">⚙ 配置</button>
-              <button type="button" class="acc-act-btn danger" data-acc-act="delete" data-id="${a.id}">🗑</button>
+              <div class="acc-more-wrap">
+                <button type="button" class="acc-act-btn" data-acc-more-toggle="${a.id}" title="更多维护操作">⋯</button>
+                <div class="acc-more-menu hidden" data-acc-more-menu="${a.id}">
+                  <button type="button" class="acc-more-item" data-acc-act="check_ip" data-id="${a.id}">🌐 查出口 IP</button>
+                  ${a.account_id ? `<button type="button" class="acc-more-item" data-acc-act="rotate_ip" data-id="${a.id}">🔀 切换 711 IP</button>` : ""}
+                  <button type="button" class="acc-more-item" data-acc-act="refresh" data-id="${a.id}">🔄 刷新 SIWC AT</button>
+                  <button type="button" class="acc-more-item" data-acc-act="reset" data-id="${a.id}">♻ 清除冷却 / 状态</button>
+                  ${a.account_id ? `<div class="acc-more-sep"></div>` : ""}
+                  ${a.account_id ? `<button type="button" class="acc-more-item" data-acc-act="relogin_main" data-id="${a.id}">🔑 重登主号 (刷网页AT)</button>` : ""}
+                  ${a.account_id ? `<button type="button" class="acc-more-item" data-acc-act="reauth" data-id="${a.id}">🔐 重授权 SIWC</button>` : ""}
+                  <div class="acc-more-sep"></div>
+                  <button type="button" class="acc-more-item danger" data-acc-act="delete" data-id="${a.id}">🗑 吊销并移除</button>
+                </div>
+              </div>
             </div>
           </div>
         </article>`;
@@ -2094,9 +2114,25 @@
     await Promise.all([loadOverview(), loadAccounts()]);
   }
 
+  function closeAllAccMoreMenus() {
+    document.querySelectorAll(".acc-more-menu:not(.hidden)").forEach((m) => m.classList.add("hidden"));
+  }
+
   async function handleAccountActionClick(ev) {
+    const moreBtn = ev.target.closest("button[data-acc-more-toggle]");
+    if (moreBtn) {
+      ev.stopPropagation();
+      const targetId = moreBtn.dataset.accMoreToggle;
+      const menu = document.querySelector(`.acc-more-menu[data-acc-more-menu="${targetId}"]`);
+      const wasOpen = menu && !menu.classList.contains("hidden");
+      closeAllAccMoreMenus();
+      if (menu && !wasOpen) menu.classList.remove("hidden");
+      return;
+    }
+
     const btn = ev.target.closest("button[data-acc-act]");
     if (!btn) return;
+    closeAllAccMoreMenus();
     const act = btn.dataset.accAct;
     const id = Number(btn.dataset.id);
     if (act === "edit") {
@@ -2134,6 +2170,20 @@
         toast(e.message, "err");
       } finally {
         btn.disabled = false;
+      }
+      return;
+    }
+    if (act === "relogin_main") {
+      const acc = state.accounts.find((x) => x.id === id);
+      if (!acc || !acc.account_id) return;
+      try {
+        await api("/api/login-tasks", {
+          method: "POST",
+          body: JSON.stringify({ account_ids: [acc.account_id], mode: "session_only", force_relogin: true }),
+        });
+        toast(`主号 #${acc.account_id} 已加入网页重登队列（可前往主控台或 noVNC 查看进度）`);
+      } catch (e) {
+        toast(e.message, "err");
       }
       return;
     }
@@ -3282,6 +3332,9 @@
     document.addEventListener("click", (ev) => {
       if (!$("pgModelMenu").classList.contains("hidden") && !$("pgModelPicker").contains(ev.target)) {
         closePgModelPicker();
+      }
+      if (!ev.target.closest(".acc-more-wrap")) {
+        closeAllAccMoreMenus();
       }
     });
 

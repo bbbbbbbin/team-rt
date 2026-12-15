@@ -1385,6 +1385,18 @@ def _record_success_and_log(
     finally:
         db.close()
 
+    # Apply cooldown / reauth / ineligible transitions when an inline SSE stream fails mid-stream
+    if pool_account_id is not None and status_code >= 400 and error_code:
+        try:
+            inferred_exc = classify_siwc_error(
+                status_code,
+                json.dumps({"error": {"code": error_code, "message": error_message or ""}}),
+            )
+            if inferred_exc.category in {"rate_limit", "reauth", "ineligible"}:
+                _apply_account_failure(pool_account_id, inferred_exc)
+        except Exception:
+            pass
+
 
 class OpenedGatewayStream:
     """Holds an active upstream SIWC SSE stream + metadata + guaranteed cleanup of inflight & proxy relay."""

@@ -317,6 +317,7 @@ def _serialize_pool_account(
     pool_avg_pct_per_req: float = 0.0,
     policy: dict[str, Any] | None = None,
     grant_names: dict[int, str] | None = None,
+    linked_auth_map: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     models = parse_cached_models(acc)
     listed_models = [m["slug"] for m in models if m.get("visibility") == "list"]
@@ -340,6 +341,7 @@ def _serialize_pool_account(
     return {
         "id": acc.id,
         "account_id": acc.account_id,
+        "linked_auth_status": (linked_auth_map or {}).get(acc.account_id) if acc.account_id else None,
         "assigned_grant_id": gid,
         "assigned_grant_name": (grant_names or {}).get(gid) if gid is not None else None,
         "label": acc.label,
@@ -607,6 +609,15 @@ def list_pool_accounts(
 
     policy = get_pool_policy(db)
     grant_names = {g.id: g.name for g in db.query(SiwcShareGrant.id, SiwcShareGrant.name).all()}
+    linked_ids = [r.account_id for r in rows if r.account_id is not None]
+    linked_auth_map = (
+        {
+            a.id: str(a.auth_status or "")
+            for a in db.query(Account.id, Account.auth_status).filter(Account.id.in_(linked_ids)).all()
+        }
+        if linked_ids
+        else {}
+    )
     stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db, policy=policy)
     serialized = [
         _serialize_pool_account(
@@ -615,6 +626,7 @@ def list_pool_accounts(
             pool_avg_pct_per_req=pool_avg_pct_per_req,
             policy=policy,
             grant_names=grant_names,
+            linked_auth_map=linked_auth_map,
         )
         for r in rows
     ]
