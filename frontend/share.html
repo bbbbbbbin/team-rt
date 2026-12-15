@@ -229,14 +229,16 @@
 
             <div id="shPgSvgWrap" class="pg-svg-card hidden">
               <div class="pg-svg-head">
-                <strong>🦩 SVG 实时渲染画布（鹈鹕骑车检验）</strong>
+                <strong id="shPgSvgTitle">🦩 SVG / HTML 实时渲染预览</strong>
                 <div class="pool-split-row">
                   <button type="button" class="btn btn-xs btn-ghost" id="btnShPgSvgBg">🌓 切底色</button>
-                  <button type="button" class="btn btn-xs btn-secondary" id="btnShPgSvgDownload">⬇ 下载 SVG</button>
+                  <button type="button" class="btn btn-xs btn-ghost" id="btnShPgHtmlOpen">↗ 新窗预览</button>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btnShPgHtmlDownload">⬇ HTML</button>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btnShPgSvgDownload">⬇ SVG</button>
                 </div>
               </div>
               <div id="shPgSvgCanvas" class="pg-svg-canvas light">
-                <img id="shPgSvgImg" alt="SVG Preview" class="pg-svg-img" />
+                <iframe id="shPgSvgFrame" title="SVG / HTML Live Preview" class="pg-svg-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
               </div>
             </div>
 

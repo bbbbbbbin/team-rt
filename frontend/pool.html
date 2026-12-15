@@ -679,17 +679,19 @@
                 <button type="button" class="btn btn-xs btn-ghost" id="btnPgCopyOutput">复制输出</button>
               </div>
 
-              <!-- Live SVG Preview Canvas (shown automatically when <svg>...</svg> detected) -->
+              <!-- Live SVG / HTML Preview Canvas (renders both <svg> and full HTML cleanly inside isolated iframe) -->
               <div id="pgSvgPreviewWrap" class="pg-svg-card hidden">
                 <div class="pg-svg-head">
-                  <strong>🦩 SVG 实时渲染画布（鹈鹕骑车检验）</strong>
+                  <strong id="pgSvgTitle">🦩 SVG / HTML 实时渲染预览</strong>
                   <div class="pool-split-row">
                     <button type="button" class="btn btn-xs btn-ghost" id="btnPgSvgBgToggle">🌓 切底色</button>
-                    <button type="button" class="btn btn-xs btn-secondary" id="btnPgSvgDownload">⬇ 下载 SVG</button>
+                    <button type="button" class="btn btn-xs btn-ghost" id="btnPgHtmlOpen">↗ 新窗预览</button>
+                    <button type="button" class="btn btn-xs btn-secondary" id="btnPgHtmlDownload">⬇ HTML</button>
+                    <button type="button" class="btn btn-xs btn-secondary" id="btnPgSvgDownload">⬇ SVG</button>
                   </div>
                 </div>
                 <div id="pgSvgCanvas" class="pg-svg-canvas light">
-                  <img id="pgSvgPreviewImg" alt="SVG Preview" class="pg-svg-img" />
+                  <iframe id="pgSvgPreviewFrame" title="SVG / HTML Live Preview" class="pg-svg-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
                 </div>
               </div>
 

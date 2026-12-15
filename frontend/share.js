@@ -6,11 +6,12 @@
     logs: [],
     pgAbortController: null,
     pgLastSvg: "",
-    pgSvgBlobUrl: null,
+    pgLastHtml: "",
+    pgLastRenderKey: "",
   };
 
   const PELICAN_PROMPT =
-    'Generate an SVG of a pelican riding a bicycle. Output only clean, complete, valid <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600">...</svg> markup with rich detail, proper proportions, and vibrant colors.';
+    'Generate an SVG of a pelican riding a bicycle. Output clean, complete, valid <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600">...</svg> markup (or a self-contained HTML page containing the SVG) with rich detail, proper proportions, and vibrant colors.';
 
   function esc(val) {
     return String(val ?? "")
@@ -160,33 +161,53 @@
     </div>`;
   }
 
-  function extractSvgMarkup(text) {
+  function extractPreviewBundle(text) {
     const raw = String(text || "");
-    const m = raw.match(/<svg[\s\S]*?<\/svg>/i);
-    if (!m) return "";
-    let svg = m[0];
-    if (!/xmlns\s*=/i.test(svg)) {
+    const svgMatch = raw.match(/<svg[\s\S]*?<\/svg>/i);
+    let svg = svgMatch ? svgMatch[0] : "";
+    if (svg && !/xmlns\s*=/i.test(svg)) {
       svg = svg.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
     }
-    return svg;
+    let htmlDoc = "";
+    const htmlDocMatch = raw.match(/(?:<!doctype\s+html[^>]*>\s*)?<html[\s\S]*?<\/html>/i);
+    if (htmlDocMatch) {
+      htmlDoc = htmlDocMatch[0];
+    } else {
+      const fencedHtml = raw.match(/```html\s*([\s\S]*?)```/i);
+      if (fencedHtml && fencedHtml[1] && /<(?:svg|canvas|div|body|style|html)/i.test(fencedHtml[1])) {
+        const inner = fencedHtml[1].trim();
+        htmlDoc = /<html[\s>]/i.test(inner)
+          ? inner
+          : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;}svg{max-width:100%;max-height:100%;height:auto;}</style></head><body>${inner}</body></html>`;
+      }
+    }
+    if (!htmlDoc && svg) {
+      htmlDoc = `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;background:transparent;}svg{max-width:100%;max-height:100%;width:auto;height:auto;display:block;}</style></head><body>${svg}</body></html>`;
+    }
+    return { svg, htmlDoc, kind: htmlDocMatch ? "HTML" : svg ? "SVG" : htmlDoc ? "HTML" : "" };
   }
 
   function updateShareSvgPreview(text) {
     const wrap = $("shPgSvgWrap");
-    const img = $("shPgSvgImg");
-    if (!wrap || !img) return;
-    const svg = extractSvgMarkup(text);
-    if (!svg) {
+    const frame = $("shPgSvgFrame");
+    if (!wrap || !frame) return;
+    const bundle = extractPreviewBundle(text);
+    if (!bundle.htmlDoc) {
       wrap.classList.add("hidden");
       state.pgLastSvg = "";
+      state.pgLastHtml = "";
+      state.pgLastRenderKey = "";
+      frame.srcdoc = "";
       return;
     }
-    if (svg === state.pgLastSvg) return;
-    state.pgLastSvg = svg;
-    if (state.pgSvgBlobUrl) URL.revokeObjectURL(state.pgSvgBlobUrl);
-    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
-    state.pgSvgBlobUrl = URL.createObjectURL(blob);
-    img.src = state.pgSvgBlobUrl;
+    const key = `${bundle.kind}:${bundle.htmlDoc.length}:${bundle.htmlDoc.slice(-64)}`;
+    if (key === state.pgLastRenderKey) return;
+    state.pgLastRenderKey = key;
+    state.pgLastSvg = bundle.svg;
+    state.pgLastHtml = bundle.htmlDoc;
+    $("shPgSvgTitle").textContent = `🦩 ${bundle.kind || "SVG / HTML"} 实时渲染预览`;
+    $("btnShPgSvgDownload").classList.toggle("hidden", !bundle.svg);
+    frame.srcdoc = bundle.htmlDoc;
     wrap.classList.remove("hidden");
   }
 
@@ -555,7 +576,7 @@
           } else if (curEvent === "delta") {
             outBox.textContent += ev.text || "";
             outBox.scrollTop = outBox.scrollHeight;
-            if (outBox.textContent.includes("</svg>")) {
+            if (outBox.textContent.includes("</svg>") || outBox.textContent.includes("</html>")) {
               updateShareSvgPreview(outBox.textContent);
             }
           } else if (curEvent === "reasoning") {
@@ -646,7 +667,9 @@
 
     $("btnShareJumpPelican").addEventListener("click", () => {
       switchShareTab("playground");
-      $("btnShPgPelican").click();
+      $("shPgSystemInput").value = "You are an expert SVG & HTML illustrator. Return clean, complete, valid standalone SVG or HTML code.";
+      $("shPgPromptInput").value = PELICAN_PROMPT;
+      toast("已切换到测试台并填入鹈鹕测试提示词，确认模型后点击「▶ 发送测试请求」");
     });
 
     $("shareLoginForm").addEventListener("submit", async (ev) => {
@@ -786,23 +809,23 @@
       }
     });
 
-    // Personal Playground & Pelican SVG Benchmark
+    // Personal Playground & Pelican SVG / HTML Benchmark (manual trigger — never auto-sends!)
     $("btnShPgPelican").addEventListener("click", () => {
-      $("shPgSystemInput").value = "You are an expert SVG illustrator. Return clean, complete, valid standalone SVG code.";
+      $("shPgSystemInput").value = "You are an expert SVG & HTML illustrator. Return clean, complete, valid standalone SVG or HTML code.";
       $("shPgPromptInput").value = PELICAN_PROMPT;
-      runSharePlayground();
+      toast("已填入「🦩 鹈鹕骑车测试」提示词，确认模型后点击「▶ 发送测试请求」");
     });
 
     $("btnShPgPing").addEventListener("click", () => {
       $("shPgSystemInput").value = "";
       $("shPgPromptInput").value = "Reply with OK and briefly state your model capabilities in one sentence.";
-      runSharePlayground();
+      toast("已填入快速连通提示词，点击「▶ 发送测试请求」运行");
     });
 
     $("btnShPgCode").addEventListener("click", () => {
       $("shPgSystemInput").value = "";
       $("shPgPromptInput").value = "Write a concise Python LRU cache implementation using OrderedDict with O(1) get and put.";
-      runSharePlayground();
+      toast("已填入代码推理提示词，点击「▶ 发送测试请求」运行");
     });
 
     $("btnShPgRun").addEventListener("click", () => runSharePlayground());
@@ -821,6 +844,27 @@
       if (!c) return;
       c.classList.toggle("dark");
       c.classList.toggle("light");
+    });
+
+    $("btnShPgHtmlOpen").addEventListener("click", () => {
+      if (!state.pgLastHtml) return;
+      const blob = new Blob([state.pgLastHtml], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    });
+
+    $("btnShPgHtmlDownload").addEventListener("click", () => {
+      if (!state.pgLastHtml) return;
+      const blob = new Blob([state.pgLastHtml], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `pelican-${($("shPgModelInput").value || "share").replace(/[^a-zA-Z0-9._-]/g, "_")}.html`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     });
 
     $("btnShPgSvgDownload").addEventListener("click", () => {
