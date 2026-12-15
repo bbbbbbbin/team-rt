@@ -265,6 +265,7 @@
             </div>
           </div>
           <div class="pool-batch-right">
+            <button type="button" class="btn btn-xs btn-primary" id="btnBatchAssignGrant">🎁 分配给个人</button>
             <button type="button" class="btn btn-xs btn-secondary" id="btnBatchEnableFast">⚡ 开Fast</button>
             <button type="button" class="btn btn-xs btn-ghost" id="btnBatchDisableFast">关Fast</button>
             <button type="button" class="btn btn-xs btn-secondary" id="btnBatchProxyWarp">☁ 切WARP</button>
@@ -310,121 +311,41 @@
       <section id="tab-grants" class="pool-panel">
         <div id="newGrantBanner" class="pool-secret-banner hidden">
           <div style="min-width:0;flex:1">
-            <strong>专属分发链接已生成（令牌仅展示本次，请发给接收人）：</strong>
+            <strong>🎁 专属分发链接已生成（令牌仅展示本次，请立即复制发送给接收人）：</strong>
             <code id="newGrantShareUrl" class="mono"></code>
             <span class="muted mono" style="margin-left:8px;font-size:12px" id="newGrantRawToken"></span>
           </div>
           <div class="pool-split-row" style="flex-shrink:0">
-            <button type="button" class="btn btn-sm btn-primary" id="btnCopyGrantLink">复制分发链接</button>
-            <button type="button" class="btn btn-sm btn-secondary" id="btnCopyGrantToken">仅复制令牌</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnCopyGrantLink">复制链接</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnCopyGrantToken">复制令牌</button>
             <a id="btnOpenGrantLink" href="/share" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">打开门户 ↗</a>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnDismissGrantBanner" title="关闭提示">✕</button>
           </div>
         </div>
 
-        <div class="pool-two-col pool-two-col-grants">
-          <!-- Left: Create Share Grant -->
-          <div class="pool-card">
-            <div class="pool-card-head">
-              <div>
-                <h3>新建专属分发令牌（独立分配账号 · 与公共池严格隔离）</h3>
-                <p class="muted">勾选分配给个人的账号会立即移出公共号池；接收人打开 <code>/share</code> 输入令牌即可查看专属账号额度并自助生成自己的 API Key，其余路由与限流参数均由管理员锁死。</p>
-              </div>
+        <!-- Compact Full-Width Toolbar -->
+        <div class="grants-topbar">
+          <div class="grants-topbar-left">
+            <input type="text" id="grantSearchInput" class="pool-input pool-search-wide" placeholder="搜索接收人名称 / 备注 / 已分配账号..." />
+            <div class="grants-stat-chips mono" id="grantsSummaryStats">
+              <span class="grants-stat-chip">分发 <strong>0</strong></span>
+              <span class="grants-stat-chip chip-purple">专属号 <strong>0</strong></span>
+              <span class="grants-stat-chip chip-emerald">可分配公共号 <strong>0</strong></span>
             </div>
-            <form id="createGrantForm" class="pool-form-stack">
-              <div class="pool-form-grid">
-                <label class="field">
-                  <span>接收人 / 分发名称</span>
-                  <input type="text" id="grantNameInput" placeholder="例如：张三 · 专属主力池" required />
-                </label>
-                <label class="field">
-                  <span>最多允许自建 API Key 数</span>
-                  <input type="number" id="grantMaxKeysInput" value="3" min="1" max="20" />
-                </label>
-                <label class="field">
-                  <span>令牌到期时间（留空=永不过期）</span>
-                  <input type="datetime-local" id="grantExpiresInput" />
-                </label>
-                <label class="field">
-                  <span>备注（对接收人可见）</span>
-                  <input type="text" id="grantNotesInput" placeholder="例如：仅供编程助手使用" />
-                </label>
-              </div>
-
-              <div class="field">
-                <span>选择专属分配的号池账号（勾选后移出公共号池）</span>
-                <div id="grantAccountsChecklist" class="grant-acc-checklist">
-                  <div class="muted" style="font-size:12px">加载号池账号中...</div>
-                </div>
-              </div>
-
-              <div class="grant-locked-box">
-                <div class="grant-locked-title">🔒 管理员锁定策略（个人端只读，不可修改）</div>
-                <div class="pool-form-grid">
-                  <label class="field">
-                    <span>锁定调度策略</span>
-                    <select id="grantStrategySelect">
-                      <option value="quota_aware">额度优先均衡 (quota_aware)</option>
-                      <option value="soonest_reset">先重置先消耗 (soonest_reset)</option>
-                      <option value="least_inflight">最小并发加权 (least_inflight)</option>
-                      <option value="round_robin">轮询 (round_robin)</option>
-                      <option value="priority">优先级优先 (priority)</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>锁定 Fast 通道档位</span>
-                    <select id="grantServiceTierSelect">
-                      <option value="auto">跟随请求 / -fast 后缀 (auto)</option>
-                      <option value="priority">⚡ 强制 Fast (priority)</option>
-                      <option value="default">仅标准速度 (default · 禁Fast)</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>锁定 RPM / TPM (0=不限)</span>
-                    <div class="pool-split-row">
-                      <input type="number" id="grantRpmInput" value="0" min="0" max="10000" placeholder="RPM" title="每分钟请求数上限" />
-                      <input type="number" id="grantTpmInput" value="0" min="0" max="100000000" placeholder="TPM" title="每分钟 Token 上限" />
-                    </div>
-                  </label>
-                  <label class="field">
-                    <span>锁定日 Token / 总 Token 上限 (0=不限)</span>
-                    <div class="pool-split-row">
-                      <input type="number" id="grantDailyTokInput" value="0" min="0" max="1000000000" placeholder="日上限" title="单日 Token 上限" />
-                      <input type="number" id="grantTotalTokInput" value="0" min="0" max="2000000000" placeholder="总上限" title="累计总 Token 上限" />
-                    </div>
-                  </label>
-                </div>
-                <label class="field" style="margin-top:8px">
-                  <span>锁定模型白名单（逗号分隔，留空=全部可用模型）</span>
-                  <input type="text" id="grantAllowedModelsInput" class="mono" placeholder="例如：gpt-6.2-sol, gpt-6.2-sol-fast" />
-                </label>
-                <div class="pool-split-row" style="margin-top:8px;flex-wrap:wrap;gap:14px">
-                  <label class="pool-checkbox-row" style="margin:0">
-                    <input type="checkbox" id="grantExposeFastCheck" checked />
-                    <span>允许暴露 *-fast 虚拟模型</span>
-                  </label>
-                  <label class="pool-checkbox-row" style="margin:0">
-                    <input type="checkbox" id="grantUseProxyCheck" checked />
-                    <span>强制账号代理隔离</span>
-                  </label>
-                </div>
-              </div>
-
-              <button type="submit" class="btn btn-primary">+ 创建专属分发令牌</button>
-            </form>
           </div>
+          <div class="grants-topbar-right">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnRefreshGrants">↻ 刷新</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnOpenCreateGrant">+ 新建专属分发</button>
+          </div>
+        </div>
 
-          <!-- Right: Existing Share Grants List -->
-          <div class="pool-card">
-            <div class="pool-card-head">
-              <div>
-                <h3>已创建的专属分发列表</h3>
-                <p class="muted">可随时增减分配账号、调整锁定限流、重置分发令牌，或删除分发（账号自动回归公共号池）。</p>
-              </div>
-              <button type="button" class="btn btn-xs btn-secondary" id="btnRefreshGrants">↻ 刷新</button>
-            </div>
-            <div id="grantsListHost" class="grants-cards-list">
-              <div class="pool-empty">暂无专属分发记录</div>
-            </div>
+        <!-- Full-Width Dedicated Share Grants Grid -->
+        <div id="grantsListHost" class="grants-cards-grid">
+          <div class="grants-empty-hero">
+            <div class="grants-empty-icon">🎁</div>
+            <h3>暂未创建专属分发</h3>
+            <p class="muted">将指定号池账号独立分配给个人并移出公共池；接收人凭链接访问 <code>/share</code> 查看额度并自建 API Key，其余路由与限流由管理员锁死。</p>
+            <button type="button" class="btn btn-primary" data-open-create-grant="1">+ 创建首个专属分发</button>
           </div>
         </div>
       </section>
@@ -1198,95 +1119,133 @@
     </div>
   </div>
 
-  <!-- Edit Dedicated Share Grant Modal -->
-  <div id="editGrantModal" class="pool-modal-overlay hidden">
-    <div class="pool-modal-card pool-modal-wide" style="max-height:90vh;overflow-y:auto">
+  <!-- Unified Create / Edit Dedicated Share Grant Modal -->
+  <div id="grantEditorModal" class="pool-modal-overlay hidden">
+    <div class="pool-modal-card pool-modal-wide grant-editor-modal">
       <div class="pool-modal-head">
-        <h3 id="editGrantModalTitle">编辑专属分发</h3>
-        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseEditGrantModal">✕</button>
+        <div>
+          <h3 id="grantEditorTitle">新建专属分发</h3>
+          <p class="muted" style="margin:3px 0 0;font-size:12px">选中的号池账号将立即与公共号池隔离，仅服务于该接收人自建的个人 API Key。</p>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" id="btnCloseGrantEditor">✕</button>
       </div>
-      <form id="editGrantForm" class="pool-form-stack">
-        <input type="hidden" id="editGrantId" />
-        <div class="pool-form-grid">
+      <form id="grantEditorForm" class="pool-form-stack">
+        <input type="hidden" id="grantEditorId" value="" />
+
+        <div class="grant-basic-grid">
           <label class="field">
-            <span>接收人 / 分发名称</span>
-            <input type="text" id="editGrantName" required />
+            <span>接收人 / 分发名称 *</span>
+            <input type="text" id="geNameInput" placeholder="例如：张三 · 编程主力" required />
           </label>
           <label class="field">
-            <span>最多 API Key 数</span>
-            <input type="number" id="editGrantMaxKeys" min="1" max="20" />
+            <span>最多自建 API Key</span>
+            <input type="number" id="geMaxKeysInput" value="3" min="1" max="20" />
           </label>
           <label class="field">
-            <span>到期时间（留空永不过期）</span>
-            <input type="datetime-local" id="editGrantExpires" />
-          </label>
-          <label class="field">
-            <span>备注</span>
-            <input type="text" id="editGrantNotes" />
+            <span>备注（接收人可见，可选）</span>
+            <input type="text" id="geNotesInput" placeholder="例如：仅供日常编码使用" />
           </label>
         </div>
-        <label class="pool-checkbox-row">
-          <input type="checkbox" id="editGrantEnabled" />
-          <span>启用此专属分发令牌（停用后该用户门户与自建 Key 均不可访问）</span>
-        </label>
-        <div class="field">
-          <span>调配专属账号（取消勾选将自动释放回公共号池）</span>
-          <div id="editGrantAccountsChecklist" class="grant-acc-checklist"></div>
-        </div>
-        <div class="grant-locked-box">
-          <div class="grant-locked-title">🔒 管理员锁定策略（修改后会立即同步至该用户全部已有 API Key）</div>
-          <div class="pool-form-grid">
-            <label class="field">
-              <span>锁定调度策略</span>
-              <select id="editGrantStrategy">
-                <option value="quota_aware">额度优先均衡 (quota_aware)</option>
-                <option value="soonest_reset">先重置先消耗 (soonest_reset)</option>
-                <option value="least_inflight">最小并发加权 (least_inflight)</option>
-                <option value="round_robin">轮询 (round_robin)</option>
-                <option value="priority">优先级优先 (priority)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>锁定 Fast 档位</span>
-              <select id="editGrantServiceTier">
-                <option value="auto">跟随请求 / -fast (auto)</option>
-                <option value="priority">⚡ 强制 Fast (priority)</option>
-                <option value="default">仅标准速度 (default)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>锁定 RPM / TPM</span>
-              <div class="pool-split-row">
-                <input type="number" id="editGrantRpm" min="0" max="10000" />
-                <input type="number" id="editGrantTpm" min="0" max="100000000" />
-              </div>
-            </label>
-            <label class="field">
-              <span>锁定日 Token / 总 Token</span>
-              <div class="pool-split-row">
-                <input type="number" id="editGrantDailyTok" min="0" max="1000000000" />
-                <input type="number" id="editGrantTotalTok" min="0" max="2000000000" />
-              </div>
-            </label>
+
+        <div class="grant-expiry-row">
+          <label class="field" style="flex:1;min-width:210px">
+            <span>有效期（留空 = 永不过期）</span>
+            <input type="datetime-local" id="geExpiresInput" />
+          </label>
+          <div class="grant-expiry-presets" id="geExpiryPresets">
+            <button type="button" class="preset-chip" data-exp-days="0">永不过期</button>
+            <button type="button" class="preset-chip" data-exp-days="7">+7 天</button>
+            <button type="button" class="preset-chip" data-exp-days="30">+30 天</button>
+            <button type="button" class="preset-chip" data-exp-days="90">+90 天</button>
           </div>
-          <label class="field" style="margin-top:8px">
-            <span>锁定模型白名单（逗号分隔，留空=全部）</span>
-            <input type="text" id="editGrantAllowedModels" class="mono" />
+          <label class="pool-checkbox-row hidden" id="geEnabledRow" style="margin:0 0 6px">
+            <input type="checkbox" id="geEnabledCheck" checked />
+            <span>启用分发</span>
           </label>
-          <div class="pool-split-row" style="margin-top:8px;flex-wrap:wrap;gap:14px">
-            <label class="pool-checkbox-row" style="margin:0">
-              <input type="checkbox" id="editGrantExposeFast" />
-              <span>暴露 *-fast 虚拟模型</span>
-            </label>
-            <label class="pool-checkbox-row" style="margin:0">
-              <input type="checkbox" id="editGrantUseProxy" />
-              <span>强制账号代理隔离</span>
-            </label>
+        </div>
+
+        <!-- Smart Account Picker -->
+        <div class="grant-picker-box">
+          <div class="grant-picker-head">
+            <div class="grant-picker-head-left">
+              <strong>分配专属账号</strong>
+              <span class="pool-badge pool-badge-purple mono" id="geSelectedCountBadge">已选 0 个</span>
+            </div>
+            <div class="grant-picker-head-right">
+              <input type="text" id="geAccSearchInput" class="pool-input grant-picker-search" placeholder="搜邮箱 / 空间 / #ID..." />
+              <label class="pool-checkbox-row" style="margin:0;font-size:12px">
+                <input type="checkbox" id="geAccPublicOnly" checked />
+                <span>仅看未分配</span>
+              </label>
+              <button type="button" class="btn btn-xs btn-ghost" id="btnGeAccClear">清空已选</button>
+            </div>
+          </div>
+          <div id="geAccountsList" class="grant-picker-list">
+            <div class="muted" style="font-size:12px;padding:12px">加载号池账号中...</div>
           </div>
         </div>
+
+        <!-- Collapsible Admin-Locked Guardrails -->
+        <details id="geAdvDetails" class="grant-adv-details">
+          <summary class="grant-adv-summary">
+            <span>🔒 管理员锁定护栏（个人端只读，展开自定义限流 / 模型白名单 / Fast 权限）</span>
+            <span class="mono muted" id="geAdvSummaryText" style="font-size:11.5px">默认：quota_aware · 自动Fast · 无限流</span>
+          </summary>
+          <div class="grant-adv-body">
+            <div class="pool-form-grid">
+              <label class="field">
+                <span>锁定调度策略</span>
+                <select id="geStrategySelect">
+                  <option value="quota_aware">额度优先均衡 (quota_aware)</option>
+                  <option value="soonest_reset">先重置先消耗 (soonest_reset)</option>
+                  <option value="least_inflight">最小并发加权 (least_inflight)</option>
+                  <option value="round_robin">轮询 (round_robin)</option>
+                  <option value="priority">优先级优先 (priority)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>锁定 Fast 通道权限</span>
+                <select id="geServiceTierSelect">
+                  <option value="auto">跟随请求 / -fast 后缀 (auto)</option>
+                  <option value="priority">⚡ 强制 Fast (priority)</option>
+                  <option value="default">仅标准速度 (default · 禁Fast)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>锁定 RPM / TPM 上限 (0=不限)</span>
+                <div class="pool-split-row">
+                  <input type="number" id="geRpmInput" value="0" min="0" max="10000" placeholder="RPM" />
+                  <input type="number" id="geTpmInput" value="0" min="0" max="100000000" placeholder="TPM" />
+                </div>
+              </label>
+              <label class="field">
+                <span>锁定日 Token / 总 Token 上限 (0=不限)</span>
+                <div class="pool-split-row">
+                  <input type="number" id="geDailyTokInput" value="0" min="0" max="1000000000" placeholder="日上限" />
+                  <input type="number" id="geTotalTokInput" value="0" min="0" max="2000000000" placeholder="总上限" />
+                </div>
+              </label>
+            </div>
+            <label class="field" style="margin-top:10px">
+              <span>锁定模型白名单（逗号分隔，留空 = 全部可用模型）</span>
+              <input type="text" id="geAllowedModelsInput" class="mono" placeholder="例如：gpt-6.2-sol, gpt-6.2-sol-fast" />
+            </label>
+            <div class="pool-split-row" style="margin-top:10px;flex-wrap:wrap;gap:16px">
+              <label class="pool-checkbox-row" style="margin:0">
+                <input type="checkbox" id="geExposeFastCheck" checked />
+                <span>允许暴露 *-fast 虚拟模型</span>
+              </label>
+              <label class="pool-checkbox-row" style="margin:0">
+                <input type="checkbox" id="geUseProxyCheck" checked />
+                <span>沿用账号代理出口设置（WARP / 711）</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
         <div class="pool-modal-footer">
-          <button type="button" class="btn btn-secondary" id="btnCancelEditGrantModal">取消</button>
-          <button type="submit" class="btn btn-primary">保存专属分发</button>
+          <button type="button" class="btn btn-secondary" id="btnCancelGrantEditor">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitGrantEditor">+ 创建专属分发并生成链接</button>
         </div>
       </form>
     </div>

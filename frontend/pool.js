@@ -15,6 +15,8 @@
     taskCounts: {},
     selectedPoolIds: new Set(),
     selectedEligibleIds: new Set(),
+    geSelectedIds: new Set(),
+    geEditingGrantId: null,
     activeStatusPill: "",
     viewMode: localStorage.getItem("pool_view_mode") || "cards",
     healthDetailsOpen: false,
@@ -1106,31 +1108,79 @@
       .join("");
   }
 
-  function renderGrantAccountChecklist(hostId, selectedIds = [], currentGrantId = null) {
-    const host = $(hostId);
+  function updateGrantAdvSummary() {
+    const el = $("geAdvSummaryText");
+    if (!el) return;
+    const strat = $("geStrategySelect").value || "quota_aware";
+    const tierMap = { auto: "自动Fast", priority: "⚡强制Fast", default: "仅标准" };
+    const tier = tierMap[$("geServiceTierSelect").value] || "自动Fast";
+    const rpm = Number($("geRpmInput").value || 0);
+    const tpm = Number($("geTpmInput").value || 0);
+    const daily = Number($("geDailyTokInput").value || 0);
+    const total = Number($("geTotalTokInput").value || 0);
+    const models = parseCommaList($("geAllowedModelsInput").value);
+    const parts = [strat, tier];
+    if (rpm) parts.push(`RPM ${rpm}`);
+    if (tpm) parts.push(`TPM ${fmtNum(tpm)}`);
+    if (daily) parts.push(`日 ${fmtNum(daily)}`);
+    if (total) parts.push(`总 ${fmtNum(total)}`);
+    if (models.length) parts.push(`${models.length}个白名单`);
+    if (parts.length === 2) parts.push("无限流");
+    el.textContent = parts.join(" · ");
+  }
+
+  function renderGrantEditorAccountPicker() {
+    const host = $("geAccountsList");
     if (!host) return;
     const accs = state.allAccounts.length ? state.allAccounts : state.accounts;
-    if (!accs.length) {
-      host.innerHTML = `<div class="muted" style="font-size:12px">当前号池暂无账号，请先接入 SIWC 账号。</div>`;
+    const kw = ($("geAccSearchInput").value || "").trim().toLowerCase();
+    const publicOnly = Boolean($("geAccPublicOnly").checked);
+    const curGid = state.geEditingGrantId;
+
+    $("geSelectedCountBadge").textContent = `已选 ${state.geSelectedIds.size} 个`;
+
+    const filtered = accs.filter((a) => {
+      const isPicked = state.geSelectedIds.has(a.id);
+      if (publicOnly && !isPicked && a.assigned_grant_id && a.assigned_grant_id !== curGid) {
+        return false;
+      }
+      if (kw) {
+        const hay = `${a.id} ${a.label || ""} ${a.siwc_email || ""} ${a.workspace_name || ""} ${a.group_name || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length) {
+      host.innerHTML = `<div class="muted" style="font-size:12px;padding:14px;text-align:center">${
+        accs.length ? "没有匹配的号池账号（可取消勾选「仅看未分配」或清空搜索词）" : "当前号池暂无账号，请先接入 SIWC 账号。"
+      }</div>`;
       return;
     }
-    const selSet = new Set((selectedIds || []).map(Number));
-    host.innerHTML = accs
+
+    host.innerHTML = filtered
       .map((a) => {
-        const checked = selSet.has(a.id) ? "checked" : "";
-        const est = a.quota_estimate || {};
-        const usdStr = `5h耗 ${fmtUsd(est.usd_5h_spent || 0, 2)}`;
-        let ownerNote = `<span class="text-emerald">公共池</span>`;
-        if (a.assigned_grant_id && a.assigned_grant_id !== currentGrantId) {
-          ownerNote = `<span style="color:#d8b4fe">已属: ${esc(a.assigned_grant_name || `#${a.assigned_grant_id}`)}</span>`;
-        } else if (a.assigned_grant_id && a.assigned_grant_id === currentGrantId) {
-          ownerNote = `<span style="color:#d8b4fe">当前已分配</span>`;
+        const picked = state.geSelectedIds.has(a.id);
+        const pRem = a.quota_primary_used_pct != null ? `${Math.max(0, 100 - a.quota_primary_used_pct)}%` : "--";
+        const sRem = a.quota_secondary_used_pct != null ? `${Math.max(0, 100 - a.quota_secondary_used_pct)}%` : "--";
+        let ownerPill = `<span class="pool-badge pool-badge-ready">公共池</span>`;
+        if (a.assigned_grant_id && a.assigned_grant_id !== curGid) {
+          ownerPill = `<span class="pool-badge pool-badge-purple">已属: ${esc(a.assigned_grant_name || `#${a.assigned_grant_id}`)}</span>`;
+        } else if (a.assigned_grant_id && a.assigned_grant_id === curGid) {
+          ownerPill = `<span class="pool-badge pool-badge-purple">当前专属</span>`;
         }
-        return `<label class="grant-acc-item">
-          <input type="checkbox" value="${a.id}" ${checked} />
-          <div class="grant-acc-item-meta">
-            <div class="grant-acc-item-name">#${a.id} ${esc(a.label || a.siwc_email || "未命名")}</div>
-            <div class="grant-acc-item-sub mono">${esc(a.status)} · ${ownerNote}${usdStr ? ` · ${usdStr}` : ""}</div>
+        return `<label class="grant-picker-row ${picked ? "picked" : ""}">
+          <div class="grant-picker-row-left">
+            <input type="checkbox" data-ge-acc-id="${a.id}" ${picked ? "checked" : ""} />
+            <div style="min-width:0;flex:1">
+              <div class="grant-picker-row-name">#${a.id} ${esc(a.label || a.siwc_email || "未命名")}</div>
+              <div class="muted mono" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.siwc_email || "-")}${a.workspace_name ? ` · ${esc(a.workspace_name)}` : ""}</div>
+            </div>
+          </div>
+          <div class="grant-picker-row-right mono">
+            <span class="muted">5h ${pRem} / 7d ${sRem}</span>
+            ${statusBadgeHtml(a.status)}
+            ${ownerPill}
           </div>
         </label>`;
       })
@@ -1140,6 +1190,10 @@
   function renderGrants() {
     const host = $("grantsListHost");
     const badge = $("tabGrantsBadge");
+    const allAccs = state.allAccounts.length ? state.allAccounts : state.accounts;
+    const sharedAccCnt = allAccs.filter((a) => a.assigned_grant_id != null).length;
+    const publicAccCnt = Math.max(0, allAccs.length - sharedAccCnt);
+
     if (badge) {
       if (state.grants.length > 0) {
         badge.textContent = String(state.grants.length);
@@ -1148,62 +1202,108 @@
         badge.classList.add("hidden");
       }
     }
-    renderGrantAccountChecklist("grantAccountsChecklist", [], null);
+
+    const statsEl = $("grantsSummaryStats");
+    if (statsEl) {
+      statsEl.innerHTML = [
+        `<span class="grants-stat-chip">分发 <strong>${state.grants.length}</strong></span>`,
+        `<span class="grants-stat-chip chip-purple">已隔离专属号 <strong>${sharedAccCnt}</strong></span>`,
+        `<span class="grants-stat-chip chip-emerald">可分配公共号 <strong>${publicAccCnt}</strong></span>`,
+      ].join("");
+    }
+
     if (!host) return;
+    const kw = ($("grantSearchInput") ? $("grantSearchInput").value : "").trim().toLowerCase();
+    const list = state.grants.filter((g) => {
+      if (!kw) return true;
+      const accTxt = (g.assigned_accounts || []).map((a) => `${a.id} ${a.label} ${a.siwc_email || ""}`).join(" ");
+      return `${g.name} ${g.notes || ""} ${g.token_prefix} ${accTxt}`.toLowerCase().includes(kw);
+    });
+
     if (!state.grants.length) {
-      host.innerHTML = `<div class="pool-empty">暂无专属分发记录，可在左侧创建并分配独立账号。</div>`;
+      host.innerHTML = `<div class="grants-empty-hero">
+        <div class="grants-empty-icon">🎁</div>
+        <h3>暂未创建专属分发</h3>
+        <p class="muted">将指定号池账号独立分配给个人并移出公共池；接收人凭链接访问 <code>/share</code> 查看额度并自建 API Key，其余路由与限流由管理员锁死。也可以直接在「号池账号卡片」勾选账号后点「🎁 分配给个人」。</p>
+        <button type="button" class="btn btn-primary" data-open-create-grant="1">+ 创建首个专属分发</button>
+      </div>`;
       return;
     }
-    const tierLabel = { auto: "自动(-fast)", priority: "⚡强制Fast", default: "仅标准" };
-    host.innerHTML = state.grants
+
+    if (!list.length) {
+      host.innerHTML = `<div class="pool-empty-card">没有匹配搜索词「${esc(kw)}」的专属分发记录。</div>`;
+      return;
+    }
+
+    const tierLabel = { auto: "自动Fast", priority: "⚡强制Fast", default: "禁Fast" };
+    host.innerHTML = list
       .map((g) => {
         const accs = g.assigned_accounts || [];
         const chips = accs.length
           ? accs
               .map((a) => {
                 const pRem = a.quota_primary_used_pct != null ? `${Math.max(0, 100 - a.quota_primary_used_pct)}%` : "--";
-                return `<span class="grant-acc-chip mono">#${a.id} ${esc(a.label)} (${esc(a.status)} · 5h剩${pRem})</span>`;
+                const dot = a.status === "ready" ? "🟢" : a.status === "cooling" ? "🟡" : "🔴";
+                return `<span class="grant-acc-chip mono">${dot} #${a.id} ${esc(a.label)} · 5h剩${pRem}</span>`;
               })
               .join("")
-          : `<span class="muted" style="font-size:12px">未分配账号（请点击编辑分配）</span>`;
+          : `<span class="muted" style="font-size:12px">未分配账号（点击下方「编辑 / 调配号」分配）</span>`;
         const pills = [
           `策略: ${g.locked_strategy}`,
           `Fast: ${tierLabel[g.locked_service_tier] || g.locked_service_tier}`,
-          g.locked_rpm_limit ? `RPM ${g.locked_rpm_limit}` : "RPM不限",
+          g.locked_rpm_limit ? `RPM ${g.locked_rpm_limit}` : "",
           g.locked_tpm_limit ? `TPM ${fmtNum(g.locked_tpm_limit)}` : "",
           g.locked_daily_token_limit ? `日限 ${fmtNum(g.locked_daily_token_limit)}` : "",
           g.locked_total_token_limit ? `总限 ${fmtNum(g.locked_total_token_limit)}` : "",
-          (g.locked_allowed_models || []).length ? `白名单: ${g.locked_allowed_models.join(",")}` : "全模型",
+          (g.locked_allowed_models || []).length ? `白名单: ${g.locked_allowed_models.join(",")}` : "",
           g.expires_at ? `到期 ${fmtTime(g.expires_at)}` : "长期有效",
         ].filter(Boolean);
-        return `<div class="grant-card ${g.enabled ? "" : "disabled"}">
+        return `<article class="grant-card ${g.enabled ? "" : "disabled"}">
           <div class="grant-card-head">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <strong style="font-size:14.5px">${esc(g.name)}</strong>
-              ${g.enabled ? `<span class="pool-badge pool-badge-ready">启用</span>` : `<span class="pool-badge pool-badge-disabled">已停用</span>`}
-              <span class="muted mono" style="font-size:11.5px">${esc(g.token_prefix)}</span>
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:15px">${esc(g.name)}</strong>
+                ${g.enabled ? `<span class="pool-badge pool-badge-ready">启用</span>` : `<span class="pool-badge pool-badge-disabled">已停用</span>`}
+              </div>
+              <div class="muted mono" style="font-size:11.5px;margin-top:3px">${esc(g.token_prefix)}${g.last_accessed_at ? ` · 最近访问 ${fmtTime(g.last_accessed_at)}` : " · 尚未访问"}</div>
             </div>
-            <div class="mono" style="font-size:12px;color:#6ee7b7">
-              5h耗 ${fmtUsd(g.usd_5h_spent || 0, 2)} · 7d耗 ${fmtUsd(g.usd_7d_spent || 0, 2)} · 累计 ${fmtUsd(g.total_spent_usd || 0, 2)}
+            <span class="pool-badge pool-badge-purple mono">Key ${g.keys_count}/${g.max_api_keys}</span>
+          </div>
+
+          ${g.notes ? `<div class="muted" style="font-size:12px">备注：${esc(g.notes)}</div>` : ""}
+
+          <div class="grant-card-kpis">
+            <div class="acc-stat-tile">
+              <div class="acc-stat-k">专属账号就绪</div>
+              <div class="acc-stat-v mono text-emerald">${g.assigned_ready_count} / ${accs.length}</div>
+            </div>
+            <div class="acc-stat-tile">
+              <div class="acc-stat-k">5h / 7d 实际已耗</div>
+              <div class="acc-stat-v mono text-cyan">${fmtUsd(g.usd_5h_spent || 0, 2)} / ${fmtUsd(g.usd_7d_spent || 0, 2)}</div>
+            </div>
+            <div class="acc-stat-tile">
+              <div class="acc-stat-k">累计折算消耗</div>
+              <div class="acc-stat-v mono">${fmtUsd(g.total_spent_usd || 0, 2)}</div>
             </div>
           </div>
-          ${g.notes ? `<div class="muted" style="font-size:12px">备注：${esc(g.notes)}</div>` : ""}
+
           <div class="grant-acc-chips">${chips}</div>
+
           <div class="grant-policy-pills mono">
             ${pills.map((p) => `<span class="grant-policy-pill">${esc(p)}</span>`).join("")}
           </div>
+
           <div class="grant-card-foot">
-            <div class="muted mono" style="font-size:11.5px">
-              专属账号 ${g.assigned_ready_count}/${accs.length} · 自建 Key ${g.keys_count}/${g.max_api_keys}${g.last_accessed_at ? ` · 最近访问 ${fmtTime(g.last_accessed_at)}` : ""}
+            <div class="pool-row-actions">
+              <button type="button" class="acc-act-btn primary" data-grant-act="edit" data-id="${g.id}">⚙ 编辑 / 调配号</button>
+              <button type="button" class="acc-act-btn" data-grant-act="reset_token" data-id="${g.id}">🔁 重置链接</button>
             </div>
             <div class="pool-row-actions">
-              <button type="button" class="btn btn-xs btn-secondary" data-grant-act="edit" data-id="${g.id}">⚙ 编辑 / 调配账号</button>
-              <button type="button" class="btn btn-xs btn-ghost" data-grant-act="reset_token" data-id="${g.id}">🔁 重置令牌</button>
-              <button type="button" class="btn btn-xs btn-ghost" data-grant-act="toggle" data-id="${g.id}" data-enabled="${g.enabled ? "1" : "0"}">${g.enabled ? "停用" : "启用"}</button>
-              <button type="button" class="btn btn-xs btn-danger" data-grant-act="delete" data-id="${g.id}">删除</button>
+              <button type="button" class="acc-act-btn" data-grant-act="toggle" data-id="${g.id}" data-enabled="${g.enabled ? "1" : "0"}">${g.enabled ? "停用" : "启用"}</button>
+              <button type="button" class="acc-act-btn danger" data-grant-act="delete" data-id="${g.id}">🗑</button>
             </div>
           </div>
-        </div>`;
+        </article>`;
       })
       .join("");
   }
@@ -1378,27 +1478,53 @@
     }
   }
 
-  function openEditGrantModal(grantId) {
-    const g = state.grants.find((x) => x.id === Number(grantId));
-    if (!g) return;
-    $("editGrantId").value = String(g.id);
-    $("editGrantModalTitle").textContent = `编辑专属分发 #${g.id} · ${g.name}`;
-    $("editGrantName").value = g.name || "";
-    $("editGrantMaxKeys").value = String(g.max_api_keys || 3);
-    $("editGrantExpires").value = toDatetimeLocalValue(g.expires_at);
-    $("editGrantNotes").value = g.notes || "";
-    $("editGrantEnabled").checked = Boolean(g.enabled);
-    $("editGrantStrategy").value = g.locked_strategy || "quota_aware";
-    $("editGrantServiceTier").value = g.locked_service_tier || "auto";
-    $("editGrantRpm").value = String(g.locked_rpm_limit || 0);
-    $("editGrantTpm").value = String(g.locked_tpm_limit || 0);
-    $("editGrantDailyTok").value = String(g.locked_daily_token_limit || 0);
-    $("editGrantTotalTok").value = String(g.locked_total_token_limit || 0);
-    $("editGrantAllowedModels").value = (g.locked_allowed_models || []).join(", ");
-    $("editGrantExposeFast").checked = Boolean(g.locked_expose_fast_models);
-    $("editGrantUseProxy").checked = Boolean(g.locked_use_account_proxy);
-    renderGrantAccountChecklist("editGrantAccountsChecklist", g.assigned_account_ids || [], g.id);
-    $("editGrantModal").classList.remove("hidden");
+  function openGrantEditor(grantId = null, preselectedIds = []) {
+    const isEdit = grantId !== null && grantId !== undefined && grantId !== "";
+    const g = isEdit ? state.grants.find((x) => x.id === Number(grantId)) : null;
+    if (isEdit && !g) return;
+
+    state.geEditingGrantId = g ? g.id : null;
+    state.geSelectedIds = new Set((g ? g.assigned_account_ids || [] : preselectedIds || []).map(Number));
+
+    $("grantEditorId").value = g ? String(g.id) : "";
+    $("grantEditorTitle").textContent = g ? `编辑专属分发 #${g.id} · ${g.name}` : "新建专属分发令牌";
+    $("btnSubmitGrantEditor").textContent = g ? "保存修改并同步至个人 Key" : "+ 创建专属分发并生成链接";
+    $("geEnabledRow").classList.toggle("hidden", !g);
+
+    $("geNameInput").value = g ? g.name || "" : "";
+    $("geMaxKeysInput").value = String(g ? g.max_api_keys || 3 : 3);
+    $("geNotesInput").value = g ? g.notes || "" : "";
+    $("geExpiresInput").value = g ? toDatetimeLocalValue(g.expires_at) : "";
+    $("geEnabledCheck").checked = g ? Boolean(g.enabled) : true;
+
+    $("geStrategySelect").value = g ? g.locked_strategy || "quota_aware" : "quota_aware";
+    $("geServiceTierSelect").value = g ? g.locked_service_tier || "auto" : "auto";
+    $("geRpmInput").value = String(g ? g.locked_rpm_limit || 0 : 0);
+    $("geTpmInput").value = String(g ? g.locked_tpm_limit || 0 : 0);
+    $("geDailyTokInput").value = String(g ? g.locked_daily_token_limit || 0 : 0);
+    $("geTotalTokInput").value = String(g ? g.locked_total_token_limit || 0 : 0);
+    $("geAllowedModelsInput").value = g ? (g.locked_allowed_models || []).join(", ") : "";
+    $("geExposeFastCheck").checked = g ? Boolean(g.locked_expose_fast_models) : true;
+    $("geUseProxyCheck").checked = g ? Boolean(g.locked_use_account_proxy) : true;
+
+    $("geAccSearchInput").value = "";
+    $("geAccPublicOnly").checked = !g;
+    // Auto-expand advanced box only if editing a grant that already has custom restrictions
+    const hasCustomAdv = Boolean(
+      g &&
+        (g.locked_rpm_limit ||
+          g.locked_tpm_limit ||
+          g.locked_daily_token_limit ||
+          g.locked_total_token_limit ||
+          (g.locked_allowed_models && g.locked_allowed_models.length) ||
+          g.locked_service_tier !== "auto")
+    );
+    $("geAdvDetails").open = hasCustomAdv;
+
+    updateGrantAdvSummary();
+    renderGrantEditorAccountPicker();
+    $("grantEditorModal").classList.remove("hidden");
+    setTimeout(() => $("geNameInput").focus(), 40);
   }
 
   function showGrantTokenBanner(sharePath, rawToken) {
@@ -1875,6 +2001,20 @@
       const g = $("batchGroupInput").value.trim() || "default";
       runPoolBatchAction("set_group", { group_name: g }).catch((e) => toast(e.message, "err"));
     });
+    $("btnBatchAssignGrant").addEventListener("click", async () => {
+      const ids = Array.from(state.selectedPoolIds);
+      if (!ids.length) {
+        toast("请先勾选要分配给个人的号池账号", "err");
+        return;
+      }
+      if (!state.allAccounts.length) {
+        try {
+          await loadGrants();
+        } catch {}
+      }
+      switchTab("grants");
+      openGrantEditor(null, ids);
+    });
     $("btnBatchEnableFast").addEventListener("click", () => runPoolBatchAction("enable_fast").catch((e) => toast(e.message, "err")));
     $("btnBatchDisableFast").addEventListener("click", () => runPoolBatchAction("disable_fast").catch((e) => toast(e.message, "err")));
     $("btnBatchProxyWarp").addEventListener("click", () => runPoolBatchAction("set_proxy_warp").catch((e) => toast(e.message, "err")));
@@ -2088,51 +2228,103 @@
       }
     });
 
-    // Dedicated Share Grants (/share) CRUD
+    // Dedicated Share Grants (/share) CRUD & Unified Editor Modal
     $("btnCopyGrantLink").addEventListener("click", () => copyText($("newGrantShareUrl").textContent, "专属分发链接"));
     $("btnCopyGrantToken").addEventListener("click", () => copyText($("newGrantRawToken").textContent, "专属分发令牌"));
+    $("btnDismissGrantBanner").addEventListener("click", () => $("newGrantBanner").classList.add("hidden"));
     $("btnRefreshGrants").addEventListener("click", () => loadGrants().then(() => toast("专属分发列表已刷新")).catch((e) => toast(e.message, "err")));
+    $("btnOpenCreateGrant").addEventListener("click", () => openGrantEditor(null, []));
+    $("grantSearchInput").addEventListener("input", () => renderGrants());
 
-    $("createGrantForm").addEventListener("submit", async (ev) => {
+    const closeGrantEditor = () => $("grantEditorModal").classList.add("hidden");
+    $("btnCloseGrantEditor").addEventListener("click", closeGrantEditor);
+    $("btnCancelGrantEditor").addEventListener("click", closeGrantEditor);
+
+    $("geExpiryPresets").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-exp-days]");
+      if (!btn) return;
+      const days = Number(btn.dataset.expDays || 0);
+      if (days <= 0) {
+        $("geExpiresInput").value = "";
+      } else {
+        const dt = new Date(Date.now() + days * 86400 * 1000);
+        $("geExpiresInput").value = toDatetimeLocalValue(dt.toISOString());
+      }
+    });
+
+    $("geAccSearchInput").addEventListener("input", () => renderGrantEditorAccountPicker());
+    $("geAccPublicOnly").addEventListener("change", () => renderGrantEditorAccountPicker());
+    $("btnGeAccClear").addEventListener("click", () => {
+      state.geSelectedIds.clear();
+      renderGrantEditorAccountPicker();
+    });
+    $("geAccountsList").addEventListener("change", (ev) => {
+      const box = ev.target.closest("input[data-ge-acc-id]");
+      if (!box) return;
+      const id = Number(box.dataset.geAccId);
+      if (box.checked) state.geSelectedIds.add(id);
+      else state.geSelectedIds.delete(id);
+      renderGrantEditorAccountPicker();
+    });
+
+    ["geStrategySelect", "geServiceTierSelect", "geRpmInput", "geTpmInput", "geDailyTokInput", "geTotalTokInput", "geAllowedModelsInput"].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener("input", updateGrantAdvSummary);
+      if (el) el.addEventListener("change", updateGrantAdvSummary);
+    });
+
+    $("grantEditorForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const selectedAccIds = Array.from($("grantAccountsChecklist").querySelectorAll("input[type='checkbox']:checked")).map((el) => Number(el.value));
+      const editId = $("grantEditorId").value.trim();
+      const selectedAccIds = Array.from(state.geSelectedIds);
+      const payload = {
+        name: $("geNameInput").value.trim(),
+        pool_account_ids: selectedAccIds,
+        max_api_keys: Number($("geMaxKeysInput").value || 3),
+        expires_at: fromDatetimeLocalValue($("geExpiresInput").value),
+        notes: $("geNotesInput").value.trim(),
+        locked_strategy: $("geStrategySelect").value,
+        locked_service_tier: $("geServiceTierSelect").value,
+        locked_expose_fast_models: $("geExposeFastCheck").checked,
+        locked_use_account_proxy: $("geUseProxyCheck").checked,
+        locked_rpm_limit: Number($("geRpmInput").value || 0),
+        locked_tpm_limit: Number($("geTpmInput").value || 0),
+        locked_daily_token_limit: Number($("geDailyTokInput").value || 0),
+        locked_total_token_limit: Number($("geTotalTokInput").value || 0),
+        locked_allowed_models: parseCommaList($("geAllowedModelsInput").value),
+      };
       try {
-        const res = await api("/api/pool/grants", {
-          method: "POST",
-          body: JSON.stringify({
-            name: $("grantNameInput").value.trim(),
-            pool_account_ids: selectedAccIds,
-            max_api_keys: Number($("grantMaxKeysInput").value || 3),
-            expires_at: fromDatetimeLocalValue($("grantExpiresInput").value) || null,
-            notes: $("grantNotesInput").value.trim() || null,
-            locked_strategy: $("grantStrategySelect").value,
-            locked_service_tier: $("grantServiceTierSelect").value,
-            locked_expose_fast_models: $("grantExposeFastCheck").checked,
-            locked_use_account_proxy: $("grantUseProxyCheck").checked,
-            locked_rpm_limit: Number($("grantRpmInput").value || 0),
-            locked_tpm_limit: Number($("grantTpmInput").value || 0),
-            locked_daily_token_limit: Number($("grantDailyTokInput").value || 0),
-            locked_total_token_limit: Number($("grantTotalTokInput").value || 0),
-            locked_allowed_models: parseCommaList($("grantAllowedModelsInput").value),
-          }),
-        });
-        showGrantTokenBanner(res.share_path, res.share_token);
-        $("grantNameInput").value = "";
-        $("grantNotesInput").value = "";
-        toast(`专属分发「${res.grant.name}」已创建（已隔离 ${selectedAccIds.length} 个账号）`);
-        await Promise.all([loadOverview(), loadAccounts(), loadGrants()]);
+        if (editId) {
+          payload.enabled = $("geEnabledCheck").checked;
+          await api(`/api/pool/grants/${Number(editId)}`, { method: "PATCH", body: JSON.stringify(payload) });
+          closeGrantEditor();
+          toast("专属分发配置已更新并同步至名下 API Key ✅");
+        } else {
+          if (!payload.expires_at) payload.expires_at = null;
+          if (!payload.notes) payload.notes = null;
+          const res = await api("/api/pool/grants", { method: "POST", body: JSON.stringify(payload) });
+          closeGrantEditor();
+          state.selectedPoolIds.clear();
+          showGrantTokenBanner(res.share_path, res.share_token);
+          toast(`专属分发「${res.grant.name}」已创建（已隔离 ${selectedAccIds.length} 个账号）`);
+        }
+        await Promise.all([loadOverview(), loadAccounts(), loadGrants(), loadKeys()]);
       } catch (e) {
         toast(e.message, "err");
       }
     });
 
     $("grantsListHost").addEventListener("click", async (ev) => {
+      if (ev.target.closest("button[data-open-create-grant]")) {
+        openGrantEditor(null, []);
+        return;
+      }
       const btn = ev.target.closest("button[data-grant-act]");
       if (!btn) return;
       const act = btn.dataset.grantAct;
       const id = Number(btn.dataset.id);
       if (act === "edit") {
-        openEditGrantModal(id);
+        openGrantEditor(id);
         return;
       }
       try {
@@ -2150,42 +2342,6 @@
           const r = await api(`/api/pool/grants/${id}`, { method: "DELETE" });
           toast(`已删除分发，释放 ${r.released_accounts} 个账号回公共号池`);
         }
-        await Promise.all([loadOverview(), loadAccounts(), loadGrants(), loadKeys()]);
-      } catch (e) {
-        toast(e.message, "err");
-      }
-    });
-
-    const closeEditGrant = () => $("editGrantModal").classList.add("hidden");
-    $("btnCloseEditGrantModal").addEventListener("click", closeEditGrant);
-    $("btnCancelEditGrantModal").addEventListener("click", closeEditGrant);
-    $("editGrantForm").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const id = Number($("editGrantId").value);
-      const selectedAccIds = Array.from($("editGrantAccountsChecklist").querySelectorAll("input[type='checkbox']:checked")).map((el) => Number(el.value));
-      try {
-        await api(`/api/pool/grants/${id}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            name: $("editGrantName").value.trim(),
-            enabled: $("editGrantEnabled").checked,
-            max_api_keys: Number($("editGrantMaxKeys").value || 3),
-            expires_at: fromDatetimeLocalValue($("editGrantExpires").value),
-            notes: $("editGrantNotes").value.trim(),
-            pool_account_ids: selectedAccIds,
-            locked_strategy: $("editGrantStrategy").value,
-            locked_service_tier: $("editGrantServiceTier").value,
-            locked_expose_fast_models: $("editGrantExposeFast").checked,
-            locked_use_account_proxy: $("editGrantUseProxy").checked,
-            locked_rpm_limit: Number($("editGrantRpm").value || 0),
-            locked_tpm_limit: Number($("editGrantTpm").value || 0),
-            locked_daily_token_limit: Number($("editGrantDailyTok").value || 0),
-            locked_total_token_limit: Number($("editGrantTotalTok").value || 0),
-            locked_allowed_models: parseCommaList($("editGrantAllowedModels").value),
-          }),
-        });
-        closeEditGrant();
-        toast("专属分发配置已更新并同步至名下 API Key ✅");
         await Promise.all([loadOverview(), loadAccounts(), loadGrants(), loadKeys()]);
       } catch (e) {
         toast(e.message, "err");
