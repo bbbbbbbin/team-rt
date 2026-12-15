@@ -218,7 +218,7 @@ def share_portal_overview(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     policy = get_pool_policy(db)
-    stats_map, pool_avg_pct = build_account_log_stats_map(db)
+    stats_map, pool_avg_pct = build_account_log_stats_map(db, policy=policy)
     accs = (
         db.query(SiwcPoolAccount)
         .filter(SiwcPoolAccount.assigned_grant_id == grant.id)

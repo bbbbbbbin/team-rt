@@ -30,6 +30,7 @@ from backend.services.siwc_service import (
     extract_ratelimit_headers,
     parse_cached_models,
     resolve_pool_account_proxy_context,
+    resolve_pool_request_proxy_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,9 +81,9 @@ DEFAULT_POOL_POLICY: dict[str, Any] = {
     "circuit_breaker_threshold": 3,
     "circuit_breaker_cooldown_minutes": 15,
     "log_retention_days": 14,
-    # Unified USD equivalence yardstick across ALL accounts
-    "window_5h_usd": 12.0,
-    "window_7d_usd": 80.0,
+    # Default API request egress proxy (WARP SOCKS5 on host; Docker rewrites 127.0.0.1 -> host.docker.internal)
+    "warp_proxy_url": "socks5h://127.0.0.1:40000",
+    # Unified token pricing yardstick across ALL accounts (actual USD computed from tokens + cache + fast tier)
     "price_input_per_m": 2.5,
     "price_cached_per_m": 0.25,
     "price_output_per_m": 15.0,
@@ -103,6 +104,8 @@ def get_pool_policy(db: Session) -> dict[str, Any]:
                             policy[k] = max(0, int(saved[k]))
                         elif isinstance(default_v, float):
                             policy[k] = max(0.0, float(saved[k]))
+                        elif isinstance(default_v, str):
+                            policy[k] = str(saved[k]).strip()
         except Exception:
             pass
     policy["soft_quota_limit_pct"] = max(50, min(100, int(policy["soft_quota_limit_pct"])))
@@ -120,6 +123,8 @@ def save_pool_policy(db: Session, updates: dict[str, Any]) -> dict[str, Any]:
                 cur[k] = int(updates[k])
             elif isinstance(default_v, float):
                 cur[k] = round(float(updates[k]), 4)
+            elif isinstance(default_v, str):
+                cur[k] = str(updates[k]).strip()
     cur["soft_quota_limit_pct"] = max(50, min(100, int(cur["soft_quota_limit_pct"])))
     cur["circuit_breaker_threshold"] = max(1, min(20, int(cur["circuit_breaker_threshold"])))
     cur["circuit_breaker_cooldown_minutes"] = max(1, min(180, int(cur["circuit_breaker_cooldown_minutes"])))
@@ -1321,9 +1326,13 @@ async def open_gateway_responses_stream(
             chosen = candidates[0]
             pid = chosen.id
             plabel = chosen.label or chosen.siwc_email or f"#{pid}"
-            use_px = bool(use_account_proxy and chosen.use_proxy)
             allow_fast = bool(getattr(chosen, "allow_fast_mode", True))
-            ov, hint, reg = resolve_pool_account_proxy_context(db, chosen) if use_px else (None, "", None)
+            if use_account_proxy:
+                use_px, ov, hint, reg, _eff_pmode = resolve_pool_request_proxy_context(
+                    db, chosen, warp_proxy_url=policy.get("warp_proxy_url")
+                )
+            else:
+                use_px, ov, hint, reg = False, None, "", None
             impersonate = runtime.default_impersonate or "chrome131"
         finally:
             db.close()
@@ -1341,11 +1350,14 @@ async def open_gateway_responses_stream(
         proxy_cm = None
 
         try:
-            # 1. Obtain valid SIWC access token (locked per-account refresh if needed)
+            # 1. Obtain valid SIWC access token (token refresh keeps account's 711 auth proxy, separate from API WARP egress)
             token_db = SessionLocal()
             try:
                 at, _ = await ensure_valid_siwc_access_token(
-                    token_db, pid, force_refresh=False, use_proxy_override=use_px
+                    token_db,
+                    pid,
+                    force_refresh=False,
+                    use_proxy_override=None if use_account_proxy else False,
                 )
             finally:
                 token_db.close()
@@ -1602,13 +1614,32 @@ def check_api_key_guardrails(
     return None
 
 
-def build_account_log_stats_map(db: Session) -> tuple[dict[int, dict[str, Any]], float]:
-    """Aggregate recent 5h & 24h GatewayRequestLog metrics per pool_account_id + pool avg pct/req."""
+def build_account_log_stats_map(
+    db: Session,
+    policy: dict[str, Any] | None = None,
+) -> tuple[dict[int, dict[str, Any]], float]:
+    """Aggregate real 5h, 24h & 7d GatewayRequestLog spend/usage per pool_account_id under unified pricing."""
     now = utcnow()
+    pol = policy or get_pool_policy(db)
+    cutoff_7d_default = now - timedelta(days=7)
     cutoff_24h = now - timedelta(hours=24)
-    cutoff_5h = now - timedelta(hours=5)
+    cutoff_5h_default = now - timedelta(hours=5)
 
-    logs = db.query(GatewayRequestLog).filter(GatewayRequestLog.created_at >= cutoff_24h).all()
+    # Compute exact active 5h & 7d window start per account when wham reset_at is known
+    acc_rows = db.query(SiwcPoolAccount).all()
+    win_5h_start: dict[int, Any] = {}
+    win_7d_start: dict[int, Any] = {}
+    for acc in acc_rows:
+        if acc.quota_primary_reset_at is not None and acc.quota_primary_reset_at > now:
+            win_5h_start[acc.id] = acc.quota_primary_reset_at - timedelta(hours=5)
+        else:
+            win_5h_start[acc.id] = cutoff_5h_default
+        if acc.quota_secondary_reset_at is not None and acc.quota_secondary_reset_at > now:
+            win_7d_start[acc.id] = acc.quota_secondary_reset_at - timedelta(days=7)
+        else:
+            win_7d_start[acc.id] = cutoff_7d_default
+
+    logs = db.query(GatewayRequestLog).filter(GatewayRequestLog.created_at >= cutoff_7d_default).all()
     stats: dict[int, dict[str, Any]] = {}
     for lg in logs:
         pid = lg.pool_account_id
@@ -1618,6 +1649,7 @@ def build_account_log_stats_map(db: Session) -> tuple[dict[int, dict[str, Any]],
             pid,
             {
                 "req_5h": 0,
+                "req_7d": 0,
                 "req_24h": 0,
                 "ok_24h": 0,
                 "err_24h": 0,
@@ -1626,44 +1658,76 @@ def build_account_log_stats_map(db: Session) -> tuple[dict[int, dict[str, Any]],
                 "cached_24h": 0,
                 "out_24h": 0,
                 "tok_24h": 0,
+                "cost_micros_5h": 0,
+                "cost_micros_7d": 0,
                 "cost_micros_24h": 0,
+                "in_5h": 0,
+                "cached_5h": 0,
+                "out_5h": 0,
+                "in_7d": 0,
+                "cached_7d": 0,
+                "out_7d": 0,
                 "lat_sum": 0,
                 "lat_cnt": 0,
                 "ttft_sum": 0,
                 "ttft_cnt": 0,
             },
         )
-        st["req_24h"] += 1
-        if 200 <= lg.status_code < 300:
-            st["ok_24h"] += 1
-            if lg.created_at >= cutoff_5h:
+        in_t = lg.input_tokens or 0
+        c_t = getattr(lg, "cached_tokens", 0) or 0
+        out_t = lg.output_tokens or 0
+        # Re-price dynamically using the unified pool pricing yardstick so price edits apply uniformly
+        log_cost_micros = estimate_request_cost_usd_micros(in_t, c_t, out_t, lg.service_tier, policy=pol)
+        is_ok = 200 <= lg.status_code < 300
+
+        if is_ok:
+            if lg.created_at >= win_7d_start.get(pid, cutoff_7d_default):
+                st["req_7d"] += 1
+                st["in_7d"] += in_t
+                st["cached_7d"] += c_t
+                st["out_7d"] += out_t
+                st["cost_micros_7d"] += log_cost_micros
+            if lg.created_at >= win_5h_start.get(pid, cutoff_5h_default):
                 st["req_5h"] += 1
-        else:
-            st["err_24h"] += 1
-        if (lg.service_tier or "").lower() == "priority":
-            st["fast_req_24h"] += 1
-        st["in_24h"] += lg.input_tokens or 0
-        st["cached_24h"] += getattr(lg, "cached_tokens", 0) or 0
-        st["out_24h"] += lg.output_tokens or 0
-        st["tok_24h"] += (lg.input_tokens or 0) + (lg.output_tokens or 0)
-        st["cost_micros_24h"] += getattr(lg, "est_cost_usd_micros", 0) or 0
-        if lg.latency_ms and lg.latency_ms > 0:
-            st["lat_sum"] += lg.latency_ms
-            st["lat_cnt"] += 1
-        if lg.ttft_ms and lg.ttft_ms > 0:
-            st["ttft_sum"] += lg.ttft_ms
-            st["ttft_cnt"] += 1
+                st["in_5h"] += in_t
+                st["cached_5h"] += c_t
+                st["out_5h"] += out_t
+                st["cost_micros_5h"] += log_cost_micros
+
+        if lg.created_at >= cutoff_24h:
+            st["req_24h"] += 1
+            if is_ok:
+                st["ok_24h"] += 1
+            else:
+                st["err_24h"] += 1
+            if (lg.service_tier or "").lower() == "priority":
+                st["fast_req_24h"] += 1
+            st["in_24h"] += in_t
+            st["cached_24h"] += c_t
+            st["out_24h"] += out_t
+            st["tok_24h"] += in_t + out_t
+            st["cost_micros_24h"] += log_cost_micros
+            if lg.latency_ms and lg.latency_ms > 0:
+                st["lat_sum"] += lg.latency_ms
+                st["lat_cnt"] += 1
+            if lg.ttft_ms and lg.ttft_ms > 0:
+                st["ttft_sum"] += lg.ttft_ms
+                st["ttft_cnt"] += 1
 
     for st in stats.values():
         st["success_rate_24h"] = round(st["ok_24h"] * 100.0 / st["req_24h"], 1) if st["req_24h"] else None
         st["avg_latency_24h"] = int(st["lat_sum"] / st["lat_cnt"]) if st["lat_cnt"] else None
         st["avg_ttft_24h"] = int(st["ttft_sum"] / st["ttft_cnt"]) if st["ttft_cnt"] else None
         st["cache_hit_rate_24h"] = round(st["cached_24h"] * 100.0 / st["in_24h"], 1) if st["in_24h"] > 0 else None
+        st["spent_5h_usd"] = round(st["cost_micros_5h"] / 1_000_000.0, 4)
+        st["spent_7d_usd"] = round(st["cost_micros_7d"] / 1_000_000.0, 4)
         st["est_cost_usd_24h"] = round(st["cost_micros_24h"] / 1_000_000.0, 4)
 
     pct_sum = 0.0
     req_sum = 0
-    for acc in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.quota_primary_used_pct.isnot(None)).all():
+    for acc in acc_rows:
+        if acc.quota_primary_used_pct is None:
+            continue
         r5 = stats.get(acc.id, {}).get("req_5h", 0)
         u5 = acc.quota_primary_used_pct or 0
         if r5 >= 2 and 1 <= u5 < 100:
@@ -1680,12 +1744,10 @@ def compute_account_quota_estimation(
     pool_avg_pct_per_req: float = 0.0,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute remaining quota headroom, unified USD value, hourly burn-rate & exhaustion forecast."""
+    """Compute real spend-based USD metrics (0 when no requests) & empirically inferred per-account capacity."""
     now = utcnow()
     rec = recent or {}
     pol = policy or DEFAULT_POOL_POLICY
-    win5_usd = float(pol.get("window_5h_usd", 12.0))
-    win7_usd = float(pol.get("window_7d_usd", 80.0))
 
     p_used = acc.quota_primary_used_pct
     s_used = acc.quota_secondary_used_pct
@@ -1695,12 +1757,39 @@ def compute_account_quota_estimation(
     rems = [x for x in (p_rem, s_rem) if x is not None]
     eff_rem = min(rems) if rems else None
 
-    # Unified USD equivalence for 5h & 7d windows (same yardstick across every account)
-    usd_5h_rem = round(win5_usd * (p_rem / 100.0), 2) if p_rem is not None else None
-    usd_7d_rem = round(win7_usd * (s_rem / 100.0), 2) if s_rem is not None else None
-    usd_cands = [x for x in (usd_5h_rem, usd_7d_rem) if x is not None]
-    usd_eff_rem = round(min(usd_cands), 2) if usd_cands else None
-    actual_saved_usd = round((getattr(acc, "total_cost_usd_micros", 0) or 0) / 1_000_000.0, 4)
+    # Actual USD consumed under the unified token pricing yardstick (strictly 0.0 when no requests!)
+    usd_5h_spent = round(float(rec.get("spent_5h_usd") or 0.0), 4)
+    usd_7d_spent = round(float(rec.get("spent_7d_usd") or 0.0), 4)
+
+    # Lifetime total USD spent (recomputed from totals if micros=0, or exact recorded micros)
+    stored_micros = getattr(acc, "total_cost_usd_micros", 0) or 0
+    if stored_micros > 0:
+        actual_spent_usd = round(stored_micros / 1_000_000.0, 4)
+    elif (acc.total_input_tokens or 0) > 0 or (acc.total_output_tokens or 0) > 0:
+        recomp = estimate_request_cost_usd_micros(
+            acc.total_input_tokens or 0,
+            getattr(acc, "total_cached_tokens", 0) or 0,
+            acc.total_output_tokens or 0,
+            None,
+            policy=pol,
+        )
+        actual_spent_usd = round(recomp / 1_000_000.0, 4)
+    else:
+        actual_spent_usd = 0.0
+    actual_spent_usd = max(actual_spent_usd, usd_7d_spent, usd_5h_spent)
+
+    # Dynamically infer THIS account's full-window capacity ONLY when both real spend > 0 and used_pct > 0
+    usd_5h_inferred_total: float | None = None
+    usd_5h_inferred_rem: float | None = None
+    if usd_5h_spent > 0 and p_used is not None and p_used > 0:
+        usd_5h_inferred_total = round(usd_5h_spent / (p_used / 100.0), 2)
+        usd_5h_inferred_rem = round(max(0.0, usd_5h_inferred_total - usd_5h_spent), 2)
+
+    usd_7d_inferred_total: float | None = None
+    usd_7d_inferred_rem: float | None = None
+    if usd_7d_spent > 0 and s_used is not None and s_used > 0:
+        usd_7d_inferred_total = round(usd_7d_spent / (s_used / 100.0), 2)
+        usd_7d_inferred_rem = round(max(0.0, usd_7d_inferred_total - usd_7d_spent), 2)
 
     hours_to_p_reset: float | None = None
     if acc.quota_primary_reset_at is not None:
@@ -1735,39 +1824,48 @@ def compute_account_quota_estimation(
             est_remaining_requests = max(1, int(round(eff_rem * 1.2)))
             est_basis = "baseline"
 
-    usd_hint = f" · 约 ${usd_eff_rem:.2f}" if usd_eff_rem is not None else ""
+    # Honest summary: show actual USD spent (0.00 if no requests) + empirically inferred capacity when observed
+    if usd_5h_inferred_total is not None:
+        usd_hint = f" · 5h耗 ${usd_5h_spent:.2f}/估满 ~${usd_5h_inferred_total:.1f}"
+    elif usd_5h_spent > 0:
+        usd_hint = f" · 5h已耗 ${usd_5h_spent:.2f}"
+    else:
+        usd_hint = " · 5h已耗 $0.00"
+
     if acc.quota_limit_reached or (eff_rem is not None and eff_rem <= 0):
         risk_level = "exhausted"
-        summary_text = "已触达窗口上限 ($0.00)，冷却待重置"
+        summary_text = f"已触达上限{usd_hint}，冷却待重置"
     elif eff_rem is None:
         risk_level = "unknown"
-        summary_text = "未同步 5h/7d 窗口（按实际调用折算）" if not acc.account_id else "点击「刷额度」获取 5h/7d 美元折算"
+        summary_text = f"未同步窗口 · 累计已耗 ${actual_spent_usd:.2f}"
     elif eff_rem <= 10 or (will_exhaust_before_reset and (hours_to_exhaust or 99) <= 0.8):
         risk_level = "critical"
-        summary_text = f"紧张：约剩 {est_remaining_requests} 次{usd_hint}" + (
-            f" · ~{hours_to_exhaust}h 耗尽" if hours_to_exhaust is not None else ""
+        summary_text = f"紧张(余{eff_rem}%){usd_hint}" + (
+            f" · ~{hours_to_exhaust}h耗尽" if hours_to_exhaust is not None else ""
         )
     elif eff_rem <= 30 or will_exhaust_before_reset:
         risk_level = "warning"
-        summary_text = f"偏高：约剩 {est_remaining_requests} 次{usd_hint}" + (
-            f" · ~{hours_to_exhaust}h 耗尽" if hours_to_exhaust is not None else ""
+        summary_text = f"偏高(余{eff_rem}%){usd_hint}" + (
+            f" · ~{hours_to_exhaust}h耗尽" if hours_to_exhaust is not None else ""
         )
     else:
         risk_level = "healthy"
-        summary_text = f"充裕：约剩 {est_remaining_requests} 次{usd_hint}" + (
-            f" · {burn_rate_pct_per_hr}%/h" if burn_rate_pct_per_hr else " · 重置前安全"
+        summary_text = f"充裕(余{eff_rem}%){usd_hint}" + (
+            f" · {burn_rate_pct_per_hr}%/h" if burn_rate_pct_per_hr else ""
         )
 
     return {
         "primary_remaining_pct": p_rem,
         "secondary_remaining_pct": s_rem,
         "effective_remaining_pct": eff_rem,
-        "usd_5h_remaining": usd_5h_rem,
-        "usd_5h_total": win5_usd,
-        "usd_7d_remaining": usd_7d_rem,
-        "usd_7d_total": win7_usd,
-        "usd_effective_remaining": usd_eff_rem,
-        "actual_saved_usd": actual_saved_usd,
+        "usd_5h_spent": round(usd_5h_spent, 3),
+        "usd_7d_spent": round(usd_7d_spent, 3),
+        "usd_5h_inferred_total": usd_5h_inferred_total,
+        "usd_5h_inferred_remaining": usd_5h_inferred_rem,
+        "usd_7d_inferred_total": usd_7d_inferred_total,
+        "usd_7d_inferred_remaining": usd_7d_inferred_rem,
+        "actual_spent_usd": round(actual_spent_usd, 3),
+        "actual_saved_usd": round(actual_spent_usd, 3),
         "burn_rate_pct_per_hr": burn_rate_pct_per_hr,
         "hours_to_exhaust_5h": hours_to_exhaust,
         "will_exhaust_before_reset": will_exhaust_before_reset,
@@ -1797,7 +1895,7 @@ def compute_pool_health_report(
     rows = q_acc.all()
     row_ids = {r.id for r in rows}
 
-    stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db)
+    stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db, policy=policy)
 
     dist = {
         "total": len(rows),
@@ -1813,12 +1911,14 @@ def compute_pool_health_report(
     sec_rems: list[int] = []
     total_est_reqs = 0
     est_accounts = 0
-    usd_5h_rem_total = 0.0
-    usd_5h_cap_total = 0.0
-    usd_7d_rem_total = 0.0
-    usd_7d_cap_total = 0.0
-    usd_eff_avail_total = 0.0
-    total_saved_usd_micros = 0
+    usd_5h_spent_total = 0.0
+    usd_7d_spent_total = 0.0
+    total_spent_usd = 0.0
+    usd_5h_inferred_cap_sum = 0.0
+    usd_5h_inferred_cnt = 0
+    usd_7d_inferred_cap_sum = 0.0
+    usd_7d_inferred_cnt = 0
+    proxy_mode_counts = {"warp": 0, "account_711": 0, "custom": 0, "direct": 0}
     public_accounts_count = 0
     shared_accounts_count = 0
     fast_enabled_count = 0
@@ -1835,7 +1935,11 @@ def compute_pool_health_report(
             public_accounts_count += 1
         else:
             shared_accounts_count += 1
-        total_saved_usd_micros += getattr(r, "total_cost_usd_micros", 0) or 0
+        pm = (getattr(r, "request_proxy_mode", None) or "warp").strip().lower()
+        if not r.use_proxy:
+            pm = "direct"
+        if pm in proxy_mode_counts:
+            proxy_mode_counts[pm] += 1
 
         st = r.status
         if st == "cooling" and r.cooldown_until is not None and r.cooldown_until <= now:
@@ -1864,19 +1968,23 @@ def compute_pool_health_report(
             pool_avg_pct_per_req=pool_avg_pct_per_req,
             policy=policy,
         )
+        usd_5h_spent_total += est["usd_5h_spent"]
+        usd_7d_spent_total += est["usd_7d_spent"]
+        total_spent_usd += est["actual_spent_usd"]
+        if est["usd_5h_inferred_total"] is not None:
+            usd_5h_inferred_cap_sum += est["usd_5h_inferred_total"]
+            usd_5h_inferred_cnt += 1
+        if est["usd_7d_inferred_total"] is not None:
+            usd_7d_inferred_cap_sum += est["usd_7d_inferred_total"]
+            usd_7d_inferred_cnt += 1
+
         if st in {"ready", "cooling"}:
             if est["primary_remaining_pct"] is not None:
                 prim_rems.append(est["primary_remaining_pct"])
                 if est["primary_remaining_pct"] <= 20:
                     high_usage_count += 1
-                usd_5h_rem_total += est["usd_5h_remaining"] or 0.0
-                usd_5h_cap_total += est["usd_5h_total"]
             if est["secondary_remaining_pct"] is not None:
                 sec_rems.append(est["secondary_remaining_pct"])
-                usd_7d_rem_total += est["usd_7d_remaining"] or 0.0
-                usd_7d_cap_total += est["usd_7d_total"]
-            if est["usd_effective_remaining"] is not None:
-                usd_eff_avail_total += est["usd_effective_remaining"]
             if est["est_remaining_requests"] is not None:
                 total_est_reqs += est["est_remaining_requests"]
                 est_accounts += 1
@@ -1896,16 +2004,16 @@ def compute_pool_health_report(
                 "req_24h": 0,
                 "ok_24h": 0,
                 "est_reqs": 0,
-                "usd_5h_rem": 0.0,
+                "usd_5h_spent": 0.0,
             },
         )
         gb["total"] += 1
         if st in gb:
             gb[st] += 1
         gb["inflight"] += inflight_snap.get(r.id, 0)
+        gb["usd_5h_spent"] += est["usd_5h_spent"]
         if st in {"ready", "cooling"} and est["primary_remaining_pct"] is not None:
             gb["prim_rems"].append(est["primary_remaining_pct"])
-            gb["usd_5h_rem"] += est["usd_5h_remaining"] or 0.0
         if st in {"ready", "cooling"} and est["est_remaining_requests"] is not None:
             gb["est_reqs"] += est["est_remaining_requests"]
         rec = stats_map.get(r.id)
@@ -2188,7 +2296,7 @@ def compute_pool_health_report(
             "reauth_required": gb["reauth_required"],
             "inflight": gb["inflight"],
             "avg_5h_remaining_pct": g_avg_5h,
-            "usd_5h_remaining": round(gb["usd_5h_rem"], 2),
+            "usd_5h_spent": round(gb["usd_5h_spent"], 3),
             "est_remaining_requests": gb["est_reqs"],
             "requests_24h": gb["req_24h"],
             "success_rate_24h": g_sr,
@@ -2209,12 +2317,13 @@ def compute_pool_health_report(
         "headroom": {
             "avg_5h_remaining_pct": avg_5h_rem,
             "avg_7d_remaining_pct": avg_7d_rem,
-            "usd_5h_remaining_total": round(usd_5h_rem_total, 2) if prim_rems else None,
-            "usd_5h_capacity_total": round(usd_5h_cap_total, 2) if prim_rems else None,
-            "usd_7d_remaining_total": round(usd_7d_rem_total, 2) if sec_rems else None,
-            "usd_7d_capacity_total": round(usd_7d_cap_total, 2) if sec_rems else None,
-            "usd_effective_available_total": round(usd_eff_avail_total, 2) if (prim_rems or sec_rems) else None,
-            "total_saved_usd": round(total_saved_usd_micros / 1_000_000.0, 3),
+            "usd_5h_spent_total": round(usd_5h_spent_total, 3),
+            "usd_7d_spent_total": round(usd_7d_spent_total, 3),
+            "total_spent_usd": round(total_spent_usd, 3),
+            "total_saved_usd": round(total_spent_usd, 3),
+            "usd_5h_inferred_capacity_total": round(usd_5h_inferred_cap_sum, 2) if usd_5h_inferred_cnt > 0 else None,
+            "usd_7d_inferred_capacity_total": round(usd_7d_inferred_cap_sum, 2) if usd_7d_inferred_cnt > 0 else None,
+            "proxy_mode_counts": proxy_mode_counts,
             "public_accounts_count": public_accounts_count,
             "shared_accounts_count": shared_accounts_count,
             "total_est_remaining_requests": total_est_reqs if est_accounts > 0 else None,

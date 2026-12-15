@@ -194,6 +194,7 @@ def _ensure_schema_compat() -> None:
                 ("quota_synced_at", "DATETIME"),
                 ("upstream_ratelimit_json", "TEXT"),
                 ("allow_fast_mode", "BOOLEAN NOT NULL DEFAULT 1"),
+                ("request_proxy_mode", "VARCHAR(24) NOT NULL DEFAULT 'warp'"),
                 ("assigned_grant_id", "INTEGER"),
                 ("total_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("total_cost_usd_micros", "INTEGER NOT NULL DEFAULT 0"),

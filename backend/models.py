@@ -288,6 +288,8 @@ class SiwcPoolAccount(Base):
     models_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # Optional proxy isolation & Fast mode settings
+    # request_proxy_mode: warp (default) | account_711 | custom | direct
+    request_proxy_mode: Mapped[str] = mapped_column(String(24), default="warp", nullable=False)
     use_proxy: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     proxy_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     allow_fast_mode: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

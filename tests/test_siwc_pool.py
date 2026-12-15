@@ -736,7 +736,7 @@ def test_v4_policy_usd_cache_anthropic_guardrails_logs_rotate_and_backup(test_cl
     finally:
         db.close()
 
-    # 1. Policy GET/PUT & unified USD equivalence (#5, #9)
+    # 1. Policy GET/PUT & real spend-based USD (strictly $0.00 before any requests!)
     r_pol = test_client.put(
         "/api/pool/policy",
         json={
@@ -744,8 +744,7 @@ def test_v4_policy_usd_cache_anthropic_guardrails_logs_rotate_and_backup(test_cl
             "circuit_breaker_threshold": 5,
             "circuit_breaker_cooldown_minutes": 10,
             "log_retention_days": 7,
-            "window_5h_usd": 20.0,
-            "window_7d_usd": 100.0,
+            "warp_proxy_url": "socks5h://127.0.0.1:40000",
             "price_input_per_m": 2.0,
             "price_cached_per_m": 0.2,
             "price_output_per_m": 10.0,
@@ -753,14 +752,42 @@ def test_v4_policy_usd_cache_anthropic_guardrails_logs_rotate_and_backup(test_cl
         },
     )
     assert r_pol.status_code == 200
-    assert r_pol.json()["window_5h_usd"] == 20.0
+    assert r_pol.json()["warp_proxy_url"] == "socks5h://127.0.0.1:40000"
+    assert r_pol.json()["price_input_per_m"] == 2.0
 
+    # Zero requests -> $0.00 spent and no fabricated capacity!
     accs = {a["id"]: a for a in test_client.get("/api/pool/accounts").json()}
-    qest = accs[pid]["quota_estimate"]
-    assert qest["usd_5h_total"] == 20.0
-    assert qest["usd_5h_remaining"] == 15.0  # 75% of $20
-    assert qest["usd_7d_total"] == 100.0
-    assert qest["usd_7d_remaining"] == 90.0  # 90% of $100
+    qest0 = accs[pid]["quota_estimate"]
+    assert qest0["usd_5h_spent"] == 0.0
+    assert qest0["usd_7d_spent"] == 0.0
+    assert qest0["actual_spent_usd"] == 0.0
+    assert qest0["usd_5h_inferred_total"] is None
+    assert qest0["usd_7d_inferred_total"] is None
+
+    # Test request_proxy_mode switching (WARP default vs 711 vs direct) + filter + batch
+    assert test_client.patch(f"/api/pool/accounts/{pid}", json={"request_proxy_mode": "warp"}).status_code == 200
+    assert len(test_client.get("/api/pool/accounts?proxy_mode=warp").json()) >= 1
+    assert test_client.post("/api/pool/accounts/batch", json={"action": "set_proxy_711", "pool_account_ids": [pid]}).status_code == 200
+    assert len(test_client.get("/api/pool/accounts?proxy_mode=account_711").json()) >= 1
+    # Verify resolve_pool_request_proxy_context routes warp -> warp_proxy_url, account_711 -> 711, direct -> direct
+    from backend.services.siwc_service import resolve_pool_request_proxy_context
+
+    db_p = SessionLocal()
+    try:
+        acc_obj = db_p.get(SiwcPoolAccount, pid)
+        acc_obj.request_proxy_mode = "warp"
+        acc_obj.use_proxy = True
+        use_p, ov, _h, _r, eff_m = resolve_pool_request_proxy_context(db_p, acc_obj, warp_proxy_url="socks5h://127.0.0.1:40000")
+        assert use_p is True and ov == "socks5h://127.0.0.1:40000" and eff_m == "warp"
+        acc_obj.request_proxy_mode = "account_711"
+        use_p2, ov2, _h2, _r2, eff_m2 = resolve_pool_request_proxy_context(db_p, acc_obj, warp_proxy_url="socks5h://127.0.0.1:40000")
+        assert use_p2 is True and ov2 is None and eff_m2 == "account_711"
+        # Restore direct for mock gateway calls below
+        acc_obj.request_proxy_mode = "direct"
+        acc_obj.use_proxy = False
+        db_p.commit()
+    finally:
+        db_p.close()
 
     # 2. Rotate IP increments session nonce (#6)
     r_rot1 = test_client.post(f"/api/pool/accounts/{pid}/rotate-ip")
@@ -860,13 +887,22 @@ def test_v4_policy_usd_cache_anthropic_guardrails_logs_rotate_and_backup(test_cl
     )
     assert r_cnt.status_code == 200 and r_cnt.json()["input_tokens"] >= 1
 
-    # Verify Prompt Cache hit rate & 7d trend in Health (#1, #8, #9)
+    # Verify Prompt Cache hit rate, real spend USD & empirically inferred capacity in Health (#1, #8, #9)
+    # 2 requests × (400 uncached * $2/M + 600 cached * $0.2/M + 200 out * $10/M) = 2 * $0.00292 = $0.00584
     hd = test_client.get("/api/pool/health").json()
     assert hd["performance_24h"]["cached_tokens"] >= 1200
     assert hd["performance_24h"]["cache_hit_rate_pct"] > 0
-    assert hd["headroom"]["usd_5h_remaining_total"] >= 15.0
-    assert hd["headroom"]["total_saved_usd"] > 0
+    assert hd["headroom"]["usd_5h_spent_total"] > 0
+    assert hd["headroom"]["usd_7d_spent_total"] >= hd["headroom"]["usd_5h_spent_total"]
+    assert hd["headroom"]["total_spent_usd"] > 0
+    assert hd["headroom"]["usd_5h_inferred_capacity_total"] is not None
     assert len(hd["daily_trend_7d"]) == 7
+
+    accs_after = {a["id"]: a for a in test_client.get("/api/pool/accounts").json()}
+    qest_after = accs_after[pid]["quota_estimate"]
+    assert qest_after["usd_5h_spent"] > 0
+    assert qest_after["usd_5h_inferred_total"] is not None
+    assert qest_after["usd_5h_inferred_total"] >= qest_after["usd_5h_spent"]
 
     # Enhanced logs filter & CSV export (#8)
     logs_filtered = test_client.get(f"/api/pool/logs?api_key_id={key_id}&model=gpt-6.2").json()

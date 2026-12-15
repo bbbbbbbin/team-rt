@@ -119,15 +119,15 @@
     return `<span class="pool-badge pool-badge-${esc(st)}">${esc(labels[st] || st)}</span>`;
   }
 
-  function quotaBarRowHtml(label, usedPct, resetIso, usdRem, usdTot) {
+  function quotaBarRowHtml(label, usedPct, resetIso, usdSpent = 0, usdInferredTotal = null) {
     if (usedPct == null) return "";
     const pct = Math.max(0, Math.min(100, Number(usedPct)));
     const rem = Math.max(0, 100 - pct);
     const cls = pct >= 90 ? "crit" : pct >= 70 ? "warn" : "ok";
     const cd = fmtCountdown(resetIso);
-    const usdHtml = usdRem != null && usdTot != null
-      ? `<span class="quota-usd-tag">~${fmtUsd(usdRem, usdTot >= 50 ? 1 : 2)}/${fmtUsd(usdTot, 0)}</span>`
-      : "";
+    const spentNum = Number(usdSpent || 0);
+    const infTxt = usdInferredTotal != null ? ` · 估满 ~${fmtUsd(usdInferredTotal, 1)}` : "";
+    const usdHtml = `<span class="quota-usd-tag ${spentNum <= 0 ? "zero" : ""}">已耗 ${fmtUsd(spentNum, 2)}${infTxt}</span>`;
     return `<div class="pool-quota-row">
       <div class="pool-quota-head mono">
         <span>${label} 剩 <strong>${rem}%</strong>${usdHtml}</span>
@@ -213,15 +213,11 @@
     $("shareKpiReady").textContent = `${readyCnt} / ${accs.length}`;
     $("shareKpiReadySub").textContent = `可用模型 ${(d.models || []).length} 个 · 健康度 ${h.score ?? "--"}`;
 
-    if (hr.usd_5h_remaining_total != null || hr.usd_7d_remaining_total != null) {
-      $("shareKpiUsd").textContent = `5h ${fmtUsd(hr.usd_5h_remaining_total, 1)} / 7d ${fmtUsd(hr.usd_7d_remaining_total, 0)}`;
-      const pAvg = hr.avg_5h_remaining_pct != null ? `${hr.avg_5h_remaining_pct}%` : "--";
-      const sAvg = hr.avg_7d_remaining_pct != null ? `${hr.avg_7d_remaining_pct}%` : "--";
-      $("shareKpiUsdSub").textContent = `均剩 ${pAvg}/${sAvg}${hr.total_saved_usd ? ` · 累计已用等效 ${fmtUsd(hr.total_saved_usd, 2)}` : ""}`;
-    } else {
-      $("shareKpiUsd").textContent = "-- / --";
-      $("shareKpiUsdSub").textContent = "等待管理员同步最新窗口额度";
-    }
+    const pAvg = hr.avg_5h_remaining_pct != null ? `${hr.avg_5h_remaining_pct}%` : "--";
+    const sAvg = hr.avg_7d_remaining_pct != null ? `${hr.avg_7d_remaining_pct}%` : "--";
+    $("shareKpiUsd").textContent = `5h ${fmtUsd(hr.usd_5h_spent_total || 0, 2)} / 7d ${fmtUsd(hr.usd_7d_spent_total || 0, 2)}`;
+    const capPart = hr.usd_5h_inferred_capacity_total != null ? ` · 推算5h容量 ~${fmtUsd(hr.usd_5h_inferred_capacity_total, 1)}` : "";
+    $("shareKpiUsdSub").textContent = `均剩 ${pAvg}/${sAvg} · 累计已耗 ${fmtUsd(hr.total_spent_usd || 0, 2)}${capPart}`;
 
     $("shareKpiReq").textContent = `${p24.requests || 0} · ${p24.success_rate ?? 100}%`;
     $("shareKpiReqSub").textContent = `Cache ${p24.cache_hit_rate_pct || 0}% · 24h ${fmtUsd(p24.est_cost_usd_24h || 0, 3)} · TTFT ${p24.avg_ttft_ms || 0}ms`;
@@ -258,13 +254,13 @@
           const hasWham = a.quota_primary_used_pct != null || a.quota_secondary_used_pct != null;
           const barsHtml = hasWham
             ? `<div class="acc-quota-bars">
-                ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_remaining, est.usd_5h_total)}
-                ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_remaining, est.usd_7d_total)}
+                ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_spent, est.usd_5h_inferred_total)}
+                ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_spent, est.usd_7d_inferred_total)}
               </div>`
-            : `<div class="muted" style="font-size:12px">窗口额度待管理员同步</div>`;
+            : `<div class="muted mono" style="font-size:12px">5h已耗 ${fmtUsd(est.usd_5h_spent || 0, 2)} / 7d已耗 ${fmtUsd(est.usd_7d_spent || 0, 2)}</div>`;
           const risk = est.risk_level || "unknown";
           const icon = risk === "exhausted" || risk === "critical" ? "🔴" : risk === "warning" ? "🟡" : risk === "healthy" ? "🟢" : "⚪";
-          const savedPart = est.actual_saved_usd ? `已用 ${fmtUsd(est.actual_saved_usd, 2)}` : "";
+          const savedPart = `累计 ${fmtUsd(est.actual_spent_usd || 0, 2)}`;
           const lat = rec.avg_latency_ms || a.last_probe_latency_ms || 0;
           return `<article class="acc-card share-acc-card status-${esc(a.status)}">
             <div class="acc-card-head">

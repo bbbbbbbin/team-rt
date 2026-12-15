@@ -62,6 +62,7 @@ from backend.services.settings_service import (
 )
 from backend.services.siwc_service import (
     SIWC_DEFAULT_AGENT_NAME,
+    VALID_REQUEST_PROXY_MODES,
     SiwcUpstreamError,
     build_siwc_authorize_url,
     ensure_valid_siwc_access_token,
@@ -71,6 +72,7 @@ from backend.services.siwc_service import (
     parse_siwc_callback_input,
     probe_pool_account,
     resolve_pool_account_proxy_context,
+    resolve_pool_request_proxy_context,
     revoke_siwc_token_sync,
     siwc_browser_manager,
     siwc_task_queue,
@@ -132,6 +134,7 @@ class PoolAccountUpdateRequest(BaseModel):
     priority: int | None = Field(default=None, ge=1, le=1000)
     max_concurrency: int | None = Field(default=None, ge=1, le=50)
     status: str | None = None  # ready | disabled
+    request_proxy_mode: str | None = None  # warp | account_711 | custom | direct
     use_proxy: bool | None = None
     proxy_url: str | None = None
     allow_fast_mode: bool | None = None
@@ -211,8 +214,7 @@ class PoolPolicyUpdateRequest(BaseModel):
     circuit_breaker_threshold: int | None = Field(default=None, ge=1, le=20)
     circuit_breaker_cooldown_minutes: int | None = Field(default=None, ge=1, le=180)
     log_retention_days: int | None = Field(default=None, ge=1, le=90)
-    window_5h_usd: float | None = Field(default=None, ge=0.1, le=1000.0)
-    window_7d_usd: float | None = Field(default=None, ge=0.5, le=10000.0)
+    warp_proxy_url: str | None = None
     price_input_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
     price_cached_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
     price_output_per_m: float | None = Field(default=None, ge=0.0, le=500.0)
@@ -359,6 +361,7 @@ def _serialize_pool_account(
         "quota_synced_at": dt_to_iso(acc.quota_synced_at),
         "quota_estimate": q_est,
         "upstream_ratelimit": upstream_rl,
+        "request_proxy_mode": ("direct" if not acc.use_proxy else (getattr(acc, "request_proxy_mode", None) or "warp")),
         "use_proxy": bool(acc.use_proxy),
         "proxy_url": acc.proxy_url,
         "allow_fast_mode": bool(getattr(acc, "allow_fast_mode", True)),
@@ -558,7 +561,11 @@ def update_pool_policy_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     updated = save_pool_policy(db, payload.model_dump(exclude_none=True))
-    write_log(db, "system", f"更新 SIWC 号池策略: soft_limit={updated['soft_quota_limit_pct']}%, 5h=${updated['window_5h_usd']}, 7d=${updated['window_7d_usd']}")
+    write_log(
+        db,
+        "system",
+        f"更新 SIWC 号池策略: soft_limit={updated['soft_quota_limit_pct']}%, warp={updated.get('warp_proxy_url') or 'direct'}, price_in=${updated['price_input_per_m']}/M",
+    )
     return updated
 
 
@@ -568,6 +575,7 @@ def list_pool_accounts(
     status: str = Query(default=""),
     quota_filter: str = Query(default=""),
     fast_mode: str = Query(default=""),
+    proxy_mode: str = Query(default=""),
     scope: str = Query(default=""),  # "" | public | shared
     search: str = Query(default=""),
     sort_by: str = Query(default="priority"),
@@ -586,7 +594,7 @@ def list_pool_accounts(
 
     policy = get_pool_policy(db)
     grant_names = {g.id: g.name for g in db.query(SiwcShareGrant.id, SiwcShareGrant.name).all()}
-    stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db)
+    stats_map, pool_avg_pct_per_req = build_account_log_stats_map(db, policy=policy)
     serialized = [
         _serialize_pool_account(
             r,
@@ -645,6 +653,11 @@ def list_pool_accounts(
         serialized = [x for x in serialized if x.get("allow_fast_mode")]
     elif fm == "off":
         serialized = [x for x in serialized if not x.get("allow_fast_mode")]
+
+    # Request proxy mode filter
+    pm = proxy_mode.strip().lower()
+    if pm in VALID_REQUEST_PROXY_MODES:
+        serialized = [x for x in serialized if (x.get("request_proxy_mode") or "warp") == pm]
 
     # Rich multi-field search (matches label, email, workspace, group, client_id, error, models)
     kw = search.strip().lower()
@@ -717,8 +730,18 @@ def update_pool_account(
         acc.priority = payload.priority
     if payload.max_concurrency is not None:
         acc.max_concurrency = payload.max_concurrency
-    if payload.use_proxy is not None:
+    if payload.request_proxy_mode is not None:
+        pm = payload.request_proxy_mode.strip().lower()
+        if pm not in VALID_REQUEST_PROXY_MODES:
+            raise HTTPException(status_code=400, detail="不支持的出口代理模式 (warp / account_711 / custom / direct)")
+        acc.request_proxy_mode = pm
+        acc.use_proxy = pm != "direct"
+    elif payload.use_proxy is not None:
         acc.use_proxy = payload.use_proxy
+        if not payload.use_proxy:
+            acc.request_proxy_mode = "direct"
+        elif acc.request_proxy_mode == "direct":
+            acc.request_proxy_mode = "warp"
     if payload.proxy_url is not None:
         acc.proxy_url = payload.proxy_url.strip() or None
     if payload.allow_fast_mode is not None:
@@ -908,7 +931,19 @@ async def batch_operate_pool_accounts(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     action = (payload.action or "").strip().lower()
-    valid_actions = {"set_group", "enable", "disable", "reset_cooldown", "delete", "clean_ineligible", "enable_fast", "disable_fast"}
+    valid_actions = {
+        "set_group",
+        "enable",
+        "disable",
+        "reset_cooldown",
+        "delete",
+        "clean_ineligible",
+        "enable_fast",
+        "disable_fast",
+        "set_proxy_warp",
+        "set_proxy_711",
+        "set_proxy_direct",
+    }
     if action not in valid_actions:
         raise HTTPException(status_code=400, detail=f"不支持的批量操作: {action}")
 
@@ -956,6 +991,14 @@ async def batch_operate_pool_accounts(
     elif action == "disable_fast":
         for acc in targets:
             acc.allow_fast_mode = False
+            acc.updated_at = now
+            affected += 1
+        db.commit()
+    elif action in {"set_proxy_warp", "set_proxy_711", "set_proxy_direct"}:
+        target_mode = {"set_proxy_warp": "warp", "set_proxy_711": "account_711", "set_proxy_direct": "direct"}[action]
+        for acc in targets:
+            acc.request_proxy_mode = target_mode
+            acc.use_proxy = target_mode != "direct"
             acc.updated_at = now
             affected += 1
         db.commit()
@@ -1939,13 +1982,16 @@ async def check_pool_account_exit_ip(pool_id: int, db: Session = Depends(get_db)
     if acc is None:
         raise HTTPException(status_code=404, detail="号池账号不存在")
     runtime = get_runtime_settings(db)
+    policy = get_pool_policy(db)
     prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == acc.account_id).first() if acc.account_id else None
     nonce = int(getattr(prof, "proxy_session_nonce", 0) or 0) if prof else 0
     region = getattr(prof, "exit_region", None) if prof else None
 
+    use_px, ov, hint, reg, eff_mode = resolve_pool_request_proxy_context(
+        db, acc, warp_proxy_url=policy.get("warp_proxy_url")
+    )
     try:
-        if acc.use_proxy:
-            ov, hint, reg = resolve_pool_account_proxy_context(db, acc)
+        if use_px:
             async with open_runtime_proxy(runtime, account_proxy_url=ov, account_hint=hint, region_override=reg) as (proxy_url, _):
                 info = await asyncio.to_thread(_probe_exit_ip_sync, proxy_url or "", runtime.default_impersonate or "chrome131")
         else:
@@ -1955,7 +2001,8 @@ async def check_pool_account_exit_ip(pool_id: int, db: Session = Depends(get_db)
     return {
         **info,
         "pool_account_id": pool_id,
-        "use_proxy": bool(acc.use_proxy),
+        "request_proxy_mode": eff_mode,
+        "use_proxy": bool(use_px),
         "session_nonce": nonce,
         "exit_region": region,
     }
@@ -2007,6 +2054,7 @@ def export_pool_backup(
             "access_token": crypto.decrypt(a.access_token_enc) if a.access_token_enc else None,
             "refresh_token": crypto.decrypt(a.refresh_token_enc) if a.refresh_token_enc else None,
             "id_token": crypto.decrypt(a.id_token_enc) if a.id_token_enc else None,
+            "request_proxy_mode": getattr(a, "request_proxy_mode", None) or "warp",
             "use_proxy": bool(a.use_proxy),
             "proxy_url": a.proxy_url,
             "allow_fast_mode": bool(getattr(a, "allow_fast_mode", True)),
@@ -2078,7 +2126,8 @@ def import_pool_backup(
             target.refresh_token_enc = crypto.encrypt(str(it["refresh_token"]))
         if it.get("id_token"):
             target.id_token_enc = crypto.encrypt(str(it["id_token"]))
-        target.use_proxy = bool(it.get("use_proxy", True))
+        target.request_proxy_mode = str(it.get("request_proxy_mode") or "warp")
+        target.use_proxy = bool(it.get("use_proxy", target.request_proxy_mode != "direct"))
         target.proxy_url = it.get("proxy_url")
         target.allow_fast_mode = bool(it.get("allow_fast_mode", True))
         target.weight = int(it.get("weight") or 1)
@@ -2111,16 +2160,17 @@ def _serialize_admin_grant(
     assigned_accounts: list[SiwcPoolAccount],
     keys_count: int,
     policy: dict[str, Any],
+    stats_map: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     ready_cnt = sum(1 for a in assigned_accounts if a.status == "ready")
-    usd_5h_rem = 0.0
-    usd_7d_rem = 0.0
-    saved_usd = 0.0
+    usd_5h_spent = 0.0
+    usd_7d_spent = 0.0
+    total_spent = 0.0
     for a in assigned_accounts:
-        est = compute_account_quota_estimation(a, policy=policy)
-        usd_5h_rem += est["usd_5h_remaining"] or 0.0
-        usd_7d_rem += est["usd_7d_remaining"] or 0.0
-        saved_usd += est["actual_saved_usd"] or 0.0
+        est = compute_account_quota_estimation(a, (stats_map or {}).get(a.id), policy=policy)
+        usd_5h_spent += est["usd_5h_spent"]
+        usd_7d_spent += est["usd_7d_spent"]
+        total_spent += est["actual_spent_usd"]
     return {
         "id": grant.id,
         "name": grant.name,
@@ -2143,9 +2193,10 @@ def _serialize_admin_grant(
             for a in assigned_accounts
         ],
         "assigned_ready_count": ready_cnt,
-        "usd_5h_remaining": round(usd_5h_rem, 2),
-        "usd_7d_remaining": round(usd_7d_rem, 2),
-        "total_saved_usd": round(saved_usd, 3),
+        "usd_5h_spent": round(usd_5h_spent, 3),
+        "usd_7d_spent": round(usd_7d_spent, 3),
+        "total_spent_usd": round(total_spent, 3),
+        "total_saved_usd": round(total_spent, 3),
         "locked_strategy": grant.locked_strategy,
         "locked_service_tier": grant.locked_service_tier,
         "locked_expose_fast_models": bool(grant.locked_expose_fast_models),
@@ -2181,6 +2232,7 @@ def _sync_grant_locked_policy_to_keys(db: Session, grant: SiwcShareGrant) -> Non
 @router.get("/grants")
 def list_share_grants(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     policy = get_pool_policy(db)
+    stats_map, _ = build_account_log_stats_map(db, policy=policy)
     grants = db.query(SiwcShareGrant).order_by(SiwcShareGrant.id.desc()).all()
     accs_by_gid: dict[int, list[SiwcPoolAccount]] = {}
     for a in db.query(SiwcPoolAccount).filter(SiwcPoolAccount.assigned_grant_id.isnot(None)).all():
@@ -2198,6 +2250,7 @@ def list_share_grants(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             assigned_accounts=accs_by_gid.get(g.id, []),
             keys_count=keys_cnt_map.get(g.id, 0),
             policy=policy,
+            stats_map=stats_map,
         )
         for g in grants
     ]

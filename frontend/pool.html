@@ -86,9 +86,9 @@
               <div class="health-metric-sub" id="kpiInflightSub">并发 0 · Key 0/0</div>
             </div>
             <div class="health-metric-box">
-              <div class="health-metric-label">全池可用折算额度 (5h / 7d 统一换算)</div>
-              <div class="health-metric-val mono text-cyan" id="kpiQuotaAvg">-- / --</div>
-              <div class="health-metric-sub" id="kpiQuotaSub">均剩额度与预估次数待同步</div>
+              <div class="health-metric-label">统一单价实际折算消耗 (5h / 7d)</div>
+              <div class="health-metric-val mono text-cyan" id="kpiQuotaAvg">5h $0.00 / 7d $0.00</div>
+              <div class="health-metric-sub" id="kpiQuotaSub">均剩额度与累计消耗统计</div>
             </div>
             <div class="health-metric-box">
               <div class="health-metric-label">24h 调用 / 成功率 / Cache 命中</div>
@@ -217,6 +217,13 @@
               <option value="on">⚡ 已开 Fast</option>
               <option value="off">仅标准模式</option>
             </select>
+            <select id="accProxyModeFilter" class="pool-select pool-select-compact">
+              <option value="">全部请求出口</option>
+              <option value="warp">☁ WARP (默认)</option>
+              <option value="account_711">🛡 711 住宅代理</option>
+              <option value="custom">🔧 自定义代理</option>
+              <option value="direct">直连</option>
+            </select>
             <select id="accSortSelect" class="pool-select pool-select-compact" title="排序方式">
               <option value="priority">按优先级排序</option>
               <option value="quota_desc">剩余额度 高→低</option>
@@ -260,6 +267,8 @@
           <div class="pool-batch-right">
             <button type="button" class="btn btn-xs btn-secondary" id="btnBatchEnableFast">⚡ 开Fast</button>
             <button type="button" class="btn btn-xs btn-ghost" id="btnBatchDisableFast">关Fast</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="btnBatchProxyWarp">☁ 切WARP</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnBatchProxy711">🛡 切711</button>
             <button type="button" class="btn btn-xs btn-secondary" id="btnBatchQuota">刷新额度</button>
             <button type="button" class="btn btn-xs btn-secondary" id="btnBatchProbe">探活</button>
             <button type="button" class="btn btn-xs btn-ghost" id="btnBatchEnable">启用</button>
@@ -946,13 +955,18 @@
           <input type="checkbox" id="editPoolAllowFast" />
           <span>⚡ 允许此账号承接 Fast 模式 (priority) 优先通道请求</span>
         </label>
-        <label class="pool-checkbox-row">
-          <input type="checkbox" id="editPoolUseProxy" />
-          <span>启用出口代理隔离</span>
+        <label class="field">
+          <span>API 请求出口代理模式（登录 / OAuth 授权 / 刷额度默认保持走 711）</span>
+          <select id="editPoolProxyMode">
+            <option value="warp">☁ WARP 出口（默认，省 711 流量）</option>
+            <option value="account_711">🛡 711 独立住宅代理（手动指定）</option>
+            <option value="custom">🔧 自定义静态代理（使用下方代理地址）</option>
+            <option value="direct">直连 VPS（无代理）</option>
+          </select>
         </label>
         <label class="field">
-          <span>自定义代理覆写（留空则自动复用关联账号代理 / 全局代理）</span>
-          <input type="text" id="editPoolProxyUrl" placeholder="http://user:pass@host:port 或 socks5://..." />
+          <span>自定义静态代理地址（仅当出口模式选「自定义静态代理」时生效）</span>
+          <input type="text" id="editPoolProxyUrl" placeholder="http://user:pass@host:port 或 socks5h://..." />
         </label>
         <div class="pool-modal-footer">
           <button type="button" class="btn btn-secondary" id="btnCancelEditModal">取消</button>
@@ -1121,29 +1135,31 @@
         </div>
 
         <div class="grant-locked-box">
-          <div class="grant-locked-title">💵 统一美元换算基准（所有号池账号与总览使用同一把尺子）</div>
+          <div class="grant-locked-title">☁ API 请求默认 WARP 出口（登录 / OAuth 授权仍默认走 711）</div>
+          <label class="field">
+            <span>全局 WARP 代理地址（所有处于「☁ WARP」模式的号池账号走此出口；容器内自动重写 127.0.0.1 → host.docker.internal）</span>
+            <input type="text" id="polWarpProxyUrl" class="mono" placeholder="socks5h://127.0.0.1:40000" value="socks5h://127.0.0.1:40000" />
+          </label>
+        </div>
+
+        <div class="grant-locked-box">
+          <div class="grant-locked-title">💵 统一 Token 计价基准（按真实请求 Token + Cache 命中计算各号消耗，无请求为 $0.00）</div>
           <div class="pool-form-grid">
             <label class="field">
-              <span>单号满血 5h 窗口等效额度 (USD $)</span>
-              <input type="number" id="polUsd5h" step="0.5" min="0.1" max="1000" value="12" />
+              <span>非缓存输入单价 (Input $ / 1M tok)</span>
+              <input type="number" id="polPriceIn" step="0.05" min="0" max="500" value="2.5" />
             </label>
             <label class="field">
-              <span>单号满血 7d 窗口等效额度 (USD $)</span>
-              <input type="number" id="polUsd7d" step="1" min="0.5" max="10000" value="80" />
+              <span>Prompt Cache 命中单价 (Cached $ / 1M tok)</span>
+              <input type="number" id="polPriceCached" step="0.05" min="0" max="500" value="0.25" />
             </label>
             <label class="field">
-              <span>Input / Cached 单价 ($ / 1M tok)</span>
-              <div class="pool-split-row">
-                <input type="number" id="polPriceIn" step="0.05" min="0" max="500" value="2.5" title="非缓存输入单价 $/1M" />
-                <input type="number" id="polPriceCached" step="0.05" min="0" max="500" value="0.25" title="Prompt Cache 命中单价 $/1M" />
-              </div>
+              <span>输出单价 (Output $ / 1M tok)</span>
+              <input type="number" id="polPriceOut" step="0.1" min="0" max="500" value="15" />
             </label>
             <label class="field">
-              <span>Output 单价 ($ / 1M) · Fast 倍率</span>
-              <div class="pool-split-row">
-                <input type="number" id="polPriceOut" step="0.1" min="0" max="500" value="10" title="输出单价 $/1M" />
-                <input type="number" id="polFastMult" step="0.1" min="1" max="10" value="2" title="Fast(priority)通道倍率" />
-              </div>
+              <span>Fast (priority) 通道计价倍率</span>
+              <input type="number" id="polFastMult" step="0.1" min="1" max="10" value="2" />
             </label>
           </div>
         </div>

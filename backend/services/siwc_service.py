@@ -694,11 +694,17 @@ async def sync_pool_account_quota(db: Session, pool_account_id: int) -> dict[str
     }
 
 
+VALID_REQUEST_PROXY_MODES = {"warp", "account_711", "custom", "direct"}
+
+
 def resolve_pool_account_proxy_context(
     db: Session,
     pool_acc: SiwcPoolAccount,
 ) -> tuple[str | None, str, str | None]:
-    """Resolve (proxy_override, sticky_hint, exit_region) for a SIWC pool account."""
+    """Resolve 711 / login-auth proxy context (proxy_override, sticky_hint, exit_region) for a SIWC pool account.
+
+    Used for OAuth token refresh, revocation, wham/usage sync, and browser auth (always prefers 711).
+    """
     if not pool_acc.use_proxy:
         return None, "", None
     if pool_acc.proxy_url and pool_acc.proxy_url.strip():
@@ -709,6 +715,49 @@ def resolve_pool_account_proxy_context(
             prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == linked.id).first()
             return resolve_account_proxy_context(db, linked, prof)
     return None, f"siwc-{pool_acc.siwc_email or pool_acc.id}", None
+
+
+def resolve_pool_request_proxy_context(
+    db: Session,
+    pool_acc: SiwcPoolAccount,
+    *,
+    warp_proxy_url: str | None = None,
+) -> tuple[bool, str | None, str, str | None, str]:
+    """Resolve API request egress proxy for a SIWC pool account.
+
+    Returns ``(use_proxy, proxy_override, sticky_hint, exit_region, effective_mode)``.
+      - ``warp`` (default): routes API calls via configured WARP proxy (falls back to direct if unset).
+      - ``account_711``: routes API calls via the account's 711 residential proxy.
+      - ``custom``: routes API calls via ``pool_acc.proxy_url`` (e.g. dedicated static ISP proxy).
+      - ``direct``: direct VPS egress with no proxy.
+    """
+    mode = (getattr(pool_acc, "request_proxy_mode", None) or "warp").strip().lower()
+    if mode not in VALID_REQUEST_PROXY_MODES:
+        mode = "warp"
+    if not pool_acc.use_proxy or mode == "direct":
+        return False, None, "", None, "direct"
+    if mode == "warp":
+        wurl = (warp_proxy_url or "").strip()
+        if not wurl:
+            # Lazy lookup from pool_policy if caller didn't pass it
+            from backend.services.gateway_service import get_pool_policy
+
+            wurl = str(get_pool_policy(db).get("warp_proxy_url") or "").strip()
+        if wurl:
+            return True, wurl, f"warp-{pool_acc.id}", None, "warp"
+        return False, None, "", None, "direct"
+    if mode == "custom":
+        if pool_acc.proxy_url and pool_acc.proxy_url.strip():
+            return True, pool_acc.proxy_url.strip(), f"custom-{pool_acc.id}", None, "custom"
+        return False, None, "", None, "direct"
+    # account_711: strictly use linked account's 711 residential proxy (ignoring custom proxy_url)
+    if pool_acc.account_id:
+        linked = db.get(Account, pool_acc.account_id)
+        if linked is not None:
+            prof = db.query(BrowserProfile).filter(BrowserProfile.account_id == linked.id).first()
+            ov, hint, reg = resolve_account_proxy_context(db, linked, prof)
+            return True, ov, hint, reg, "account_711"
+    return True, None, f"siwc-{pool_acc.siwc_email or pool_acc.id}", None, "account_711"
 
 
 def apply_siwc_token_bundle(
@@ -887,8 +936,7 @@ async def probe_pool_account(
         raise ValueError(f"号池账号 #{pool_account_id} 不存在")
 
     runtime = get_runtime_settings(db)
-    use_px = pool_acc.use_proxy
-    ov, hint, reg = resolve_pool_account_proxy_context(db, pool_acc) if use_px else (None, "", None)
+    use_px, ov, hint, reg, _eff_mode = resolve_pool_request_proxy_context(db, pool_acc)
 
     async def _do_probe(force_refresh: bool) -> dict[str, Any]:
         at, _ = await ensure_valid_siwc_access_token(db, pool_account_id, force_refresh=force_refresh)

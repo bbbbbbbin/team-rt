@@ -320,16 +320,16 @@
 
     const pAvg = hr.avg_5h_remaining_pct != null ? `${hr.avg_5h_remaining_pct}%` : "--";
     const sAvg = hr.avg_7d_remaining_pct != null ? `${hr.avg_7d_remaining_pct}%` : "--";
-    if (hr.usd_5h_remaining_total != null || hr.usd_7d_remaining_total != null) {
-      $("kpiQuotaAvg").textContent = `5h ${fmtUsd(hr.usd_5h_remaining_total, 1)} / 7d ${fmtUsd(hr.usd_7d_remaining_total, 0)}`;
-      const estPart = hr.total_est_remaining_requests != null ? ` · 估 ${fmtNum(hr.total_est_remaining_requests)}次` : "";
-      const savedPart = hr.total_saved_usd ? ` · 已省 ${fmtUsd(hr.total_saved_usd, 2)}` : "";
-      $("kpiQuotaSub").textContent = `均剩 ${pAvg}/${sAvg}${estPart}${savedPart}`;
-    } else {
-      $("kpiQuotaAvg").textContent = `${pAvg} / ${sAvg}`;
-      const savedPart = hr.total_saved_usd ? ` · 累计已省 ${fmtUsd(hr.total_saved_usd, 2)}` : "";
-      $("kpiQuotaSub").textContent = `点击刷额度同步统一美元折算${savedPart}`;
-    }
+    const s5 = Number(hr.usd_5h_spent_total || 0);
+    const s7 = Number(hr.usd_7d_spent_total || 0);
+    const sAll = Number(hr.total_spent_usd || 0);
+    $("kpiQuotaAvg").textContent = `5h ${fmtUsd(s5, 2)} / 7d ${fmtUsd(s7, 2)}`;
+    const capPart = hr.usd_5h_inferred_capacity_total != null
+      ? ` · 推算5h容量 ~${fmtUsd(hr.usd_5h_inferred_capacity_total, 1)}`
+      : "";
+    const pmc = hr.proxy_mode_counts || {};
+    const proxyBrief = pmc.warp || pmc.account_711 ? ` · ☁${pmc.warp || 0}/🛡${pmc.account_711 || 0}` : "";
+    $("kpiQuotaSub").textContent = `均剩 ${pAvg}/${sAvg} · 累计已耗 ${fmtUsd(sAll, 2)}${capPart}${proxyBrief}`;
 
     const p24 = h.performance_24h || {};
     $("kpiReq24h").textContent = `${p24.requests || 0} · ${p24.success_rate ?? 100}%`;
@@ -406,7 +406,7 @@
               ${g.cooling ? `<span class="muted mono"> · 冷${g.cooling}</span>` : ""}
             </div>
             <div class="mono muted">
-              5h剩 ${g.avg_5h_remaining_pct != null ? `${g.avg_5h_remaining_pct}%` : "--"}${g.usd_5h_remaining ? ` (${fmtUsd(g.usd_5h_remaining, 1)})` : ""} · 24h ${g.requests_24h} (${g.success_rate_24h}%)
+              5h剩 ${g.avg_5h_remaining_pct != null ? `${g.avg_5h_remaining_pct}%` : "--"} · 5h耗 ${fmtUsd(g.usd_5h_spent || 0, 2)} · 24h ${g.requests_24h} (${g.success_rate_24h}%)
             </div>
           </div>`)
           .join("")
@@ -527,15 +527,25 @@
     return `<span class="pool-badge pool-badge-${esc(st)}">${esc(labels[st] || st)}</span>`;
   }
 
-  function quotaBarRowHtml(label, usedPct, resetIso, usdRem = null, usdTot = null) {
+  function proxyModeLabel(mode) {
+    const map = {
+      warp: "☁ WARP",
+      account_711: "🛡 711",
+      custom: "🔧 自定义",
+      direct: "直连",
+    };
+    return map[mode] || "☁ WARP";
+  }
+
+  function quotaBarRowHtml(label, usedPct, resetIso, usdSpent = 0, usdInferredTotal = null) {
     if (usedPct == null) return "";
     const pct = Math.max(0, Math.min(100, Number(usedPct)));
     const rem = Math.max(0, 100 - pct);
     const cls = pct >= 90 ? "crit" : pct >= 70 ? "warn" : "ok";
     const cd = fmtCountdown(resetIso);
-    const usdHtml = usdRem != null && usdTot != null
-      ? `<span class="quota-usd-tag" title="按全池统一基准换算">~${fmtUsd(usdRem, usdTot >= 50 ? 1 : 2)}/${fmtUsd(usdTot, 0)}</span>`
-      : "";
+    const spentNum = Number(usdSpent || 0);
+    const infTxt = usdInferredTotal != null ? ` · 估满 ~${fmtUsd(usdInferredTotal, 1)}` : "";
+    const usdHtml = `<span class="quota-usd-tag ${spentNum <= 0 ? "zero" : ""}" title="按统一 Token 定价与 Cache 命中实际折算">已耗 ${fmtUsd(spentNum, 2)}${infTxt}</span>`;
     return `<div class="pool-quota-row">
       <div class="pool-quota-head mono">
         <span>${label} 剩 <strong>${rem}%</strong>${usdHtml}</span>
@@ -551,8 +561,8 @@
     let barsHtml = "";
     if (hasWham) {
       barsHtml = `<div class="acc-quota-bars" title="同步于 ${esc(fmtTime(a.quota_synced_at))}">
-        ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_remaining, est.usd_5h_total)}
-        ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_remaining, est.usd_7d_total)}
+        ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_spent, est.usd_5h_inferred_total)}
+        ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_spent, est.usd_7d_inferred_total)}
       </div>`;
     } else {
       const rl = a.upstream_ratelimit || {};
@@ -560,21 +570,22 @@
       if (rlKeys.length) {
         const remReq = rl["x-ratelimit-remaining-requests"];
         const limReq = rl["x-ratelimit-limit-requests"];
-        barsHtml = `<div class="muted mono" style="font-size:11.5px">上游头限流：Req ${esc(remReq ?? "-")}/${esc(limReq ?? "-")}</div>`;
+        barsHtml = `<div class="muted mono" style="font-size:11.5px">上游头限流：Req ${esc(remReq ?? "-")}/${esc(limReq ?? "-")} · 5h已耗 ${fmtUsd(est.usd_5h_spent || 0, 2)}</div>`;
       } else {
-        barsHtml = `<div class="muted" style="font-size:11.5px">${a.account_id ? "尚未拉取 5h/7d 套餐额度" : "手动外部号（无主库 AT，按调用统计）"}</div>`;
+        barsHtml = `<div class="muted mono" style="font-size:11.5px">${a.account_id ? "尚未拉取 5h/7d 窗口" : "外部手动号"} · 5h已耗 ${fmtUsd(est.usd_5h_spent || 0, 2)} / 7d已耗 ${fmtUsd(est.usd_7d_spent || 0, 2)}</div>`;
       }
     }
 
     const risk = est.risk_level || "unknown";
     const icon = risk === "exhausted" || risk === "critical" ? "🔴" : risk === "warning" ? "🟡" : risk === "healthy" ? "🟢" : "⚪";
-    const savedPart = est.actual_saved_usd ? `已省 ${fmtUsd(est.actual_saved_usd, 2)}` : "";
+    const totalSpent = Number(est.actual_spent_usd || 0);
+    const spentPart = `累计 ${fmtUsd(totalSpent, 2)}`;
     const ratePart = est.burn_rate_pct_per_hr ? `${est.burn_rate_pct_per_hr}%/h` : "";
-    const rightMeta = [savedPart, ratePart].filter(Boolean).join(" · ");
+    const rightMeta = [spentPart, ratePart].filter(Boolean).join(" · ");
     return `<div class="acc-quota-box">
       ${barsHtml}
       <div class="acc-est-strip ${esc(risk)}">
-        <span>${icon} ${esc(est.summary_text || "额度预估待同步")}</span>
+        <span>${icon} ${esc(est.summary_text || "等待调用统计")}</span>
         ${rightMeta ? `<span class="mono">${esc(rightMeta)}</span>` : ""}
       </div>
     </div>`;
@@ -643,10 +654,11 @@
           ? `<span class="pool-badge pool-badge-purple" title="已专属分配（不参与公共池路由）">👤 ${esc(a.assigned_grant_name || `分发#${a.assigned_grant_id}`)}</span>`
           : "";
         const ipInfo = state.ipCache[a.id];
+        const pmode = a.request_proxy_mode || (a.use_proxy ? "warp" : "direct");
         const ipHtml = ipInfo
           ? `<div class="acc-card-ip-strip mono">
-              <span>🌐 ${ipInfo.ok ? `${esc(ipInfo.ip)} (${esc([ipInfo.country, ipInfo.city].filter(Boolean).join("·") || "未知")})` : `检测失败: ${esc(ipInfo.error || "-")}`}</span>
-              <span>${ipInfo.latency_ms ? `${ipInfo.latency_ms}ms · ` : ""}Nonce#${ipInfo.session_nonce ?? 0}</span>
+              <span>🌐 [${esc(proxyModeLabel(ipInfo.request_proxy_mode || pmode))}] ${ipInfo.ok ? `${esc(ipInfo.ip)} (${esc([ipInfo.country, ipInfo.city].filter(Boolean).join("·") || "未知")})` : `检测失败: ${esc(ipInfo.error || "-")}`}</span>
+              <span>${ipInfo.latency_ms ? `${ipInfo.latency_ms}ms` : ""}${pmode === "account_711" ? ` · Nonce#${ipInfo.session_nonce ?? 0}` : ""}</span>
             </div>`
           : "";
         const coolHtml = a.cooldown_until ? `<div class="acc-card-cool mono">⏳ 冷却至 ${fmtTime(a.cooldown_until)} (${fmtCountdown(a.cooldown_until)})</div>` : "";
@@ -665,7 +677,7 @@
             </div>
             <div class="acc-card-head-right">
               <button type="button" class="fast-pill-btn ${fastOn ? "on" : ""}" data-acc-act="toggle_fast" data-id="${a.id}" data-fast="${fastOn ? "1" : "0"}" title="点击切换该账号是否允许 Fast 模式 (priority)">⚡ Fast ${fastOn ? "ON" : "OFF"}</button>
-              <span class="pool-badge pool-badge-disabled" title="${a.use_proxy ? "已开启账号级代理隔离" : "直连模式"}">${a.use_proxy ? "🛡代理" : "直连"}</span>
+              <button type="button" class="proxy-pill-btn mode-${esc(pmode)}" data-acc-act="toggle_proxy_mode" data-id="${a.id}" data-pmode="${esc(pmode)}" title="当前 API 请求出口：${esc(proxyModeLabel(pmode))}（点击一键切换 WARP ↔ 711；登录授权始终走 711）">${esc(proxyModeLabel(pmode))}</button>
             </div>
           </div>
 
@@ -742,9 +754,9 @@
           </td>
           <td>
             <div class="pool-quota-cell">
-              ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_remaining, est.usd_5h_total)}
-              ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_remaining, est.usd_7d_total)}
-              <div class="muted" style="font-size:11px">${esc(est.summary_text || "-")}${est.actual_saved_usd ? ` · 已省 ${fmtUsd(est.actual_saved_usd, 2)}` : ""}</div>
+              ${quotaBarRowHtml("5h", a.quota_primary_used_pct, a.quota_primary_reset_at, est.usd_5h_spent, est.usd_5h_inferred_total)}
+              ${quotaBarRowHtml("7d", a.quota_secondary_used_pct, a.quota_secondary_reset_at, est.usd_7d_spent, est.usd_7d_inferred_total)}
+              <div class="muted" style="font-size:11px">${esc(est.summary_text || "-")} · 累计 ${fmtUsd(est.actual_spent_usd || 0, 2)}</div>
             </div>
           </td>
           <td class="mono" style="font-size:12px">
@@ -1107,7 +1119,7 @@
       .map((a) => {
         const checked = selSet.has(a.id) ? "checked" : "";
         const est = a.quota_estimate || {};
-        const usdStr = est.usd_5h_remaining != null ? `5h ~${fmtUsd(est.usd_5h_remaining, 1)}` : "";
+        const usdStr = `5h耗 ${fmtUsd(est.usd_5h_spent || 0, 2)}`;
         let ownerNote = `<span class="text-emerald">公共池</span>`;
         if (a.assigned_grant_id && a.assigned_grant_id !== currentGrantId) {
           ownerNote = `<span style="color:#d8b4fe">已属: ${esc(a.assigned_grant_name || `#${a.assigned_grant_id}`)}</span>`;
@@ -1172,7 +1184,7 @@
               <span class="muted mono" style="font-size:11.5px">${esc(g.token_prefix)}</span>
             </div>
             <div class="mono" style="font-size:12px;color:#6ee7b7">
-              5h ${fmtUsd(g.usd_5h_remaining, 1)} · 7d ${fmtUsd(g.usd_7d_remaining, 0)} · 已省 ${fmtUsd(g.total_saved_usd, 2)}
+              5h耗 ${fmtUsd(g.usd_5h_spent || 0, 2)} · 7d耗 ${fmtUsd(g.usd_7d_spent || 0, 2)} · 累计 ${fmtUsd(g.total_spent_usd || 0, 2)}
             </div>
           </div>
           ${g.notes ? `<div class="muted" style="font-size:12px">备注：${esc(g.notes)}</div>` : ""}
@@ -1209,9 +1221,10 @@
     if (state.activeStatusPill) params.set("status", state.activeStatusPill);
     if ($("accQuotaFilter").value) params.set("quota_filter", $("accQuotaFilter").value);
     if ($("accFastFilter").value) params.set("fast_mode", $("accFastFilter").value);
+    if ($("accProxyModeFilter") && $("accProxyModeFilter").value) params.set("proxy_mode", $("accProxyModeFilter").value);
     if ($("accSortSelect").value) params.set("sort_by", $("accSortSelect").value);
     state.accounts = await api(`/api/pool/accounts?${params.toString()}`);
-    if (!params.get("search") && !params.get("scope") && !params.get("group_name") && !params.get("status") && !params.get("quota_filter") && !params.get("fast_mode")) {
+    if (!params.get("search") && !params.get("scope") && !params.get("group_name") && !params.get("status") && !params.get("quota_filter") && !params.get("fast_mode") && !params.get("proxy_mode")) {
       state.allAccounts = state.accounts;
     }
     renderAccounts();
@@ -1286,7 +1299,7 @@
     $("editPoolMaxConc").value = String(a.max_concurrency || 3);
     $("editPoolStatus").value = a.status === "disabled" ? "disabled" : "ready";
     $("editPoolAllowFast").checked = Boolean(a.allow_fast_mode);
-    $("editPoolUseProxy").checked = Boolean(a.use_proxy);
+    $("editPoolProxyMode").value = a.request_proxy_mode || (a.use_proxy ? "warp" : "direct");
     $("editPoolProxyUrl").value = a.proxy_url || "";
     $("editPoolModal").classList.remove("hidden");
   }
@@ -1354,11 +1367,10 @@
       $("polCbThreshold").value = String(pol.circuit_breaker_threshold ?? 4);
       $("polCbCooldown").value = String(pol.circuit_breaker_cooldown_minutes ?? 15);
       $("polLogDays").value = String(pol.log_retention_days ?? 14);
-      $("polUsd5h").value = String(pol.window_5h_usd ?? 12);
-      $("polUsd7d").value = String(pol.window_7d_usd ?? 80);
+      $("polWarpProxyUrl").value = pol.warp_proxy_url || "";
       $("polPriceIn").value = String(pol.price_input_per_m ?? 2.5);
       $("polPriceCached").value = String(pol.price_cached_per_m ?? 0.25);
-      $("polPriceOut").value = String(pol.price_output_per_m ?? 10);
+      $("polPriceOut").value = String(pol.price_output_per_m ?? 15);
       $("polFastMult").value = String(pol.fast_cost_multiplier ?? 2);
       $("poolPolicyModal").classList.remove("hidden");
     } catch (e) {
@@ -1467,6 +1479,22 @@
       try {
         await api(`/api/pool/accounts/${id}`, { method: "PATCH", body: JSON.stringify({ allow_fast_mode: nextFast }) });
         toast(`#${id} Fast 模式已${nextFast ? "开启 ⚡" : "关闭"}`);
+        await Promise.all([loadOverview(), loadAccounts()]);
+      } catch (e) {
+        toast(e.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+    if (act === "toggle_proxy_mode") {
+      const curMode = btn.dataset.pmode || "warp";
+      const nextMode = curMode === "warp" ? "account_711" : "warp";
+      btn.disabled = true;
+      try {
+        await api(`/api/pool/accounts/${id}`, { method: "PATCH", body: JSON.stringify({ request_proxy_mode: nextMode }) });
+        delete state.ipCache[id];
+        toast(`#${id} API 请求出口已切换为 ${proxyModeLabel(nextMode)}（登录授权仍走 711）`);
         await Promise.all([loadOverview(), loadAccounts()]);
       } catch (e) {
         toast(e.message, "err");
@@ -1769,6 +1797,7 @@
     $("accGroupFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
     $("accQuotaFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
     $("accFastFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
+    $("accProxyModeFilter").addEventListener("change", () => loadAccounts().catch(() => {}));
     $("accSortSelect").addEventListener("change", () => loadAccounts().catch(() => {}));
 
     $("btnResetAccFilters").addEventListener("click", () => {
@@ -1777,6 +1806,7 @@
       $("accGroupFilter").value = "";
       $("accQuotaFilter").value = "";
       $("accFastFilter").value = "";
+      $("accProxyModeFilter").value = "";
       $("accSortSelect").value = "priority";
       setStatusPill("");
     });
@@ -1847,6 +1877,8 @@
     });
     $("btnBatchEnableFast").addEventListener("click", () => runPoolBatchAction("enable_fast").catch((e) => toast(e.message, "err")));
     $("btnBatchDisableFast").addEventListener("click", () => runPoolBatchAction("disable_fast").catch((e) => toast(e.message, "err")));
+    $("btnBatchProxyWarp").addEventListener("click", () => runPoolBatchAction("set_proxy_warp").catch((e) => toast(e.message, "err")));
+    $("btnBatchProxy711").addEventListener("click", () => runPoolBatchAction("set_proxy_711").catch((e) => toast(e.message, "err")));
     $("btnBatchQuota").addEventListener("click", async () => {
       const ids = Array.from(state.selectedPoolIds);
       if (!ids.length) return;
@@ -1899,7 +1931,7 @@
             max_concurrency: Number($("editPoolMaxConc").value || 3),
             status: $("editPoolStatus").value,
             allow_fast_mode: $("editPoolAllowFast").checked,
-            use_proxy: $("editPoolUseProxy").checked,
+            request_proxy_mode: $("editPoolProxyMode").value || "warp",
             proxy_url: $("editPoolProxyUrl").value.trim(),
           }),
         });
@@ -1979,11 +2011,10 @@
             circuit_breaker_threshold: Number($("polCbThreshold").value || 4),
             circuit_breaker_cooldown_minutes: Number($("polCbCooldown").value || 15),
             log_retention_days: Number($("polLogDays").value || 14),
-            window_5h_usd: Number($("polUsd5h").value || 12),
-            window_7d_usd: Number($("polUsd7d").value || 80),
+            warp_proxy_url: $("polWarpProxyUrl").value.trim(),
             price_input_per_m: Number($("polPriceIn").value || 2.5),
             price_cached_per_m: Number($("polPriceCached").value || 0.25),
-            price_output_per_m: Number($("polPriceOut").value || 10),
+            price_output_per_m: Number($("polPriceOut").value || 15),
             fast_cost_multiplier: Number($("polFastMult").value || 2),
           }),
         });
